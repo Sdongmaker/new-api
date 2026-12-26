@@ -315,6 +315,11 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /pg/chat/completions": accessTokenSessionRule,
 }
 
+// FORK-MOUNT: agent
+func init() {
+	registerAgentAccessTokenRouteRules()
+}
+
 var (
 	permissionRouteRulesMu sync.RWMutex
 	permissionRouteRules   = map[string]accessTokenRouteRule{}

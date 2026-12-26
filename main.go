@@ -138,6 +138,8 @@ func main() {
 		// With Redis every node shares the plan cache.
 		service.RegisterSyncTopic(model.SyncTopicSubscriptionPlans, func(context.Context) error { return model.PurgeSubscriptionPlanCache() })
 	}
+	// FORK-MOUNT: agent
+	service.RegisterSyncTopic(model.SyncTopicAgents, service.InvalidateAgentDomainCache)
 	service.StartNodeSync()
 
 	// 热更新配置
@@ -223,6 +225,8 @@ func main() {
 	server.Use(middleware.RequestId())
 	server.Use(middleware.Version())
 	server.Use(middleware.I18n())
+	// FORK-MOUNT: agent
+	server.Use(middleware.AgentDomainResolver())
 	middleware.SetUpLogger(server)
 	InjectUmamiAnalytics()
 	InjectGoogleAnalytics()

@@ -1,0 +1,401 @@
+package controller
+
+import (
+	"errors"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/agent_setting"
+	"github.com/gin-gonic/gin"
+	"github.com/shopspring/decimal"
+)
+
+type adminCreateAgentRequest struct {
+	UserID                  int      `json:"user_id"`
+	Username                string   `json:"username"`
+	Password                string   `json:"password"`
+	Email                   string   `json:"email"`
+	Name                    string   `json:"name"`
+	SubdomainPrefix         string   `json:"subdomain_prefix"`
+	BrandName               string   `json:"brand_name"`
+	LogoURL                 string   `json:"logo_url"`
+	FooterHTML              string   `json:"footer_html"`
+	ContactInfo             string   `json:"contact_info"`
+	DefaultWholesaleRatio   string   `json:"default_wholesale_ratio"`
+	AllowedModels           []string `json:"allowed_models"`
+	AllowedGroups           []string `json:"allowed_groups"`
+	DefaultSubUserGroup     string   `json:"default_sub_user_group"`
+	AllowSelfRegister       *int     `json:"allow_self_register"`
+	EnforceAPIHostIsolation *int     `json:"enforce_api_host_isolation"`
+	RegisterWelcomeQuota    int64    `json:"register_welcome_quota"`
+	MaxSubUsers             int      `json:"max_sub_users"`
+	Remark                  string   `json:"remark"`
+}
+
+type adminUpdateAgentRequest struct {
+	Name                    *string   `json:"name"`
+	Status                  *int      `json:"status"`
+	SubdomainPrefix         *string   `json:"subdomain_prefix"`
+	BrandName               *string   `json:"brand_name"`
+	LogoURL                 *string   `json:"logo_url"`
+	FooterHTML              *string   `json:"footer_html"`
+	ContactInfo             *string   `json:"contact_info"`
+	DefaultWholesaleRatio   *string   `json:"default_wholesale_ratio"`
+	AllowedModels           *[]string `json:"allowed_models"`
+	AllowedGroups           *[]string `json:"allowed_groups"`
+	DefaultSubUserGroup     *string   `json:"default_sub_user_group"`
+	DefaultTemplateID       *int64    `json:"default_template_id"`
+	AllowSelfRegister       *int      `json:"allow_self_register"`
+	EnforceAPIHostIsolation *int      `json:"enforce_api_host_isolation"`
+	RegisterWelcomeQuota    *int64    `json:"register_welcome_quota"`
+	MaxSubUsers             *int      `json:"max_sub_users"`
+	Remark                  *string   `json:"remark"`
+}
+
+type adminFundAgentRequest struct {
+	Action         string `json:"action"`
+	Amount         int64  `json:"amount"`
+	IdempotencyKey string `json:"idempotency_key"`
+	Remark         string `json:"remark"`
+}
+
+type adminAgentSummary struct {
+	*model.Agent
+	Username           string `json:"username"`
+	WalletQuota        int64  `json:"wallet_quota"`
+	SubUserCount       int64  `json:"sub_user_count"`
+	PendingProfitQuota int64  `json:"pending_profit_quota"`
+	SettledProfitQuota int64  `json:"settled_profit_quota"`
+	SubdomainURL       string `json:"subdomain_url"`
+}
+
+func validateSafeLogoURL(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
+		return errors.New("logo_url must be a valid https URL")
+	}
+	return nil
+}
+
+func buildAdminAgentSummary(agent *model.Agent) adminAgentSummary {
+	summary := adminAgentSummary{
+		Agent:        agent,
+		SubdomainURL: "https://" + agent.SubdomainPrefix + "." + agent_setting.RootDomain(),
+	}
+	if user, err := model.GetUserById(agent.UserID, false); err == nil && user != nil {
+		summary.Username = user.Username
+		summary.WalletQuota = int64(user.Quota)
+	}
+	if cnt, err := model.CountAgentSubUsers(agent.ID); err == nil {
+		summary.SubUserCount = cnt
+	}
+	var pendingSum, settledSum int64
+	_ = model.DB.Model(&model.AgentProfitRecord{}).
+		Where("agent_id = ? AND status = ?", agent.ID, model.AgentProfitStatusPending).
+		Select("COALESCE(SUM(profit_quota), 0)").Scan(&pendingSum).Error
+	_ = model.DB.Model(&model.AgentProfitRecord{}).
+		Where("agent_id = ? AND status = ?", agent.ID, model.AgentProfitStatusSettled).
+		Select("COALESCE(SUM(profit_quota), 0)").Scan(&settledSum).Error
+	summary.PendingProfitQuota = pendingSum
+	summary.SettledProfitQuota = settledSum
+	return summary
+}
+
+func AdminListAgents(c *gin.Context) {
+	pageInfo := common.GetPageQuery(c)
+	status, _ := strconv.Atoi(c.Query("status"))
+	agents, total, err := model.ListAgents(model.AgentListFilter{
+		Status:  status,
+		Keyword: c.Query("keyword"),
+	}, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	items := make([]adminAgentSummary, 0, len(agents))
+	for _, a := range agents {
+		items = append(items, buildAdminAgentSummary(a))
+	}
+	pageInfo.SetTotal(int(total))
+	pageInfo.SetItems(items)
+	common.ApiSuccess(c, pageInfo)
+}
+
+func AdminGetAgent(c *gin.Context) {
+	agentID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || agentID <= 0 {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	agent, err := model.GetAgentByID(agentID)
+	if err != nil {
+		writeAgentModelError(c, err)
+		return
+	}
+	common.ApiSuccess(c, buildAdminAgentSummary(agent))
+}
+
+func AdminCreateAgent(c *gin.Context) {
+	var req adminCreateAgentRequest
+	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if err := validateSafeLogoURL(req.LogoURL); err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Logo URL must be a valid HTTPS URL"))
+		return
+	}
+	ratio := decimal.NewFromInt(1)
+	if s := strings.TrimSpace(req.DefaultWholesaleRatio); s != "" {
+		parsed, err := decimal.NewFromString(s)
+		if err != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid wholesale ratio"))
+			return
+		}
+		ratio = parsed
+	}
+	allowSelfReg := 1
+	if req.AllowSelfRegister != nil {
+		allowSelfReg = *req.AllowSelfRegister
+	}
+	enforceIsolation := 0
+	if req.EnforceAPIHostIsolation != nil {
+		enforceIsolation = *req.EnforceAPIHostIsolation
+	}
+	actorRole := roleNameForAudit(c.GetInt("role"))
+	agent, user, err := model.CreateAgentTx(model.CreateAgentParams{
+		UserID:                  req.UserID,
+		Username:                req.Username,
+		Password:                req.Password,
+		Email:                   req.Email,
+		Name:                    req.Name,
+		SubdomainPrefix:         req.SubdomainPrefix,
+		BrandName:               req.BrandName,
+		LogoURL:                 req.LogoURL,
+		FooterHTML:              req.FooterHTML,
+		ContactInfo:             req.ContactInfo,
+		DefaultWholesaleRatio:   ratio,
+		AllowedModels:           req.AllowedModels,
+		AllowedGroups:           req.AllowedGroups,
+		DefaultSubUserGroup:     req.DefaultSubUserGroup,
+		AllowSelfRegister:       allowSelfReg,
+		EnforceAPIHostIsolation: enforceIsolation,
+		RegisterWelcomeQuota:    req.RegisterWelcomeQuota,
+		MaxSubUsers:             req.MaxSubUsers,
+		Remark:                  req.Remark,
+		OperatorUserID:          c.GetInt("id"),
+		OperatorRole:            actorRole,
+	})
+	if err != nil {
+		writeAgentModelError(c, err)
+		return
+	}
+	_ = service.InvalidateAgentDomainCache(c.Request.Context())
+	model.RecordAgentAuditLog(c, model.RecordAgentAuditParams{
+		AgentID:       agent.ID,
+		ActorUserID:   c.GetInt("id"),
+		ActorUsername: c.GetString("username"),
+		ActorRole:     actorRole,
+		Action:        "agent.create",
+		TargetType:    "agent",
+		TargetID:      strconv.FormatInt(agent.ID, 10),
+		After:         agent,
+	})
+	summary := buildAdminAgentSummary(agent)
+	if user != nil {
+		summary.Username = user.Username
+		summary.WalletQuota = int64(user.Quota)
+	}
+	common.ApiSuccess(c, summary)
+}
+
+func AdminUpdateAgent(c *gin.Context) {
+	agentID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || agentID <= 0 {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	var req adminUpdateAgentRequest
+	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if req.LogoURL != nil {
+		if err := validateSafeLogoURL(*req.LogoURL); err != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Logo URL must be a valid HTTPS URL"))
+			return
+		}
+	}
+	var ratioPtr *decimal.Decimal
+	if req.DefaultWholesaleRatio != nil {
+		parsed, err := decimal.NewFromString(strings.TrimSpace(*req.DefaultWholesaleRatio))
+		if err != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid wholesale ratio"))
+			return
+		}
+		ratioPtr = &parsed
+	}
+	before, after, err := model.UpdateAgentTx(agentID, model.UpdateAgentParams{
+		Name:                    req.Name,
+		Status:                  req.Status,
+		SubdomainPrefix:         req.SubdomainPrefix,
+		BrandName:               req.BrandName,
+		LogoURL:                 req.LogoURL,
+		FooterHTML:              req.FooterHTML,
+		ContactInfo:             req.ContactInfo,
+		DefaultWholesaleRatio:   ratioPtr,
+		AllowedModels:           req.AllowedModels,
+		AllowedGroups:           req.AllowedGroups,
+		DefaultSubUserGroup:     req.DefaultSubUserGroup,
+		DefaultTemplateID:       req.DefaultTemplateID,
+		AllowSelfRegister:       req.AllowSelfRegister,
+		EnforceAPIHostIsolation: req.EnforceAPIHostIsolation,
+		RegisterWelcomeQuota:    req.RegisterWelcomeQuota,
+		MaxSubUsers:             req.MaxSubUsers,
+		Remark:                  req.Remark,
+	})
+	if err != nil {
+		writeAgentModelError(c, err)
+		return
+	}
+	_ = service.InvalidateAgentDomainCache(c.Request.Context())
+	model.RecordAgentAuditLog(c, model.RecordAgentAuditParams{
+		AgentID:       agentID,
+		ActorUserID:   c.GetInt("id"),
+		ActorUsername: c.GetString("username"),
+		ActorRole:     roleNameForAudit(c.GetInt("role")),
+		Action:        "agent.update",
+		TargetType:    "agent",
+		TargetID:      strconv.FormatInt(agentID, 10),
+		Before:        before,
+		After:         after,
+	})
+	common.ApiSuccess(c, buildAdminAgentSummary(after))
+}
+
+func AdminFundAgent(c *gin.Context) {
+	agentID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || agentID <= 0 {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	var req adminFundAgentRequest
+	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	actorRole := roleNameForAudit(c.GetInt("role"))
+	ledger, replayed, err := model.PlatformFundAgentTx(
+		agentID,
+		strings.TrimSpace(req.Action),
+		req.Amount,
+		req.IdempotencyKey,
+		c.GetInt("id"),
+		actorRole,
+		req.Remark,
+	)
+	if err != nil {
+		writeAgentModelError(c, err)
+		return
+	}
+	if !replayed {
+		model.RecordAgentAuditLog(c, model.RecordAgentAuditParams{
+			AgentID:       agentID,
+			ActorUserID:   c.GetInt("id"),
+			ActorUsername: c.GetString("username"),
+			ActorRole:     actorRole,
+			Action:        "agent.fund",
+			TargetType:    "agent",
+			TargetID:      strconv.FormatInt(agentID, 10),
+			After:         ledger,
+		})
+	}
+	common.ApiSuccess(c, gin.H{
+		"ledger":   ledger,
+		"replayed": replayed,
+	})
+}
+
+func AdminGetReservedPrefixes(c *gin.Context) {
+	builtin, envConfigured, merged := agent_setting.GetReservedPrefixes()
+	common.ApiSuccess(c, gin.H{
+		"root_domain":    agent_setting.RootDomain(),
+		"primary_domain": agent_setting.PrimaryDomain(),
+		"builtin":        builtin,
+		"env_configured": envConfigured,
+		"merged":         merged,
+	})
+}
+
+func AdminGetAgentAuditLogs(c *gin.Context) {
+	pageInfo := common.GetPageQuery(c)
+	agentID, _ := strconv.ParseInt(c.Query("agent_id"), 10, 64)
+	startTs, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
+	endTs, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
+	rows, total, err := model.ListAgentAuditLogs(model.AgentAuditFilter{
+		AgentID:        agentID,
+		Action:         strings.TrimSpace(c.Query("action")),
+		StartTimestamp: startTs,
+		EndTimestamp:   endTs,
+	}, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	pageInfo.SetTotal(int(total))
+	pageInfo.SetItems(rows)
+	common.ApiSuccess(c, pageInfo)
+}
+
+func roleNameForAudit(role int) string {
+	switch {
+	case role >= common.RoleRootUser:
+		return "root"
+	case role >= common.RoleAdminUser:
+		return "admin"
+	default:
+		return "agent"
+	}
+}
+
+func writeAgentModelError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, model.ErrAgentNotFound), errors.Is(err, model.ErrAgentSubUserNotFound), errors.Is(err, model.ErrAgentPricingTemplateNotFound):
+		common.ApiErrorStatus(c, http.StatusNotFound, common.NewMessage("Agent resource not found"))
+	case errors.Is(err, agent_setting.ErrInvalidSubdomainPrefix):
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid subdomain prefix"))
+	case errors.Is(err, agent_setting.ErrReservedSubdomainPrefix):
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Subdomain prefix is reserved"))
+	case errors.Is(err, model.ErrAgentSubdomainTaken):
+		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("Subdomain prefix is already in use"))
+	case errors.Is(err, model.ErrAgentAlreadyExists):
+		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("User is already an agent"))
+	case errors.Is(err, model.ErrAgentInvalidUser):
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Target user cannot become an agent"))
+	case errors.Is(err, model.ErrAgentInactive):
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Agent is not active"))
+	case errors.Is(err, model.ErrAgentIdempotencyConflict):
+		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("Idempotency key conflict"))
+	case errors.Is(err, model.ErrAgentInsufficientBalance):
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Insufficient wallet balance"))
+	case errors.Is(err, model.ErrAgentSubUserLimitExceeded):
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Agent sub-user limit exceeded"))
+	case errors.Is(err, model.ErrAgentPricingTemplateInUse):
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Pricing template is default or bound to sub-users"))
+	case errors.Is(err, model.ErrAgentPricingVersionConflict):
+		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("Pricing template was modified concurrently, please refresh"))
+	case errors.Is(err, model.ErrWalletQuotaLimitExceeded):
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Wallet quota exceeds the maximum limit"))
+	default:
+		common.ApiError(c, err)
+	}
+}

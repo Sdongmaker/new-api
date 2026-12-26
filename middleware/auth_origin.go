@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
 
@@ -71,6 +72,10 @@ func isAllowedSessionOrigin(request *http.Request, origin string) bool {
 		if subtle.ConstantTimeCompare([]byte(origin), []byte(trustedOrigin)) == 1 {
 			return true
 		}
+	}
+	// FORK-MOUNT: agent
+	if service.IsAllowedAgentSessionOrigin(request.Host, origin) {
+		return true
 	}
 	return false
 }
