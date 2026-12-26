@@ -645,7 +645,7 @@ func TestAgentSubdomainInfoIsolationAndReadOnlyAuthGuards(t *testing.T) {
 	GetRatioConfig(ratioCtx)
 	assert.Equal(t, http.StatusForbidden, ratioRec.Code)
 
-	// P1-4: ApplyAgentPricingDisplay strips raw platform BillingExpr and projects retail-scaled pricing.
+	// P1-4: ApplyAgentPricingDisplay strips raw platform BillingExpr and projects base-tier retail-scaled pricing.
 	pricingCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
 	pricingCtx.Request = httptest.NewRequest(http.MethodGet, "/api/pricing", nil)
 	pricingCtx.Request.Host = "alice.28.al"
@@ -655,7 +655,7 @@ func TestAgentSubdomainInfoIsolationAndReadOnlyAuthGuards(t *testing.T) {
 			ModelName:   "gpt-4o",
 			EnableGroup: []string{"default"},
 			BillingMode: "tiered_expr",
-			BillingExpr: `tier("standard", p * 2 + c * 8)`,
+			BillingExpr: `len <= 200000 ? tier("standard", p * 2 + c * 8) : tier("long_context", p * 6 + c * 18)`,
 		},
 		{
 			ModelName:   "unauthorized-model",
@@ -667,7 +667,10 @@ func TestAgentSubdomainInfoIsolationAndReadOnlyAuthGuards(t *testing.T) {
 	assert.Equal(t, "gpt-4o", projected[0].ModelName)
 	assert.Empty(t, projected[0].BillingExpr, "raw platform BillingExpr must never leak")
 	assert.Empty(t, projected[0].BillingMode)
-	assert.Greater(t, projected[0].ModelRatio, 0.0)
+	// Base tier (Len=1000 <= 200000): input=$2/M => base ModelRatio=1.0, scaled by rEff=0.8 (wholesale 0.8 * default markup 1.0) => 0.8;
+	// CompletionRatio = 8 / 2 = 4.0 (long_context tier at Len=1_000_000 would yield ModelRatio=2.4 and CompletionRatio=3.0).
+	assert.InDelta(t, 0.8, projected[0].ModelRatio, 1e-6)
+	assert.InDelta(t, 4.0, projected[0].CompletionRatio, 1e-6)
 
 	// P1-5: TokenAuthReadOnly blocks cross-agent subdomain access.
 	roRec := httptest.NewRecorder()

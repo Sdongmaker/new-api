@@ -441,6 +441,8 @@ func writeAgentModelError(c *gin.Context, err error) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Target user has an active platform subscription"))
 	case errors.Is(err, model.ErrAgentUserHasPendingTopUp):
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Target user has a pending platform top-up order"))
+	case errors.Is(err, model.ErrAgentUserHasPendingSubscriptionOrder):
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Target user has a pending platform subscription order"))
 	case errors.Is(err, model.ErrAgentSubUserWhitelistExceedsAgent):
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Sub-user allowed models and groups must be within the agent whitelist"))
 	case errors.Is(err, model.ErrAgentInactive):

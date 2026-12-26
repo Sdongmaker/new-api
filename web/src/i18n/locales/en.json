@@ -6578,6 +6578,7 @@
     "Target User": "Target User",
     "Target user cannot become an agent": "Target user cannot become an agent",
     "Target user has a negative wallet balance": "Target user has a negative wallet balance",
+    "Target user has a pending platform subscription order": "Target user has a pending platform subscription order",
     "Target user has a pending platform top-up order": "Target user has a pending platform top-up order",
     "Target user has an active platform subscription": "Target user has an active platform subscription",
     "Target user not found": "Target user not found",

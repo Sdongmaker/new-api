@@ -6578,6 +6578,7 @@
     "Target User": "目标用户",
     "Target user cannot become an agent": "目标用户无法设为代理商",
     "Target user has a negative wallet balance": "目标用户钱包余额为负，无法设为代理商",
+    "Target user has a pending platform subscription order": "目标用户存在未完成的平台订阅订单，无法设为代理商",
     "Target user has a pending platform top-up order": "目标用户存在未完成的平台充值订单，无法设为代理商",
     "Target user has an active platform subscription": "目标用户存在有效平台订阅，无法设为代理商",
     "Target user not found": "目标用户不存在",

@@ -6578,6 +6578,7 @@
     "Target User": "Целевой пользователь",
     "Target user cannot become an agent": "Указанный пользователь не может стать агентом",
     "Target user has a negative wallet balance": "У целевого пользователя отрицательный баланс кошелька",
+    "Target user has a pending platform subscription order": "У целевого пользователя есть незавершённый заказ на подписку",
     "Target user has a pending platform top-up order": "У целевого пользователя есть незавершённый заказ на пополнение",
     "Target user has an active platform subscription": "У целевого пользователя есть активная подписка платформы",
     "Target user not found": "Целевой пользователь не найден",

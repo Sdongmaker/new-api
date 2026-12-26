@@ -235,7 +235,7 @@ func TestPlatformFundAndTransferIdempotencyRaceRollback(t *testing.T) {
 // Regression test for P0-2 (subset enforcement), P0-5/P1-8 (CreateAgentTx guards), and P2-5 (disable revokes sessions).
 func TestAgentCreationGuardsSubsetWhitelistAndDisableRevokesSessions(t *testing.T) {
 	db := setupAgentTestDB(t)
-	require.NoError(t, db.AutoMigrate(&UserSubscription{}, &TopUp{}))
+	require.NoError(t, db.AutoMigrate(&UserSubscription{}, &TopUp{}, &SubscriptionOrder{}))
 	prev := agent_setting.GetConfig()
 	t.Cleanup(func() { agent_setting.SetConfig(prev) })
 	agent_setting.SetConfig(agent_setting.Config{Enabled: true, RootDomain: "28.al", PrimaryDomain: "new.28.al"})
@@ -259,6 +259,13 @@ func TestAgentCreationGuardsSubsetWhitelistAndDisableRevokesSessions(t *testing.
 	require.NoError(t, db.Create(&TopUp{UserId: topUser.Id, TradeNo: "PEND-001", Status: common.TopUpStatusPending}).Error)
 	_, _, err = CreateAgentTx(CreateAgentParams{UserID: topUser.Id, Name: "Top", SubdomainPrefix: "topag"})
 	assert.ErrorIs(t, err, ErrAgentUserHasPendingTopUp)
+
+	// P0-5: reject user with pending subscription order.
+	subOrderUser := &User{Username: "pending_sub_order_u", Password: "h", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Quota: 100, AffCode: "SO1", AuthVersion: 1}
+	require.NoError(t, db.Create(subOrderUser).Error)
+	require.NoError(t, db.Create(&SubscriptionOrder{UserId: subOrderUser.Id, PlanId: 1, TradeNo: "SUB-PEND-001", Status: common.TopUpStatusPending}).Error)
+	_, _, err = CreateAgentTx(CreateAgentParams{UserID: subOrderUser.Id, Name: "SubOrd", SubdomainPrefix: "subordag"})
+	assert.ErrorIs(t, err, ErrAgentUserHasPendingSubscriptionOrder)
 
 	// P0-2: sub-user allowed models/groups must be subset of agent whitelist.
 	agent, agentUser, err := CreateAgentTx(CreateAgentParams{

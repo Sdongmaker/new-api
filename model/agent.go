@@ -25,22 +25,23 @@ const (
 )
 
 var (
-	ErrAgentNotFound                     = errors.New("agent not found")
-	ErrAgentAlreadyExists                = errors.New("agent already exists for this user")
-	ErrAgentSubdomainTaken               = errors.New("subdomain prefix is already in use")
-	ErrAgentInvalidUser                  = errors.New("target user cannot become an agent")
-	ErrAgentUserNegativeQuota            = errors.New("target user has negative wallet balance")
-	ErrAgentUserHasActiveSubscription    = errors.New("target user has an active platform subscription")
-	ErrAgentUserHasPendingTopUp          = errors.New("target user has a pending platform top-up order")
-	ErrAgentSubUserWhitelistExceedsAgent = errors.New("sub-user allowed models or groups must be a subset of agent whitelist")
-	ErrAgentInactive                     = errors.New("agent is not active")
-	ErrAgentIdempotencyConflict          = errors.New("idempotency key conflict")
-	ErrAgentInsufficientBalance          = errors.New("insufficient wallet balance")
-	ErrAgentSubUserLimitExceeded         = errors.New("agent sub-user limit exceeded")
-	ErrAgentSubUserNotFound              = errors.New("agent sub-user not found")
-	ErrAgentPricingTemplateNotFound      = errors.New("agent pricing template not found")
-	ErrAgentPricingTemplateInUse         = errors.New("agent pricing template is in use or default")
-	ErrAgentPricingVersionConflict       = errors.New("agent pricing template version conflict")
+	ErrAgentNotFound                        = errors.New("agent not found")
+	ErrAgentAlreadyExists                   = errors.New("agent already exists for this user")
+	ErrAgentSubdomainTaken                  = errors.New("subdomain prefix is already in use")
+	ErrAgentInvalidUser                     = errors.New("target user cannot become an agent")
+	ErrAgentUserNegativeQuota               = errors.New("target user has negative wallet balance")
+	ErrAgentUserHasActiveSubscription       = errors.New("target user has an active platform subscription")
+	ErrAgentUserHasPendingTopUp             = errors.New("target user has a pending platform top-up order")
+	ErrAgentUserHasPendingSubscriptionOrder = errors.New("target user has a pending platform subscription order")
+	ErrAgentSubUserWhitelistExceedsAgent    = errors.New("sub-user allowed models or groups must be a subset of agent whitelist")
+	ErrAgentInactive                        = errors.New("agent is not active")
+	ErrAgentIdempotencyConflict             = errors.New("idempotency key conflict")
+	ErrAgentInsufficientBalance             = errors.New("insufficient wallet balance")
+	ErrAgentSubUserLimitExceeded            = errors.New("agent sub-user limit exceeded")
+	ErrAgentSubUserNotFound                 = errors.New("agent sub-user not found")
+	ErrAgentPricingTemplateNotFound         = errors.New("agent pricing template not found")
+	ErrAgentPricingTemplateInUse            = errors.New("agent pricing template is in use or default")
+	ErrAgentPricingVersionConflict          = errors.New("agent pricing template version conflict")
 )
 
 // StringListJSON stores a string slice as a JSON array in a TEXT column across
@@ -479,7 +480,7 @@ func CreateAgentTx(params CreateAgentParams) (*Agent, *User, error) {
 			if subCount > 0 {
 				return ErrAgentInvalidUser
 			}
-			// P0-5: reject binding users with active subscriptions or pending top-up orders.
+			// P0-5: reject binding users with active subscriptions or pending top-up/subscription orders.
 			if tx.Migrator().HasTable(&UserSubscription{}) {
 				var activeSubCount int64
 				if err := tx.Model(&UserSubscription{}).
@@ -500,6 +501,17 @@ func CreateAgentTx(params CreateAgentParams) (*Agent, *User, error) {
 				}
 				if pendingTopUpCount > 0 {
 					return ErrAgentUserHasPendingTopUp
+				}
+			}
+			if tx.Migrator().HasTable(&SubscriptionOrder{}) {
+				var pendingSubOrderCount int64
+				if err := tx.Model(&SubscriptionOrder{}).
+					Where("user_id = ? AND status = ?", targetUser.Id, common.TopUpStatusPending).
+					Count(&pendingSubOrderCount).Error; err != nil {
+					return err
+				}
+				if pendingSubOrderCount > 0 {
+					return ErrAgentUserHasPendingSubscriptionOrder
 				}
 			}
 		} else {

@@ -604,8 +604,8 @@ func applyRetailProjectionForTieredItem(item *model.Pricing, rEff decimal.Decima
 				item.QuotaType = 1
 			}
 		} else {
-			inCost, _, inErr := billingexpr.RunExpr(rawExpr, billingexpr.TokenParams{P: 1_000_000, C: 0, Len: 1_000_000})
-			outCost, _, outErr := billingexpr.RunExpr(rawExpr, billingexpr.TokenParams{P: 0, C: 1_000_000, Len: 1_000_000})
+			inCost, _, inErr := billingexpr.RunExpr(rawExpr, billingexpr.TokenParams{P: 1_000_000, C: 0, Len: 1000})
+			outCost, _, outErr := billingexpr.RunExpr(rawExpr, billingexpr.TokenParams{P: 0, C: 1_000_000, Len: 1000})
 			if inErr == nil && inCost > 0 {
 				inUSDPerM := decimal.NewFromFloat(inCost).Div(decimal.NewFromInt(1_000_000))
 				// ModelRatio = (USD per 1M input tokens) / 2.0 (at QuotaPerUnit = 500000).
