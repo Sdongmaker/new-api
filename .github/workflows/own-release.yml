@@ -1,0 +1,187 @@
+name: Fork Release & Auto Deploy (GHCR → OVH)
+
+on:
+  push:
+    tags:
+      - 'rel-*'
+  workflow_dispatch:
+    inputs:
+      deploy_to_ovh:
+        description: 'Deploy built image to OVH production after push'
+        required: false
+        default: false
+        type: boolean
+      version_label:
+        description: 'Optional version label injected into VERSION (e.g. v1.0.0-rc.53+fork.1)'
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: own-release-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-push:
+    name: Build & push GHCR image (linux/amd64)
+    runs-on: ubuntu-latest
+    outputs:
+      image_digest: ${{ steps.output.outputs.image_digest }}
+      release_tag: ${{ steps.version.outputs.release_tag }}
+      app_version: ${{ steps.version.outputs.app_version }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag & inject VERSION
+        id: version
+        env:
+          INPUT_VERSION_LABEL: ${{ inputs.version_label }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+
+          if [[ "${GITHUB_REF}" == refs/tags/rel-* ]]; then
+            RELEASE_TAG="${GITHUB_REF#refs/tags/}"
+            if [[ ! "${RELEASE_TAG}" =~ ^rel-[A-Za-z0-9._-]+$ ]] || [[ "${RELEASE_TAG}" == *".."* ]]; then
+              echo "::error::Invalid release tag format: ${RELEASE_TAG}"
+              exit 1
+            fi
+            # Convert rel-v1.0.0-rc.53.1 -> v1.0.0-rc.53+fork.1 so frontend semver parser accepts it
+            if [[ "${RELEASE_TAG}" =~ ^rel-(v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc|patch)(\.[0-9]+)?)?)\.([0-9]+)$ ]]; then
+              APP_VERSION="${BASH_REMATCH[1]}+fork.${BASH_REMATCH[5]}"
+            elif [[ "${RELEASE_TAG}" =~ ^rel-(v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc|patch)(\.[0-9]+)?)?)$ ]]; then
+              APP_VERSION="${BASH_REMATCH[1]}+fork"
+            else
+              APP_VERSION="${RELEASE_TAG}"
+            fi
+          else
+            TS="$(date -u +%Y%m%d%H%M%S)"
+            RELEASE_TAG="manual-${TS}-${SHORT_SHA}"
+            if [[ -n "${INPUT_VERSION_LABEL}" ]]; then
+              APP_VERSION="$(printf '%s' "${INPUT_VERSION_LABEL}" | tr -d '\r\n' | xargs)"
+              if [[ ! "${APP_VERSION}" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+                echo "::error::Invalid version_label: ${APP_VERSION}"
+                exit 1
+              fi
+            else
+              BASE_TAG="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || echo 'v0.0.0')"
+              APP_VERSION="${BASE_TAG}+manual.${SHORT_SHA}"
+            fi
+          fi
+
+          printf '%s\n' "${APP_VERSION}" > VERSION
+          echo "Resolved RELEASE_TAG=${RELEASE_TAG}"
+          echo "Resolved APP_VERSION=${APP_VERSION}"
+
+          {
+            echo "release_tag=${RELEASE_TAG}"
+            echo "app_version=${APP_VERSION}"
+            echo "short_sha=${SHORT_SHA}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@c99871dec2022cc055c062a10cc1a1310835ceb4 # v4.3.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        id: build
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          sbom: false
+          tags: |
+            ghcr.io/sdongmaker/new-api:${{ steps.version.outputs.release_tag }}
+            ghcr.io/sdongmaker/new-api:sha-${{ steps.version.outputs.short_sha }}
+            ghcr.io/sdongmaker/new-api:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/Sdongmaker/new-api
+            org.opencontainers.image.url=https://github.com/Sdongmaker/new-api
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.version.outputs.app_version }}
+            org.opencontainers.image.title=new-api (Sdongmaker fork)
+            org.opencontainers.image.description=Sdongmaker/new-api fork release image
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Export image digest & summary
+        id: output
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          RELEASE_TAG: ${{ steps.version.outputs.release_tag }}
+          APP_VERSION: ${{ steps.version.outputs.app_version }}
+          SHORT_SHA: ${{ steps.version.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Unexpected image digest: ${DIGEST}"
+            exit 1
+          fi
+          IMAGE_DIGEST="ghcr.io/sdongmaker/new-api@${DIGEST}"
+          echo "image_digest=${IMAGE_DIGEST}" >> "${GITHUB_OUTPUT}"
+
+          {
+            echo "### Fork Release Build Summary"
+            echo ""
+            echo "- **Release Tag**: \`${RELEASE_TAG}\`"
+            echo "- **App Version**: \`${APP_VERSION}\`"
+            echo "- **Commit**: \`${SHORT_SHA}\`"
+            echo "- **Image Digest**: \`${IMAGE_DIGEST}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  deploy-ovh:
+    name: Deploy to OVH production
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/rel-') || inputs.deploy_to_ovh == true
+
+    steps:
+      - name: Deploy image via restricted SSH dispatch
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_KEY: ${{ secrets.DEPLOY_KEY }}
+          DEPLOY_HOST_KEY: ${{ secrets.DEPLOY_HOST_KEY }}
+          IMAGE_DIGEST: ${{ needs.build-and-push.outputs.image_digest }}
+          RELEASE_TAG: ${{ needs.build-and-push.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${DEPLOY_HOST}" || -z "${DEPLOY_PORT}" || -z "${DEPLOY_USER}" || -z "${DEPLOY_KEY}" || -z "${DEPLOY_HOST_KEY}" ]]; then
+            echo "::error::Missing required deployment secrets"
+            exit 1
+          fi
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          trap 'rm -f ~/.ssh/deploy_key' EXIT
+
+          printf '%s\n' "${DEPLOY_KEY}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "${DEPLOY_HOST_KEY}" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+
+          ssh -i ~/.ssh/deploy_key \
+            -p "${DEPLOY_PORT}" \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile=~/.ssh/known_hosts \
+            -o ConnectTimeout=15 \
+            "${DEPLOY_USER}@${DEPLOY_HOST}" \
+            "deploy ${IMAGE_DIGEST} ${RELEASE_TAG}"
