@@ -349,6 +349,10 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	// not consume logs are kept.
 	common.SetContextKey(c, constant.ContextKeyConsumeLog, &params)
 	if !common.LogConsumeEnabled {
+		// FORK-MOUNT: agent — record profit even when consume logs are disabled
+		if OnConsumeLogRecorded != nil {
+			OnConsumeLogRecorded(c, userId, params, 0)
+		}
 		return
 	}
 	logger.LogInfo(c, common.LogText("record consume log: userId=%d, params=%s", userId, common.GetJsonString(params)))
@@ -395,6 +399,10 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	err := createLog(log)
 	if err != nil {
 		logger.LogError(c, common.LogText("failed to record log: %s", err.Error()))
+	}
+	// FORK-MOUNT: agent
+	if OnConsumeLogRecorded != nil {
+		OnConsumeLogRecorded(c, userId, params, int64(log.Id))
 	}
 	if common.DataExportEnabled {
 		var cacheReadTokens, cacheCreationTokens int

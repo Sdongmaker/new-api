@@ -17,14 +17,24 @@ func registerAgentRoutes(apiRouter *gin.RouterGroup) {
 		adminAgentRoute.GET("/:id", middleware.AdminAuth(), controller.AdminGetAgent)
 		adminAgentRoute.PUT("/:id", middleware.RootAuth(), controller.AdminUpdateAgent)
 		adminAgentRoute.POST("/:id/fund", middleware.RootAuth(), controller.AdminFundAgent)
+		adminAgentRoute.GET("/:id/wholesale-rules", middleware.AdminAuth(), controller.AdminGetAgentWholesaleRules)
+		adminAgentRoute.PUT("/:id/wholesale-rules", middleware.RootAuth(), controller.AdminUpdateAgentWholesaleRules)
+		adminAgentRoute.GET("/:id/reconcile", middleware.AdminAuth(), controller.AdminGetAgentReconcile)
+		adminAgentRoute.POST("/:id/profit/settle-now", middleware.RootAuth(), controller.AdminSettleAgentProfitNow)
 	}
 
 	agentReadRoute := apiRouter.Group("/agent")
 	agentReadRoute.Use(middleware.DisableCache(), middleware.UserAuth(), middleware.AgentAuth(true))
 	{
+		agentReadRoute.GET("/overview", controller.AgentGetOverview)
+		agentReadRoute.GET("/reconcile", controller.AgentGetReconcile)
 		agentReadRoute.GET("/sub-users", controller.AgentListSubUsers)
 		agentReadRoute.GET("/sub-users/:user_id/logs", controller.AgentGetSubUserLogs)
+		agentReadRoute.GET("/pricing/catalog", controller.AgentGetPricingCatalog)
+		agentReadRoute.GET("/pricing/templates", controller.AgentListPricingTemplates)
+		agentReadRoute.GET("/pricing/templates/:id/rules", controller.AgentGetPricingTemplateRules)
 		agentReadRoute.GET("/ledger", controller.AgentListLedger)
+		agentReadRoute.GET("/profits", controller.AgentListProfits)
 		agentReadRoute.GET("/site-config", controller.AgentGetSiteConfig)
 		agentReadRoute.GET("/audit-logs", controller.AgentListAuditLogs)
 	}
@@ -37,6 +47,11 @@ func registerAgentRoutes(apiRouter *gin.RouterGroup) {
 		agentWriteRoute.POST("/sub-users/:user_id/reset-password", controller.AgentResetSubUserPassword)
 		agentWriteRoute.POST("/sub-users/:user_id/transfer", controller.AgentTransferToSubUser)
 		agentWriteRoute.POST("/sub-users/:user_id/recall", controller.AgentRecallFromSubUser)
+		agentWriteRoute.POST("/pricing/templates", controller.AgentCreatePricingTemplate)
+		agentWriteRoute.PUT("/pricing/templates/:id", controller.AgentUpdatePricingTemplate)
+		agentWriteRoute.DELETE("/pricing/templates/:id", controller.AgentDeletePricingTemplate)
+		agentWriteRoute.PUT("/pricing/templates/:id/rules", controller.AgentUpdatePricingTemplateRules)
+		agentWriteRoute.POST("/pricing/templates/:id/batch-bind", controller.AgentBatchBindPricingTemplate)
 		agentWriteRoute.PUT("/site-config", controller.AgentUpdateSiteConfig)
 	}
 }

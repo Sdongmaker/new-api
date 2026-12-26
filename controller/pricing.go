@@ -55,6 +55,8 @@ func GetPricing(c *gin.Context) {
 			}
 		}
 	}
+	// FORK-MOUNT: agent — filter models/groups and apply retail pricebook display
+	pricing, groupRatio, usableGroup = service.ApplyAgentPricingDisplay(c, pricing, groupRatio, usableGroup)
 
 	c.JSON(200, gin.H{
 		"success":            true,

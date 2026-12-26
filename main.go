@@ -140,6 +140,7 @@ func main() {
 	}
 	// FORK-MOUNT: agent
 	service.RegisterSyncTopic(model.SyncTopicAgents, service.InvalidateAgentDomainCache)
+	service.RegisterSyncTopic(model.SyncTopicAgentPricing, service.InvalidateAgentPricingCache)
 	service.StartNodeSync()
 
 	// 热更新配置
@@ -168,6 +169,9 @@ func main() {
 
 	// Subscription quota reset task (daily/weekly/monthly/custom)
 	service.StartSubscriptionQuotaResetTask()
+
+	// FORK-MOUNT: agent — periodic batch profit settler on master node
+	service.StartAgentProfitSettler()
 
 	// Report this process as a system instance so the System Info page can show
 	// all currently alive nodes in multi-instance deployments.

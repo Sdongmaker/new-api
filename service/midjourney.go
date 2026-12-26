@@ -133,6 +133,8 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 	if err := task.UpdateBillingState(); err != nil {
 		logger.LogError(ctx, common.LogText("Midjourney refund succeeded but clearing the quota failed, task %s: %s", task.MjId, err.Error()))
 	}
+	// FORK-MOUNT: agent
+	OnAgentTaskRefunded(task.MjId, quota, reason)
 	return true
 }
 
