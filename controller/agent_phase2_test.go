@@ -508,3 +508,202 @@ func TestAgent2FACompletionCrossSubdomainBlockedAndIDORPrevented(t *testing.T) {
 	err = model.ResetAgentSubUserPassword(f.agentB.ID, f.subAUser.Id, "TamperedPass123!")
 	assert.ErrorIs(t, err, model.ErrAgentSubUserNotFound)
 }
+
+// Regression tests for P0-2 (empty intersection Fail-Close), P0-3 (Responses WS), P0-4 (Playground), P2-4 (Remix).
+func TestAgentEmptyIntersectionFailCloseAndPlaygroundResponsesGuards(t *testing.T) {
+	f := setupAgentPhase2Fixture(t)
+
+	// P0-2: Admin tightens agentA allowed_models to ["claude-3"] while subA has ["gpt-4o"] -> empty intersection!
+	tightModels := []string{"claude-3"}
+	tightGroups := []string{"vip"}
+	_, _, err := model.UpdateAgentTx(f.agentA.ID, model.UpdateAgentParams{
+		AllowedModels: &tightModels,
+		AllowedGroups: &tightGroups,
+	})
+	require.NoError(t, err)
+
+	// Empty intersection MUST deny ALL models & groups (Fail-Close, NEVER unrestricted!).
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	c.Request.Host = "alice.28.al"
+	c.Set("id", f.subAUser.Id)
+	common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+	checkErr := service.CheckAgentRelayAccess(c, "o3-pro")
+	require.NotNil(t, checkErr)
+	assert.Equal(t, http.StatusForbidden, checkErr.StatusCode)
+
+	filteredModels := service.FilterModelsForAgentContext(c, f.subAUser.Id, []string{"gpt-4o", "claude-3", "o3-pro"})
+	assert.Empty(t, filteredModels, "empty intersection must filter out all models")
+	filteredGroups := service.FilterGroupsForAgentContext(c, f.subAUser.Id, []string{"default", "vip"})
+	assert.Empty(t, filteredGroups, "empty intersection must filter out all groups")
+
+	// P0-4: Suspended agent on primary domain (Playground path without TokenAuth) is denied.
+	suspended := model.AgentStatusSuspended
+	_, _, err = model.UpdateAgentTx(f.agentA.ID, model.UpdateAgentParams{Status: &suspended})
+	require.NoError(t, err)
+	pgRec := httptest.NewRecorder()
+	pgCtx, _ := gin.CreateTestContext(pgRec)
+	pgCtx.Request = httptest.NewRequest(http.MethodPost, "/pg/chat/completions", nil)
+	pgCtx.Request.Host = "new.28.al"
+	pgCtx.Set("id", f.agentAUser.Id)
+	pgErr := service.CheckAgentRelayAccess(pgCtx, "claude-3")
+	require.NotNil(t, pgErr)
+	assert.Equal(t, http.StatusForbidden, pgErr.StatusCode)
+	assert.Equal(t, "AGENT_SUSPENDED", pgErr.Code)
+
+	// P0-4: Re-activate agentA and verify Playground group override to disallowed group is rejected.
+	active := model.AgentStatusActive
+	origModels := []string{"gpt-4o"}
+	origGroups := []string{"default"}
+	_, _, err = model.UpdateAgentTx(f.agentA.ID, model.UpdateAgentParams{
+		Status: &active, AllowedModels: &origModels, AllowedGroups: &origGroups,
+	})
+	require.NoError(t, err)
+	pgSubRec := httptest.NewRecorder()
+	pgSubCtx, _ := gin.CreateTestContext(pgSubRec)
+	pgSubCtx.Request = httptest.NewRequest(http.MethodPost, "/pg/chat/completions", nil)
+	pgSubCtx.Request.Host = "alice.28.al"
+	pgSubCtx.Set("id", f.subAUser.Id)
+	common.SetContextKey(pgSubCtx, constant.ContextKeyUsingGroup, "vip")
+	assert.False(t, middleware.CheckAgentRelayGroup(pgSubCtx))
+	assert.Equal(t, http.StatusForbidden, pgSubRec.Code)
+}
+
+// Regression test for P0-5 (agent self blocked from platform funding/subscriptions) & P1-8 (DeleteSelf/DeleteUser blocked).
+func TestAgentClosedFundingAndDeleteGuards(t *testing.T) {
+	f := setupAgentPhase2Fixture(t)
+	require.NoError(t, f.db.AutoMigrate(&model.TopUp{}, &model.UserSubscription{}))
+
+	// P0-5: BOTH agent self AND sub-user are blocked from platform funding endpoints.
+	for _, uid := range []int{f.agentAUser.Id, f.subAUser.Id} {
+		engine := gin.New()
+		engine.POST("/api/user/checkin", func(c *gin.Context) {
+			c.Set("id", uid)
+			c.Next()
+		}, middleware.RejectAgentOrSubUserPlatformFunding(), func(c *gin.Context) {
+			c.JSON(http.StatusOK, gin.H{"success": true})
+		})
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/user/checkin", nil))
+		assert.Equal(t, http.StatusForbidden, rec.Code, "user %d must be blocked from platform funding", uid)
+	}
+
+	// P0-5: AdminCompleteTopUp rejects pending order belonging to an agent.
+	require.NoError(t, f.db.Create(&model.TopUp{UserId: f.agentAUser.Id, TradeNo: "AGENT-TOPUP-1", Status: common.TopUpStatusPending}).Error)
+	topupRec := httptest.NewRecorder()
+	topupCtx, _ := gin.CreateTestContext(topupRec)
+	body, _ := common.Marshal(AdminCompleteTopupRequest{TradeNo: "AGENT-TOPUP-1"})
+	topupCtx.Request = httptest.NewRequest(http.MethodPost, "/api/user/topup/complete", bytes.NewReader(body))
+	topupCtx.Request.Header.Set("Content-Type", "application/json")
+	AdminCompleteTopUp(topupCtx)
+	assert.Contains(t, topupRec.Body.String(), "Quota for agents and sub-users must be managed through the agent funding flow")
+
+	// P1-8: DeleteUser rejects deleting an agent or sub-user.
+	delRec := httptest.NewRecorder()
+	delCtx, _ := gin.CreateTestContext(delRec)
+	delCtx.Params = gin.Params{{Key: "id", Value: fmt.Sprintf("%d", f.agentAUser.Id)}}
+	delCtx.Set("role", common.RoleRootUser)
+	DeleteUser(delCtx)
+	assert.Contains(t, delRec.Body.String(), "Agent and sub-user accounts cannot be deleted directly")
+}
+
+// Regression test for P0-8: strict HTML allowlist sanitization on footer_html & length limits.
+func TestAgentFooterHTMLSanitizationAndSiteConfigValidation(t *testing.T) {
+	malicious := `<p>Hello <strong>World</strong></p><script>alert(1)</script><style>body{display:none}</style><iframe src="https://evil.tld" style="position:fixed;inset:0"></iframe><svg onload="alert(2)"></svg><a href="javascript:alert(3)">bad</a><a href="https://good.example/terms" onclick="evil()">Terms</a>`
+	sanitized, err := service.SanitizeAgentFooterHTML(malicious)
+	require.NoError(t, err)
+	assert.NotContains(t, sanitized, "<script")
+	assert.NotContains(t, sanitized, "alert(1)")
+	assert.NotContains(t, sanitized, "<style")
+	assert.NotContains(t, sanitized, "display:none")
+	assert.NotContains(t, sanitized, "<iframe")
+	assert.NotContains(t, sanitized, "<svg")
+	assert.NotContains(t, sanitized, "javascript:")
+	assert.NotContains(t, sanitized, "onclick")
+	assert.Contains(t, sanitized, `<p>Hello <strong>World</strong></p>`)
+	assert.Contains(t, sanitized, `<a href="https://good.example/terms" rel="noopener noreferrer">Terms</a>`)
+
+	// Exceeding max lengths must be rejected.
+	_, err = service.SanitizeAgentFooterHTML(string(bytes.Repeat([]byte("a"), 2049)))
+	assert.Error(t, err)
+	_, err = service.ValidateAgentBrandName(string(bytes.Repeat([]byte("b"), 65)))
+	assert.Error(t, err)
+	_, err = service.ValidateAgentContactInfo(string(bytes.Repeat([]byte("c"), 256)))
+	assert.Error(t, err)
+}
+
+// Regression test for P1-4 (/api/ratio_config, /api/user/groups, tiered_expr projection), P1-5 (TryUserAuth & TokenAuthReadOnly), P2-5 (SendEmailVerification).
+func TestAgentSubdomainInfoIsolationAndReadOnlyAuthGuards(t *testing.T) {
+	f := setupAgentPhase2Fixture(t)
+
+	// P1-4: /api/ratio_config returns 403 on agent subdomain.
+	ratioRec := httptest.NewRecorder()
+	ratioCtx, _ := gin.CreateTestContext(ratioRec)
+	ratioCtx.Request = httptest.NewRequest(http.MethodGet, "/api/ratio_config", nil)
+	ratioCtx.Request.Host = "alice.28.al"
+	GetRatioConfig(ratioCtx)
+	assert.Equal(t, http.StatusForbidden, ratioRec.Code)
+
+	// P1-4: ApplyAgentPricingDisplay strips raw platform BillingExpr and projects retail-scaled pricing.
+	pricingCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	pricingCtx.Request = httptest.NewRequest(http.MethodGet, "/api/pricing", nil)
+	pricingCtx.Request.Host = "alice.28.al"
+	pricingCtx.Set("id", f.subAUser.Id)
+	projected, _, _ := service.ApplyAgentPricingDisplay(pricingCtx, []model.Pricing{
+		{
+			ModelName:   "gpt-4o",
+			EnableGroup: []string{"default"},
+			BillingMode: "tiered_expr",
+			BillingExpr: `tier("standard", p * 2 + c * 8)`,
+		},
+		{
+			ModelName:   "unauthorized-model",
+			EnableGroup: []string{"default"},
+			ModelRatio:  5.0,
+		},
+	}, map[string]float64{"default": 1.0, "vip": 2.0}, map[string]string{"default": "Default", "vip": "VIP"})
+	require.Len(t, projected, 1)
+	assert.Equal(t, "gpt-4o", projected[0].ModelName)
+	assert.Empty(t, projected[0].BillingExpr, "raw platform BillingExpr must never leak")
+	assert.Empty(t, projected[0].BillingMode)
+	assert.Greater(t, projected[0].ModelRatio, 0.0)
+
+	// P1-5: TokenAuthReadOnly blocks cross-agent subdomain access.
+	roRec := httptest.NewRecorder()
+	roCtx, _ := gin.CreateTestContext(roRec)
+	roCtx.Request = httptest.NewRequest(http.MethodGet, "/api/usage/token/", nil)
+	roCtx.Request.Host = "bob.28.al"
+	assert.False(t, middleware.CheckAgentTokenReadOnlyAccess(roCtx, f.subAUser.Id))
+	assert.Equal(t, http.StatusForbidden, roRec.Code)
+
+	// P1-5: TryUserAuth degrades cross-subdomain JWT to anonymous.
+	bundle, err := service.CreateLoginSession(f.subAUser.Id, "password", "127.0.0.1", "test-ua")
+	require.NoError(t, err)
+	tryEngine := gin.New()
+	tryEngine.Use(middleware.AgentDomainResolver(), middleware.TryUserAuth())
+	tryEngine.GET("/api/pricing", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"uid": c.GetInt("id")})
+	})
+	tryReq := httptest.NewRequest(http.MethodGet, "/api/pricing", nil)
+	tryReq.Host = "bob.28.al"
+	tryReq.Header.Set("Authorization", "Bearer "+bundle.AccessToken)
+	tryRec := httptest.NewRecorder()
+	tryEngine.ServeHTTP(tryRec, tryReq)
+	assert.Contains(t, tryRec.Body.String(), `"uid":0`, "cross-subdomain JWT in TryUserAuth must be treated as anonymous")
+
+	// P2-5: SendEmailVerification respects agent AllowSelfRegister=0.
+	zero := 0
+	_, _, err = model.UpdateAgentTx(f.agentA.ID, model.UpdateAgentParams{AllowSelfRegister: &zero})
+	require.NoError(t, err)
+	_ = service.InvalidateAgentDomainCache(t.Context())
+	oldEmailVer := common.EmailVerificationEnabled
+	common.EmailVerificationEnabled = true
+	t.Cleanup(func() { common.EmailVerificationEnabled = oldEmailVer })
+	verRec := httptest.NewRecorder()
+	verCtx, _ := gin.CreateTestContext(verRec)
+	verCtx.Request = httptest.NewRequest(http.MethodGet, "/api/verification?email=new@test.com", nil)
+	verCtx.Request.Host = "alice.28.al"
+	SendEmailVerification(verCtx)
+	assert.Contains(t, verRec.Body.String(), "New user registration has been disabled by administrator")
+}

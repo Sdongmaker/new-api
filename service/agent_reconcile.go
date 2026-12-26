@@ -41,7 +41,8 @@ func ReconcileAgent(agentID int64) (*AgentReconcileReport, error) {
 	}
 
 	var agentUser model.User
-	if err := model.DB.Where("id = ?", agent.UserID).First(&agentUser).Error; err != nil {
+	// P1-8: use Unscoped() so reconciliation never breaks if a user row was soft-deleted.
+	if err := model.DB.Unscoped().Where("id = ?", agent.UserID).First(&agentUser).Error; err != nil {
 		return nil, err
 	}
 

@@ -1,7 +1,6 @@
 package service
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -10,16 +9,42 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/agent_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/shopspring/decimal"
-	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
-const agentConsumeSeqContextKey = "agent_consume_seq"
+const (
+	agentConsumeSeqContextKey = "agent_consume_seq"
+	agentTaskStatusContextKey = "agent_task_status"
+	maxAgentSettleBatchesTick = 10
+)
 
 func init() {
 	model.OnConsumeLogRecorded = OnConsumeSettled
+}
+
+// SetAgentTaskStatus records the exact task status on gin.Context right before
+// RecordConsumeLog so OnConsumeSettled strictly distinguishes terminal SUCCESS
+// from in-flight SUBMITTED/QUEUED/IN_PROGRESS or FAILURE (P0-6 & P0-7).
+func SetAgentTaskStatus(c *gin.Context, status model.TaskStatus) {
+	if c == nil || status == "" {
+		return
+	}
+	c.Set(agentTaskStatusContextKey, status)
+}
+
+func getAgentTaskStatus(c *gin.Context) model.TaskStatus {
+	if c == nil {
+		return ""
+	}
+	if v, ok := c.Get(agentTaskStatusContextKey); ok {
+		if st, ok := v.(model.TaskStatus); ok {
+			return st
+		}
+	}
+	return ""
 }
 
 // SplitRetailQuota splits a settled integer retailQuota into wholesaleQuota and
@@ -49,25 +74,24 @@ func SplitRetailQuota(retailQuota int64, wholesaleFinal, retailFinal decimal.Dec
 // OnConsumeSettled captures every settled sub-user consumption into
 // agent_profit_records (always starting in 'pending' status).
 func OnConsumeSettled(c *gin.Context, userId int, params model.RecordConsumeLogParams, logId int64) {
+	// Release any in-flight pre-consume daily/total quota reservation on settle.
+	ReleaseAgentPreConsumeQuota(c)
+
 	if !agent_setting.IsEnabled() || userId <= 0 || model.DB == nil {
 		return
 	}
 
 	snap := GetAgentPricingSnapshot(c)
 	if snap == nil || snap.SubUserID != userId {
-		// Fallback resolution when HandleGroupRatio wasn't invoked on c (e.g. direct call).
+		// P1-3: Never treat params.Other["group_ratio"] (which already contains R_final)
+		// as upstream G. Resolve true upstream group ratio from ratio_setting directly.
 		relayCtx, err := ResolveAgentRelayContextForUser(userId)
 		if err != nil || relayCtx == nil || !relayCtx.IsSubUser || relayCtx.Agent == nil || relayCtx.SubUser == nil {
 			return
 		}
-		upstreamG := 1.0
-		if params.Other != nil {
-			if gv, ok := params.Other.PublicValue("group_ratio"); ok {
-				if gf, ok := toFloat64(gv); ok && gf >= 0 {
-					upstreamG = gf
-				}
-			}
-		}
+		upstreamG := resolveTrueUpstreamGroupRatio(userId, params.Group)
+		common.SysError(common.LogText("agent OnConsumeSettled fallback pricing (missing snapshot): user=%d model=%s group=%s upstream_g=%.6f",
+			userId, params.ModelName, params.Group, upstreamG))
 		snap, err = ComputeAgentModelPricing(relayCtx.Agent.ID, relayCtx.SubUser.PricingTemplateID, userId, params.ModelName, upstreamG)
 		if err != nil {
 			common.SysError(common.LogText("agent OnConsumeSettled fallback pricing error: user=%d model=%s err=%v", userId, params.ModelName, err))
@@ -85,15 +109,23 @@ func OnConsumeSettled(c *gin.Context, userId int, params model.RecordConsumeLogP
 	if c != nil {
 		requestID = c.GetString(common.RequestIdKey)
 	}
-	isTask, taskSync, taskID := extractTaskMetadata(params)
-	isAsync := isTask && !taskSync && taskID != ""
+	taskStatus := getAgentTaskStatus(c)
+	isTask, taskSyncTerminal, taskID := extractTaskMetadata(params, taskStatus)
+
+	// P0-7: Never create pending profit for an immediately failed task.
+	if isTask && taskStatus == model.TaskStatusFailure {
+		return
+	}
+
+	// P0-7: Any task (including ProtocolOpenAIImage) is async/locked unless its
+	// actual task status is already terminal SUCCESS.
+	isAsync := isTask && !taskSyncTerminal && taskID != ""
 
 	sourceEventKey := buildSourceEventKey(c, requestID, taskID)
 	now := common.GetTimestamp()
 	settleEligible := 1
 	settleAfter := now + int64(agent_setting.ProfitSyncDelaySeconds())
 	if isAsync {
-		// Async task profits stay locked in pending until terminal SUCCESS.
 		settleEligible = 0
 		settleAfter = 0
 	}
@@ -135,20 +167,31 @@ func OnConsumeSettled(c *gin.Context, userId int, params model.RecordConsumeLogP
 		return
 	}
 	if res.RowsAffected > 0 && retailQuota > 0 {
-		AdjustSubUserDailyConsumedQuota(userId, retailQuota)
+		AdjustSubUserDailyConsumedQuota(userId, retailQuota, now)
 	}
 }
 
-func extractTaskMetadata(params model.RecordConsumeLogParams) (isTask bool, taskSync bool, taskID string) {
+func resolveTrueUpstreamGroupRatio(userID int, usingGroup string) float64 {
+	userGroup, _ := model.GetUserGroup(userID, false)
+	if usingGroup == "" {
+		usingGroup = userGroup
+	}
+	if r, ok := ratio_setting.GetGroupGroupRatio(userGroup, usingGroup); ok {
+		return r
+	}
+	return ratio_setting.GetGroupRatio(usingGroup)
+}
+
+func extractTaskMetadata(params model.RecordConsumeLogParams, taskStatus model.TaskStatus) (isTask bool, taskSyncTerminal bool, taskID string) {
 	if params.Other != nil {
 		if v, ok := params.Other.PublicValue("is_task"); ok {
 			if b, ok := v.(bool); ok && b {
 				isTask = true
 			}
 		}
-		if v, ok := params.Other.PublicValue("task_sync"); ok {
+		if v, ok := params.Other.PublicValue("task_sync_terminal"); ok {
 			if b, ok := v.(bool); ok && b {
-				taskSync = true
+				taskSyncTerminal = true
 			}
 		}
 		if v, ok := params.Other.PublicValue("task_id"); ok {
@@ -157,7 +200,10 @@ func extractTaskMetadata(params model.RecordConsumeLogParams) (isTask bool, task
 			}
 		}
 	}
-	// Detect Midjourney async submission (Content carries action + id params).
+	if taskStatus == model.TaskStatusSuccess {
+		taskSyncTerminal = true
+	}
+	// Secondary fallback if an external caller only passed MJ params in Content.
 	if taskID == "" {
 		for _, msg := range params.Content {
 			if msg == nil || msg.Params == nil {
@@ -172,7 +218,7 @@ func extractTaskMetadata(params model.RecordConsumeLogParams) (isTask bool, task
 			}
 		}
 	}
-	return isTask, taskSync, taskID
+	return isTask, taskSyncTerminal, taskID
 }
 
 func buildSourceEventKey(c *gin.Context, requestID, taskID string) string {
@@ -219,215 +265,36 @@ func OnAgentTaskRecalculated(taskID string, actualQuota int) {
 	if actualQuota < 0 {
 		actualQuota = 0
 	}
-	now := common.GetTimestamp()
-	var agentUserID int
-	var agentWalletDelta int64
-	var subUserID int
-	var retailDelta int64
-
-	err := model.DB.Transaction(func(tx *gorm.DB) error {
-		var probe model.AgentProfitRecord
-		if err := tx.Where("source_task_id = ?", taskID).First(&probe).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil
-			}
-			return err
-		}
-
-		// Fixed lock order: agents -> users -> agent_profit_records
-		var agent model.Agent
-		if err := lockForUpdateTx(tx).Where("id = ?", probe.AgentID).First(&agent).Error; err != nil {
-			return err
-		}
-		agentUserID = agent.UserID
-
-		var agentUser model.User
-		if err := lockForUpdateTx(tx).Where("id = ?", agent.UserID).First(&agentUser).Error; err != nil {
-			return err
-		}
-
-		var rec model.AgentProfitRecord
-		if err := lockForUpdateTx(tx).Where("id = ?", probe.ID).First(&rec).Error; err != nil {
-			return err
-		}
-		if rec.Status == model.AgentProfitStatusReversed {
-			return nil
-		}
-
-		wRatio, _ := rec.WholesaleRatio.Decimal()
-		rRatio, _ := rec.RetailRatio.Decimal()
-		newRetail := int64(actualQuota)
-		newWholesale, newProfit := SplitRetailQuota(newRetail, wRatio, rRatio)
-		oldRetail := rec.RetailQuota
-		oldProfit := rec.ProfitQuota
-		subUserID = rec.SubUserID
-		retailDelta = newRetail - oldRetail
-
-		if rec.Status == model.AgentProfitStatusPending {
-			return tx.Model(&model.AgentProfitRecord{}).Where("id = ?", rec.ID).Updates(map[string]any{
-				"retail_quota":    newRetail,
-				"wholesale_quota": newWholesale,
-				"profit_quota":    newProfit,
-				"updated_at":      now,
-			}).Error
-		}
-
-		// Rare settled task recalculation: adjust agent wallet by profitDelta.
-		profitDelta := newProfit - oldProfit
-		if profitDelta != 0 {
-			before := int64(agentUser.Quota)
-			after := before + profitDelta
-			if err := tx.Model(&model.User{}).Where("id = ?", agentUser.Id).Update("quota", after).Error; err != nil {
-				return err
-			}
-			ledgerType := model.AgentLedgerTypeProfitSettle
-			amount := profitDelta
-			if profitDelta < 0 {
-				ledgerType = model.AgentLedgerTypeProfitReversal
-				amount = -profitDelta
-			}
-			ledger := model.AgentLedger{
-				IdempotencyKey:   fmt.Sprintf("profit_recalc:%d:%d", rec.ID, now),
-				AgentID:          rec.AgentID,
-				SubUserID:        rec.SubUserID,
-				Type:             ledgerType,
-				Amount:           amount,
-				AgentQuotaBefore: before,
-				AgentQuotaAfter:  after,
-				OperatorUserID:   0,
-				OperatorRole:     "system",
-				RefID:            taskID,
-				Remark:           "Async task recalculation profit adjustment",
-				CreatedAt:        now,
-			}
-			if err := tx.Create(&ledger).Error; err != nil {
-				return err
-			}
-			agentWalletDelta = profitDelta
-		}
-		return tx.Model(&model.AgentProfitRecord{}).Where("id = ?", rec.ID).Updates(map[string]any{
-			"retail_quota":    newRetail,
-			"wholesale_quota": newWholesale,
-			"profit_quota":    newProfit,
-			"updated_at":      now,
-		}).Error
-	})
+	out, err := model.RecalculateAgentProfitRecordTx(taskID, int64(actualQuota), common.GetTimestamp(), SplitRetailQuota)
 	if err != nil {
 		common.SysError(common.LogText("failed to recalculate agent profit for task %s: %v", taskID, err))
 		return
 	}
-	if agentWalletDelta != 0 {
-		model.SyncAgentUserQuotaCacheDelta(agentUserID, agentWalletDelta)
+	if out.AgentWalletDelta != 0 {
+		model.SyncAgentUserQuotaCacheDelta(out.AgentUserID, out.AgentWalletDelta)
 	}
-	if retailDelta != 0 {
-		AdjustSubUserDailyConsumedQuota(subUserID, retailDelta)
+	if out.RetailDelta != 0 {
+		AdjustSubUserDailyConsumedQuota(out.SubUserID, out.RetailDelta, out.RecordCreatedAt)
 	}
 }
 
 // OnAgentTaskRefunded handles async task failure/refund:
-//   - If still 'pending': transitions directly to 'reversed' with ZERO wallet change (anti-exploitation!).
+//   - If still 'pending': transitions directly to 'reversed' with ZERO wallet change.
 //   - If already 'settled' (late refund): reverses profit from agent wallet + writes profit_reversal ledger.
 func OnAgentTaskRefunded(taskID string, refundedQuota int, reason string) {
 	if !agent_setting.IsEnabled() || strings.TrimSpace(taskID) == "" || model.DB == nil {
 		return
 	}
-	now := common.GetTimestamp()
-	var agentUserID int
-	var agentWalletDelta int64
-	var subUserID int
-	var reversedRetail int64
-
-	err := model.DB.Transaction(func(tx *gorm.DB) error {
-		var probe model.AgentProfitRecord
-		if err := tx.Where("source_task_id = ?", taskID).First(&probe).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil
-			}
-			return err
-		}
-
-		// Fixed lock order: agents -> users -> agent_profit_records
-		var agent model.Agent
-		if err := lockForUpdateTx(tx).Where("id = ?", probe.AgentID).First(&agent).Error; err != nil {
-			return err
-		}
-		agentUserID = agent.UserID
-
-		var agentUser model.User
-		if err := lockForUpdateTx(tx).Where("id = ?", agent.UserID).First(&agentUser).Error; err != nil {
-			return err
-		}
-
-		var rec model.AgentProfitRecord
-		if err := lockForUpdateTx(tx).Where("id = ?", probe.ID).First(&rec).Error; err != nil {
-			return err
-		}
-		if rec.Status == model.AgentProfitStatusReversed {
-			return nil
-		}
-
-		subUserID = rec.SubUserID
-		reversedRetail = rec.RetailQuota
-		if len(reason) > 255 {
-			reason = reason[:255]
-		}
-
-		if rec.Status == model.AgentProfitStatusPending {
-			return tx.Model(&model.AgentProfitRecord{}).Where("id = ?", rec.ID).Updates(map[string]any{
-				"status":          model.AgentProfitStatusReversed,
-				"settle_eligible": 0,
-				"reversed_at":     now,
-				"reverse_reason":  reason,
-				"updated_at":      now,
-			}).Error
-		}
-
-		// Late refund on an already settled record: reverse profit from agent wallet.
-		var revLedgerID int64
-		if rec.ProfitQuota > 0 {
-			before := int64(agentUser.Quota)
-			after := before - rec.ProfitQuota
-			if err := tx.Model(&model.User{}).Where("id = ?", agentUser.Id).Update("quota", after).Error; err != nil {
-				return err
-			}
-			ledger := model.AgentLedger{
-				IdempotencyKey:   fmt.Sprintf("profit_rev:%d", rec.ID),
-				AgentID:          rec.AgentID,
-				SubUserID:        rec.SubUserID,
-				Type:             model.AgentLedgerTypeProfitReversal,
-				Amount:           rec.ProfitQuota,
-				AgentQuotaBefore: before,
-				AgentQuotaAfter:  after,
-				OperatorUserID:   0,
-				OperatorRole:     "system",
-				RefID:            taskID,
-				Remark:           reason,
-				CreatedAt:        now,
-			}
-			if err := tx.Create(&ledger).Error; err != nil {
-				return err
-			}
-			revLedgerID = ledger.ID
-			agentWalletDelta = -rec.ProfitQuota
-		}
-		return tx.Model(&model.AgentProfitRecord{}).Where("id = ?", rec.ID).Updates(map[string]any{
-			"status":            model.AgentProfitStatusReversed,
-			"settle_eligible":   0,
-			"reversed_at":       now,
-			"reverse_reason":    reason,
-			"reverse_ledger_id": revLedgerID,
-			"updated_at":        now,
-		}).Error
-	})
+	out, err := model.RefundAgentProfitRecordTx(taskID, reason, common.GetTimestamp())
 	if err != nil {
 		common.SysError(common.LogText("failed to reverse agent profit for task %s: %v", taskID, err))
 		return
 	}
-	if agentWalletDelta != 0 {
-		model.SyncAgentUserQuotaCacheDelta(agentUserID, agentWalletDelta)
+	if out.AgentWalletDelta != 0 {
+		model.SyncAgentUserQuotaCacheDelta(out.AgentUserID, out.AgentWalletDelta)
 	}
-	if reversedRetail > 0 {
-		AdjustSubUserDailyConsumedQuota(subUserID, -reversedRetail)
+	if out.RetailDelta != 0 {
+		AdjustSubUserDailyConsumedQuota(out.SubUserID, out.RetailDelta, out.RecordCreatedAt)
 	}
 }
 
@@ -438,7 +305,8 @@ type AgentProfitSettleResult struct {
 }
 
 // SettleDueAgentProfits batches eligible pending profit records into agent wallets.
-// When filterAgentID > 0, only that agent is settled.
+// P1-6: uses leading index idx_apr_settle_due and drains up to 10 batches per
+// agent per tick (5,000 records/tick) so high-throughput queues do not fall behind.
 func SettleDueAgentProfits(filterAgentID int64, batchLimit int) (AgentProfitSettleResult, error) {
 	var totalResult AgentProfitSettleResult
 	if model.DB == nil {
@@ -462,133 +330,33 @@ func SettleDueAgentProfits(filterAgentID int64, batchLimit int) (AgentProfitSett
 	}
 
 	for _, agentID := range agentIDs {
-		cnt, profit, err := settleSingleAgentBatch(agentID, batchLimit, now)
-		if err != nil {
-			common.SysError(common.LogText("agent profit batch settle failed for agent %d: %v", agentID, err))
-			if filterAgentID > 0 {
-				return totalResult, err
+		var agentRecords int64
+		var agentProfit int64
+		for range maxAgentSettleBatchesTick {
+			cnt, profit, agentUserID, err := model.SettleSingleAgentProfitBatchTx(agentID, batchLimit, now)
+			if err != nil {
+				common.SysError(common.LogText("agent profit batch settle failed for agent %d: %v", agentID, err))
+				if filterAgentID > 0 {
+					return totalResult, err
+				}
+				break
 			}
-			continue
+			if profit > 0 {
+				model.SyncAgentUserQuotaCacheDelta(agentUserID, profit)
+			}
+			agentRecords += cnt
+			agentProfit += profit
+			if cnt < int64(batchLimit) {
+				break
+			}
 		}
-		if cnt > 0 {
-			totalResult.SettledRecords += cnt
-			totalResult.SettledProfit += profit
+		if agentRecords > 0 {
+			totalResult.SettledRecords += agentRecords
+			totalResult.SettledProfit += agentProfit
 			totalResult.AgentsSettled++
 		}
 	}
 	return totalResult, nil
-}
-
-func settleSingleAgentBatch(agentID int64, batchLimit int, now int64) (int64, int64, error) {
-	var settledCount int64
-	var batchProfit int64
-	var agentUserID int
-
-	err := model.DB.Transaction(func(tx *gorm.DB) error {
-		// Fixed lock order: 1. agents -> 2. users -> 3. agent_profit_records
-		var agent model.Agent
-		if err := lockForUpdateTx(tx).Where("id = ?", agentID).First(&agent).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return model.ErrAgentNotFound
-			}
-			return err
-		}
-		agentUserID = agent.UserID
-
-		var agentUser model.User
-		if err := lockForUpdateTx(tx).Where("id = ?", agent.UserID).First(&agentUser).Error; err != nil {
-			return err
-		}
-
-		var pending []*model.AgentProfitRecord
-		if err := lockForUpdateTx(tx).
-			Where("agent_id = ? AND status = ? AND settle_eligible = 1 AND settle_after <= ?", agentID, model.AgentProfitStatusPending, now).
-			Order("id asc").
-			Limit(batchLimit).
-			Find(&pending).Error; err != nil {
-			return err
-		}
-		if len(pending) == 0 {
-			return nil
-		}
-
-		ids := make([]int64, 0, len(pending))
-		var sumProfit int64
-		for _, rec := range pending {
-			if rec.Status != model.AgentProfitStatusPending || rec.SettleEligible != 1 {
-				continue
-			}
-			if rec.ProfitQuota < 0 {
-				continue
-			}
-			if sumProfit > int64(common.MaxWalletQuota)-rec.ProfitQuota {
-				return model.ErrWalletQuotaLimitExceeded
-			}
-			sumProfit += rec.ProfitQuota
-			ids = append(ids, rec.ID)
-		}
-		if len(ids) == 0 {
-			return nil
-		}
-		if err := common.ValidateWalletQuota(int(sumProfit)); err != nil {
-			return err
-		}
-
-		before := int64(agentUser.Quota)
-		if before > int64(common.MaxWalletQuota)-sumProfit {
-			return model.ErrWalletQuotaLimitExceeded
-		}
-		after := before + sumProfit
-		batchID := "pb-" + common.GetUUID()
-		var ledgerID int64
-
-		if sumProfit > 0 {
-			if err := tx.Model(&model.User{}).Where("id = ?", agentUser.Id).Update("quota", after).Error; err != nil {
-				return err
-			}
-			ledger := model.AgentLedger{
-				IdempotencyKey:   "profit_batch:" + batchID,
-				AgentID:          agentID,
-				SubUserID:        0,
-				Type:             model.AgentLedgerTypeProfitSettle,
-				Amount:           sumProfit,
-				AgentQuotaBefore: before,
-				AgentQuotaAfter:  after,
-				OperatorUserID:   0,
-				OperatorRole:     "system",
-				RefID:            batchID,
-				Remark:           fmt.Sprintf("Settled %d profit records", len(ids)),
-				CreatedAt:        now,
-			}
-			if err := tx.Create(&ledger).Error; err != nil {
-				return err
-			}
-			ledgerID = ledger.ID
-		}
-
-		if err := tx.Model(&model.AgentProfitRecord{}).
-			Where("id IN ?", ids).
-			Updates(map[string]any{
-				"status":              model.AgentProfitStatusSettled,
-				"settled_at":          now,
-				"settlement_batch_id": batchID,
-				"ledger_id":           ledgerID,
-				"updated_at":          now,
-			}).Error; err != nil {
-			return err
-		}
-
-		settledCount = int64(len(ids))
-		batchProfit = sumProfit
-		return nil
-	})
-	if err != nil {
-		return 0, 0, err
-	}
-	if batchProfit > 0 {
-		model.SyncAgentUserQuotaCacheDelta(agentUserID, batchProfit)
-	}
-	return settledCount, batchProfit, nil
 }
 
 var startAgentSettlerOnce sync.Once
@@ -613,28 +381,6 @@ func StartAgentProfitSettler() {
 			}
 		}()
 	})
-}
-
-func lockForUpdateTx(tx *gorm.DB) *gorm.DB {
-	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
-		return tx
-	}
-	return tx.Clauses(clause.Locking{Strength: "UPDATE"})
-}
-
-func toFloat64(v any) (float64, bool) {
-	switch n := v.(type) {
-	case float64:
-		return n, true
-	case float32:
-		return float64(n), true
-	case int:
-		return float64(n), true
-	case int64:
-		return float64(n), true
-	default:
-		return 0, false
-	}
 }
 
 func boolToInt(b bool) int {

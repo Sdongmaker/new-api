@@ -75,6 +75,17 @@ func serveTaskPluginImageProtocol(c *gin.Context, pinned pluginruntime.PinnedEnd
 		if taskErr = relay.ResolveOriginTask(c, relayInfo); taskErr != nil {
 			return
 		}
+		// FORK-MOUNT: agent — enforce model whitelist & limits on resolved remix origin model
+		if relayInfo.OriginModelName != "" {
+			if agentErr := service.CheckAgentRelayAccess(c, relayInfo.OriginModelName); agentErr != nil {
+				taskErr = &dto.TaskError{
+					Code:       agentErr.Code,
+					Message:    agentErr.Message,
+					StatusCode: agentErr.StatusCode,
+				}
+				return
+			}
+		}
 		if taskErr = relay.ApplyOriginTaskAffinity(c, relayInfo); taskErr != nil {
 			return
 		}

@@ -61,10 +61,11 @@ func GetAgentFromContext(c *gin.Context) (*model.Agent, bool) {
 	return agent, ok && agent != nil
 }
 
-// RejectAgentSubUserPlatformFunding blocks agent sub-users from platform-direct
-// top-up, online payments, subscription purchases, affiliate transfer, and daily
-// check-in so the closed prepaid reconciliation identity holds unconditionally.
-func RejectAgentSubUserPlatformFunding() gin.HandlerFunc {
+// RejectAgentOrSubUserPlatformFunding blocks BOTH agents and agent sub-users
+// from platform-direct top-up, online payments, subscription purchases, affiliate
+// transfer, and daily check-in so the closed prepaid reconciliation identity holds
+// unconditionally (P0-5).
+func RejectAgentOrSubUserPlatformFunding() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if !agent_setting.IsEnabled() {
 			c.Next()
@@ -75,10 +76,21 @@ func RejectAgentSubUserPlatformFunding() gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		if _, err := model.GetAgentSubUserByUserID(userID); err == nil {
-			abortWithWebMessage(c, http.StatusForbidden, "AGENT_SUB_USER_FUNDING_DISABLED", common.NewMessage("This feature is managed by your agent. Please contact your agent for top-up."))
+		isAgent, isSubUser, err := model.IsUserAgentOrSubUser(userID)
+		if err != nil {
+			abortWithWebMessage(c, http.StatusServiceUnavailable, "AGENT_LOOKUP_FAILED", common.NewMessage("Database error, please contact the administrator"))
+			return
+		}
+		if isAgent || isSubUser {
+			abortWithWebMessage(c, http.StatusForbidden, "AGENT_PLATFORM_FUNDING_DISABLED", common.NewMessage("This feature is managed by your agent. Please contact your agent for top-up."))
 			return
 		}
 		c.Next()
 	}
+}
+
+// RejectAgentSubUserPlatformFunding is kept as a compatibility alias to
+// RejectAgentOrSubUserPlatformFunding.
+func RejectAgentSubUserPlatformFunding() gin.HandlerFunc {
+	return RejectAgentOrSubUserPlatformFunding()
 }

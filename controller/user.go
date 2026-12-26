@@ -1005,6 +1005,13 @@ func DeleteUser(c *gin.Context) {
 		common.ApiErrorT(c, "No permission to update users of same or higher permission level")
 		return
 	}
+	// FORK-MOUNT: agent — prevent deleting agent or sub-user accounts directly
+	if agent_setting.IsEnabled() {
+		if isAgent, isSubUser, checkErr := model.IsUserAgentOrSubUser(originUser.Id); checkErr == nil && (isAgent || isSubUser) {
+			common.ApiErrorT(c, "Agent and sub-user accounts cannot be deleted directly")
+			return
+		}
+	}
 	authorization := requireAdminUserProof(c, service.VerificationScopeAdminUserDelete, service.AdminUserContext{UserID: originUser.Id})
 	if authorization == nil {
 		return
@@ -1040,6 +1047,13 @@ func DeleteSelf(c *gin.Context) {
 	}()
 	if middleware.RequireSecurityProof(c, service.VerificationOperation{Scope: service.VerificationScopeAccountDelete}) == nil {
 		return
+	}
+	// FORK-MOUNT: agent — prevent agent or sub-user self-deletion to preserve reconciliation ledger
+	if agent_setting.IsEnabled() {
+		if isAgent, isSubUser, checkErr := model.IsUserAgentOrSubUser(c.GetInt("id")); checkErr == nil && (isAgent || isSubUser) {
+			common.ApiErrorT(c, "Agent and sub-user accounts cannot be deleted directly")
+			return
+		}
 	}
 	identity, _ := middleware.GetStepUpIdentity(c)
 	var err error
@@ -1193,6 +1207,13 @@ func ManageUser(c *gin.Context) {
 		if user.Role == common.RoleRootUser {
 			common.ApiErrorT(c, "Cannot delete super administrator account")
 			return
+		}
+		// FORK-MOUNT: agent — prevent admin soft-deleting agent or sub-user accounts directly
+		if agent_setting.IsEnabled() {
+			if isAgent, isSubUser, checkErr := model.IsUserAgentOrSubUser(user.Id); checkErr == nil && (isAgent || isSubUser) {
+				common.ApiErrorT(c, "Agent and sub-user accounts cannot be deleted directly")
+				return
+			}
 		}
 		authorization := requireAdminUserProof(c, service.VerificationScopeAdminUserDelete, service.AdminUserContext{UserID: user.Id})
 		if authorization == nil {

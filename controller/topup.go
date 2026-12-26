@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/agent_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/Calcium-Ion/go-epay/epay"
@@ -621,6 +622,16 @@ func AdminCompleteTopUp(c *gin.Context) {
 	// 订单级互斥，防止并发补单
 	LockOrder(req.TradeNo)
 	defer UnlockOrder(req.TradeNo)
+
+	// FORK-MOUNT: agent — block manual platform top-up completion for agents and sub-users
+	if agent_setting.IsEnabled() {
+		if topUp := model.GetTopUpByTradeNo(req.TradeNo); topUp != nil {
+			if isAgent, isSubUser, checkErr := model.IsUserAgentOrSubUser(topUp.UserId); checkErr == nil && (isAgent || isSubUser) {
+				common.ApiErrorT(c, "Quota for agents and sub-users must be managed through the agent funding flow")
+				return
+			}
+		}
+	}
 
 	if err := model.ManualCompleteTopUp(req.TradeNo, c.ClientIP()); err != nil {
 		common.ApiError(c, err)

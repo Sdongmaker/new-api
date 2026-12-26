@@ -208,6 +208,8 @@ func AgentListPricingTemplates(c *gin.Context) {
 		return
 	}
 	bindings, _ := model.CountAgentTemplateBindings(agent.ID)
+	// P2-3: batch count retail rules per template in a single GROUP BY query.
+	ruleCounts, _ := model.BatchCountRetailRulesByTemplate(agent.ID)
 	type templateItem struct {
 		*model.AgentPricingTemplate
 		BoundSubUsers int64 `json:"bound_sub_users"`
@@ -215,14 +217,10 @@ func AgentListPricingTemplates(c *gin.Context) {
 	}
 	items := make([]templateItem, 0, len(templates))
 	for _, tpl := range templates {
-		var ruleCnt int64
-		_ = model.DB.Model(&model.AgentPriceRule{}).
-			Where("scope = ? AND agent_id = ? AND template_id = ?", model.AgentPriceScopeRetail, agent.ID, tpl.ID).
-			Count(&ruleCnt).Error
 		items = append(items, templateItem{
 			AgentPricingTemplate: tpl,
 			BoundSubUsers:        bindings[tpl.ID],
-			RuleCount:            ruleCnt,
+			RuleCount:            ruleCounts[tpl.ID],
 		})
 	}
 	common.ApiSuccess(c, items)

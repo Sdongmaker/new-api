@@ -209,6 +209,10 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 	if common.DebugEnabled {
 		logger.LogDebug(c, "model_price_helper result: %s", priceData.ToSetting())
 	}
+	// FORK-MOUNT: agent — reserve pre-consumed quota against daily/total limits
+	if err := service.ReserveAgentPreConsumeQuota(c, info.UserId, priceData.QuotaToPreConsume); err != nil {
+		return hosttypes.PriceData{}, err
+	}
 	info.PriceData = priceData
 	return priceData, nil
 }
@@ -278,6 +282,10 @@ func ModelPriceHelperPerCall(c *gin.Context, info *relaycommon.RelayInfo) (hostt
 		UsePrice:       usePrice,
 		Quota:          quota,
 		GroupRatioInfo: groupRatioInfo,
+	}
+	// FORK-MOUNT: agent — reserve per-call quota against daily/total limits
+	if err := service.ReserveAgentPreConsumeQuota(c, info.UserId, quota); err != nil {
+		return hosttypes.PriceData{}, err
 	}
 	return priceData, nil
 }
@@ -455,6 +463,10 @@ func modelPriceHelperTiered(c *gin.Context, info *relaycommon.RelayInfo, billing
 
 	logger.LogDebug(c, "model_price_helper_tiered result: model=%s preConsume=%d quotaBeforeGroup=%.2f groupRatio=%.2f tier=%s", billingModelName, preConsumedQuota, quotaBeforeGroup, groupRatioInfo.GroupRatio, trace.MatchedTier)
 
+	// FORK-MOUNT: agent — reserve tiered pre-consumed quota against daily/total limits
+	if err := service.ReserveAgentPreConsumeQuota(c, info.UserId, preConsumedQuota); err != nil {
+		return hosttypes.PriceData{}, err
+	}
 	info.PriceData = priceData
 	return priceData, nil
 }

@@ -53,6 +53,13 @@ func LoginPasskeyBegin(c *gin.Context) {
 		writeSecurityOperationError(c, err)
 		return
 	}
+	// FORK-MOUNT: agent — verify domain ownership before exposing Passkey challenge options
+	if targetUser, lookupErr := model.GetSelfUserById(verification.State.UserID); lookupErr == nil {
+		if err := service.ValidateAgentDomainLogin(c, targetUser); err != nil {
+			common.ApiErrorT(c, service.AgentLoginErrorMessage)
+			return
+		}
+	}
 	credential, err := model.GetPasskeyByUserID(verification.State.UserID)
 	if err != nil {
 		writeSecurityOperationError(c, err)

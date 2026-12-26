@@ -125,6 +125,12 @@ func TryUserAuth() func(c *gin.Context) {
 			}
 		}
 		if credentialKind != dashboardCredentialUnmatched {
+			// FORK-MOUNT: agent — treat cross-subdomain JWT/PAT as anonymous on optional-auth routes
+			if err := service.ValidateAgentDomainAccess(c, user.Id, user.Role); err != nil {
+				credentialKind = dashboardCredentialUnmatched
+			}
+		}
+		if credentialKind != dashboardCredentialUnmatched {
 			setDashboardAuthContext(c, user, identity, credentialKind == dashboardCredentialPAT)
 			if credentialKind == dashboardCredentialPAT {
 				setAccessTokenContext(c, lookup)
@@ -532,6 +538,10 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 		c.Set("id", token.UserId)
 		c.Set("token_id", token.Id)
 		c.Set("token_key", token.Key)
+		// FORK-MOUNT: agent — enforce domain isolation & active status on read-only token routes
+		if !CheckAgentTokenReadOnlyAccess(c, token.UserId) {
+			return
+		}
 		c.Next()
 	}
 }

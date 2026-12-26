@@ -22,7 +22,7 @@ type AgentPricingTemplate struct {
 	AgentID            int64         `json:"agent_id" gorm:"not null;index:idx_apt_agent;uniqueIndex:uk_apt_agent_name,priority:1"`
 	Name               string        `json:"name" gorm:"type:varchar(64);not null;uniqueIndex:uk_apt_agent_name,priority:2"`
 	Description        string        `json:"description" gorm:"type:varchar(255);not null;default:''"`
-	DefaultMarkupRatio DecimalString `json:"default_markup_ratio" gorm:"type:decimal(18,6);not null;default:1.2"`
+	DefaultMarkupRatio DecimalString `json:"default_markup_ratio" gorm:"type:decimal(18,6);not null;default:1.200000"`
 	IsDefault          int           `json:"is_default" gorm:"not null;default:0"`
 	Version            int64         `json:"version" gorm:"type:bigint;not null;default:1"`
 	CreatedAt          int64         `json:"created_at" gorm:"type:bigint;not null"`
@@ -35,7 +35,7 @@ func (AgentPricingTemplate) TableName() string {
 
 type AgentPriceRule struct {
 	ID         int64         `json:"id" gorm:"primaryKey"`
-	Scope      string        `json:"scope" gorm:"type:varchar(16);not null;uniqueIndex:uk_apr_scope_owner_model,priority:1"`
+	Scope      string        `json:"scope" gorm:"type:varchar(16);not null;index:idx_apr_agent_scope,priority:2;uniqueIndex:uk_apr_scope_owner_model,priority:1"`
 	AgentID    int64         `json:"agent_id" gorm:"not null;index:idx_apr_agent_scope,priority:1;uniqueIndex:uk_apr_scope_owner_model,priority:2"`
 	TemplateID int64         `json:"template_id" gorm:"not null;default:0;uniqueIndex:uk_apr_scope_owner_model,priority:3"`
 	ModelName  string        `json:"model_name" gorm:"type:varchar(128);not null;uniqueIndex:uk_apr_scope_owner_model,priority:4"`
@@ -73,10 +73,10 @@ func GetAgentPricingTemplate(agentID, templateID int64) (*AgentPricingTemplate, 
 func CreateAgentPricingTemplateTx(agentID int64, name, description string, defaultMarkup decimal.Decimal, isDefault bool) (*AgentPricingTemplate, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
-		return nil, errors.New("template name is required")
+		return nil, common.NewMessage("Pricing template name is required")
 	}
 	if defaultMarkup.LessThan(decimal.NewFromInt(1)) || defaultMarkup.GreaterThan(decimal.NewFromInt(100)) {
-		return nil, errors.New("default markup ratio must be in [1, 100]")
+		return nil, common.NewMessage("Default markup ratio must be between 1 and 100")
 	}
 	now := common.GetTimestamp()
 	var tpl AgentPricingTemplate
@@ -119,10 +119,10 @@ func CreateAgentPricingTemplateTx(agentID int64, name, description string, defau
 func UpdateAgentPricingTemplateTx(agentID, templateID int64, name, description string, defaultMarkup decimal.Decimal, isDefault *bool, expectedVersion int64) (*AgentPricingTemplate, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
-		return nil, errors.New("template name is required")
+		return nil, common.NewMessage("Pricing template name is required")
 	}
 	if defaultMarkup.LessThan(decimal.NewFromInt(1)) || defaultMarkup.GreaterThan(decimal.NewFromInt(100)) {
-		return nil, errors.New("default markup ratio must be in [1, 100]")
+		return nil, common.NewMessage("Default markup ratio must be between 1 and 100")
 	}
 	now := common.GetTimestamp()
 	var updated AgentPricingTemplate
@@ -312,6 +312,26 @@ func CountAgentTemplateBindings(agentID int64) (map[int64]int64, error) {
 	out := make(map[int64]int64, len(rows))
 	for _, r := range rows {
 		out[r.PricingTemplateID] = r.Cnt
+	}
+	return out, nil
+}
+
+// BatchCountRetailRulesByTemplate aggregates retail rule counts per template in a single query.
+func BatchCountRetailRulesByTemplate(agentID int64) (map[int64]int64, error) {
+	var rows []struct {
+		TemplateID int64
+		Cnt        int64
+	}
+	if err := DB.Model(&AgentPriceRule{}).
+		Select("template_id, COUNT(*) AS cnt").
+		Where("scope = ? AND agent_id = ?", AgentPriceScopeRetail, agentID).
+		Group("template_id").
+		Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make(map[int64]int64, len(rows))
+	for _, r := range rows {
+		out[r.TemplateID] = r.Cnt
 	}
 	return out, nil
 }

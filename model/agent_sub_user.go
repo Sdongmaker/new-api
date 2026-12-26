@@ -160,22 +160,23 @@ type CreateAgentSubUserParams struct {
 
 // CreateAgentSubUserTx atomically creates a zero-platform-bonus user and binds
 // it to agent_sub_users, optionally transferring an initial quota from the agent.
+// Lock order strictly follows: agents -> users (email lock + agent user) -> agent_sub_users.
 func CreateAgentSubUserTx(params CreateAgentSubUserParams) (*User, *AgentSubUser, *AgentLedger, error) {
 	username := strings.TrimSpace(params.Username)
 	if username == "" {
-		return nil, nil, nil, errors.New("username is required")
+		return nil, nil, nil, common.NewMessage("Username is required")
 	}
 	if len(params.Password) < 8 {
-		return nil, nil, nil, errors.New("password must be at least 8 characters")
+		return nil, nil, nil, common.NewMessage("Password must be at least 8 characters")
 	}
 	if params.InitialTransferQuota < 0 || params.InitialTransferQuota > common.MaxWalletQuota {
-		return nil, nil, nil, errors.New("invalid initial transfer quota")
+		return nil, nil, nil, common.NewMessage("Invalid initial transfer quota")
 	}
 	if params.DailyQuotaLimit < 0 || params.DailyQuotaLimit > common.MaxWalletQuota {
-		return nil, nil, nil, errors.New("invalid daily quota limit")
+		return nil, nil, nil, common.NewMessage("Invalid daily quota limit")
 	}
 	if params.TotalQuotaLimit < 0 || params.TotalQuotaLimit > common.MaxWalletQuota {
-		return nil, nil, nil, errors.New("invalid total quota limit")
+		return nil, nil, nil, common.NewMessage("Invalid total quota limit")
 	}
 	source := strings.TrimSpace(params.Source)
 	if source == "" {
@@ -190,6 +191,9 @@ func CreateAgentSubUserTx(params CreateAgentSubUserParams) (*User, *AgentSubUser
 		displayName = username
 	}
 	email := NormalizeEmail(params.Email)
+	normalizedModels := NormalizeStringList(params.AllowedModels)
+	normalizedGroups := NormalizeStringList(params.AllowedGroups)
+	explicitIdemKey := strings.TrimSpace(params.IdempotencyKey)
 	now := common.GetTimestamp()
 
 	var createdUser User
@@ -199,20 +203,35 @@ func CreateAgentSubUserTx(params CreateAgentSubUserParams) (*User, *AgentSubUser
 	var actualTransferred int64
 
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		return withNormalizedEmailLock(tx, email, func(tx *gorm.DB) error {
-			// Fixed lock order: 1. agents -> 2. users -> 3. agent_sub_users
-			var agent Agent
-			if err := lockForUpdate(tx).Where("id = ?", params.AgentID).First(&agent).Error; err != nil {
-				if errors.Is(err, gorm.ErrRecordNotFound) {
-					return ErrAgentNotFound
-				}
+		// P1-1: Fixed global lock order — lock agents FIRST before withNormalizedEmailLock (which locks users).
+		var agent Agent
+		if err := lockForUpdate(tx).Where("id = ?", params.AgentID).First(&agent).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrAgentNotFound
+			}
+			return err
+		}
+		if agent.Status != AgentStatusActive {
+			return ErrAgentInactive
+		}
+		agentUserID = agent.UserID
+
+		// P0-2: enforce sub-user whitelists are strict subsets of agent whitelists.
+		if !isSubsetOfStrings(agent.AllowedModels, normalizedModels) || !isSubsetOfStrings(agent.AllowedGroups, normalizedGroups) {
+			return ErrAgentSubUserWhitelistExceedsAgent
+		}
+
+		// P1-7: check explicit idempotency key after acquiring agent lock.
+		if params.InitialTransferQuota > 0 && explicitIdemKey != "" {
+			var existingLedger AgentLedger
+			if err := tx.Where("idempotency_key = ?", explicitIdemKey).First(&existingLedger).Error; err == nil {
+				return ErrAgentIdempotencyConflict
+			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 				return err
 			}
-			if agent.Status != AgentStatusActive {
-				return ErrAgentInactive
-			}
-			agentUserID = agent.UserID
+		}
 
+		return withNormalizedEmailLock(tx, email, func(tx *gorm.DB) error {
 			var currentCount int64
 			if err := tx.Model(&AgentSubUser{}).Where("agent_id = ?", agent.ID).Count(&currentCount).Error; err != nil {
 				return err
@@ -288,8 +307,8 @@ func CreateAgentSubUserTx(params CreateAgentSubUserParams) (*User, *AgentSubUser
 				Status:            AgentSubUserStatusActive,
 				Source:            source,
 				PricingTemplateID: tplID,
-				AllowedModels:     NormalizeStringList(params.AllowedModels),
-				AllowedGroups:     NormalizeStringList(params.AllowedGroups),
+				AllowedModels:     normalizedModels,
+				AllowedGroups:     normalizedGroups,
 				DailyQuotaLimit:   params.DailyQuotaLimit,
 				TotalQuotaLimit:   params.TotalQuotaLimit,
 				Remark:            strings.TrimSpace(params.Remark),
@@ -306,7 +325,7 @@ func CreateAgentSubUserTx(params CreateAgentSubUserParams) (*User, *AgentSubUser
 				if err := tx.Model(&User{}).Where("id = ?", agent.UserID).Update("quota", agentAfter).Error; err != nil {
 					return err
 				}
-				idemKey := strings.TrimSpace(params.IdempotencyKey)
+				idemKey := explicitIdemKey
 				if idemKey == "" {
 					idemKey = fmt.Sprintf("sub_init:%d:%d", agent.ID, createdUser.Id)
 				}
@@ -327,7 +346,7 @@ func CreateAgentSubUserTx(params CreateAgentSubUserParams) (*User, *AgentSubUser
 					CreatedAt:        now,
 				}
 				if err := tx.Create(&ledger).Error; err != nil {
-					return err
+					return errAgentLedgerCreateFailed{cause: err}
 				}
 				createdLedger = &ledger
 				actualTransferred = transferAmount
@@ -336,6 +355,14 @@ func CreateAgentSubUserTx(params CreateAgentSubUserParams) (*User, *AgentSubUser
 		})
 	})
 	if err != nil {
+		var createErr errAgentLedgerCreateFailed
+		if errors.As(err, &createErr) && explicitIdemKey != "" {
+			var existing AgentLedger
+			if lookupErr := DB.Where("idempotency_key = ?", explicitIdemKey).First(&existing).Error; lookupErr == nil {
+				return nil, nil, nil, ErrAgentIdempotencyConflict
+			}
+			return nil, nil, nil, createErr.cause
+		}
 		return nil, nil, nil, err
 	}
 
@@ -364,6 +391,14 @@ func UpdateAgentSubUserTx(agentID int64, subUserID int, params UpdateAgentSubUse
 	revokeSessions := false
 
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		// Lock agents first to check subset invariant cleanly and match global lock order.
+		var agent Agent
+		if err := lockForUpdate(tx).Where("id = ?", agentID).First(&agent).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrAgentNotFound
+			}
+			return err
+		}
 		if err := lockForUpdate(tx).Where("agent_id = ? AND user_id = ?", agentID, subUserID).First(&before).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return ErrAgentSubUserNotFound
@@ -375,7 +410,7 @@ func UpdateAgentSubUserTx(agentID int64, subUserID int, params UpdateAgentSubUse
 		if params.Status != nil {
 			st := *params.Status
 			if st != AgentSubUserStatusActive && st != AgentSubUserStatusDisabled {
-				return errors.New("invalid sub-user status")
+				return common.NewMessage("Invalid sub-user status")
 			}
 			after.Status = st
 			updates["status"] = st
@@ -398,23 +433,31 @@ func UpdateAgentSubUserTx(agentID int64, subUserID int, params UpdateAgentSubUse
 			updates["pricing_template_id"] = tplID
 		}
 		if params.AllowedModels != nil {
-			after.AllowedModels = NormalizeStringList(*params.AllowedModels)
-			updates["allowed_models"] = after.AllowedModels
+			norm := NormalizeStringList(*params.AllowedModels)
+			if !isSubsetOfStrings(agent.AllowedModels, norm) {
+				return ErrAgentSubUserWhitelistExceedsAgent
+			}
+			after.AllowedModels = norm
+			updates["allowed_models"] = norm
 		}
 		if params.AllowedGroups != nil {
-			after.AllowedGroups = NormalizeStringList(*params.AllowedGroups)
-			updates["allowed_groups"] = after.AllowedGroups
+			norm := NormalizeStringList(*params.AllowedGroups)
+			if !isSubsetOfStrings(agent.AllowedGroups, norm) {
+				return ErrAgentSubUserWhitelistExceedsAgent
+			}
+			after.AllowedGroups = norm
+			updates["allowed_groups"] = norm
 		}
 		if params.DailyQuotaLimit != nil {
 			if *params.DailyQuotaLimit < 0 || *params.DailyQuotaLimit > common.MaxWalletQuota {
-				return errors.New("invalid daily quota limit")
+				return common.NewMessage("Invalid daily quota limit")
 			}
 			after.DailyQuotaLimit = *params.DailyQuotaLimit
 			updates["daily_quota_limit"] = *params.DailyQuotaLimit
 		}
 		if params.TotalQuotaLimit != nil {
 			if *params.TotalQuotaLimit < 0 || *params.TotalQuotaLimit > common.MaxWalletQuota {
-				return errors.New("invalid total quota limit")
+				return common.NewMessage("Invalid total quota limit")
 			}
 			after.TotalQuotaLimit = *params.TotalQuotaLimit
 			updates["total_quota_limit"] = *params.TotalQuotaLimit
@@ -431,6 +474,7 @@ func UpdateAgentSubUserTx(agentID int64, subUserID int, params UpdateAgentSubUse
 	}
 	if revokeSessions {
 		_, _ = RevokeAllUserSessions(subUserID, "agent_sub_user_disabled")
+		_ = InvalidateUserTokensCache(subUserID)
 	}
 	return &before, &after, nil
 }
@@ -439,7 +483,7 @@ func UpdateAgentSubUserTx(agentID int64, subUserID int, params UpdateAgentSubUse
 // publishes the auth cache, and revokes all active browser sessions.
 func ResetAgentSubUserPassword(agentID int64, subUserID int, newPassword string) error {
 	if len(newPassword) < 8 {
-		return errors.New("password must be at least 8 characters")
+		return common.NewMessage("Password must be at least 8 characters")
 	}
 	hashedPassword, err := common.HashAccountPassword(newPassword)
 	if err != nil {

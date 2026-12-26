@@ -348,13 +348,23 @@ func ChannelListModels(c *gin.Context) {
 }
 
 func DashboardListModels(c *gin.Context) {
+	userID := c.GetInt("id")
 	modelsByChannel := make(map[int][]string, len(channelId2Models))
 	for channelType, models := range channelId2Models {
-		modelsByChannel[channelType] = append([]string(nil), models...)
+		filtered := service.FilterModelsForAgentContext(c, userID, append([]string(nil), models...))
+		if len(filtered) > 0 {
+			modelsByChannel[channelType] = filtered
+		}
 	}
 	for channelType := 1; channelType <= constant.ChannelTypeDummy; channelType++ {
 		if models := channelTypePluginModels(channelType); len(models) > 0 {
-			modelsByChannel[channelType] = models
+			// FORK-MOUNT: agent
+			filtered := service.FilterModelsForAgentContext(c, userID, models)
+			if len(filtered) > 0 {
+				modelsByChannel[channelType] = filtered
+			} else {
+				delete(modelsByChannel, channelType)
+			}
 		}
 	}
 	c.JSON(200, gin.H{

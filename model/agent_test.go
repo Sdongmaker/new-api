@@ -167,3 +167,130 @@ func TestPlatformFundAgentIdempotencyAndConcurrency(t *testing.T) {
 	assert.Equal(t, int64(10), fundCount.Load())
 	assert.Equal(t, int64(10), deductCount.Load())
 }
+
+// Regression test for P0-1 & P1-7: concurrent same idempotency_key credits exactly once,
+// and cross-agent duplicate idempotency_key rolls back wallet mutation cleanly with 409 conflict.
+func TestPlatformFundAndTransferIdempotencyRaceRollback(t *testing.T) {
+	setupAgentTestDB(t)
+	prev := agent_setting.GetConfig()
+	t.Cleanup(func() { agent_setting.SetConfig(prev) })
+	agent_setting.SetConfig(agent_setting.Config{Enabled: true, RootDomain: "28.al", PrimaryDomain: "new.28.al"})
+
+	agentA, _, err := CreateAgentTx(CreateAgentParams{
+		Username: "race_agent_a", Password: "StrongPass123!", Name: "Agent A", SubdomainPrefix: "racea",
+		DefaultWholesaleRatio: decimal.RequireFromString("0.8"),
+	})
+	require.NoError(t, err)
+	agentB, _, err := CreateAgentTx(CreateAgentParams{
+		Username: "race_agent_b", Password: "StrongPass123!", Name: "Agent B", SubdomainPrefix: "raceb",
+		DefaultWholesaleRatio: decimal.RequireFromString("0.8"),
+	})
+	require.NoError(t, err)
+
+	// 1. 10 concurrent retries of the exact same idempotency_key on agentA -> credited ONCE.
+	var wg sync.WaitGroup
+	var freshHits atomic.Int64
+	for range 10 {
+		wg.Go(func() {
+			_, rep, err := PlatformFundAgentTx(agentA.ID, "fund", 50000, "same-key-race-01", 1, "root", "")
+			if err == nil && !rep {
+				freshHits.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	assert.Equal(t, int64(1), freshHits.Load())
+	qA, err := GetUserQuota(agentA.UserID, true)
+	require.NoError(t, err)
+	assert.Equal(t, 50000, qA, "must credit exactly once, never double")
+
+	// 2. Reusing same key on agentB must return ErrAgentIdempotencyConflict AND leave agentB quota untouched (0).
+	_, _, err = PlatformFundAgentTx(agentB.ID, "fund", 50000, "same-key-race-01", 1, "root", "")
+	assert.ErrorIs(t, err, ErrAgentIdempotencyConflict)
+	qB, err := GetUserQuota(agentB.UserID, true)
+	require.NoError(t, err)
+	assert.Equal(t, 0, qB, "failed conflict must roll back agentB wallet update completely")
+
+	// 3. TransferAgentSubUserQuotaTx conflict with existing idempotency key returns ErrAgentIdempotencyConflict (not 500) and rolls back.
+	subA, _, _, err := CreateAgentSubUserTx(CreateAgentSubUserParams{
+		AgentID: agentA.ID, Username: "race_sub_a", Password: "StrongPass123!",
+	})
+	require.NoError(t, err)
+	_, _, err = TransferAgentSubUserQuotaTx(agentA.ID, subA.Id, "transfer", 10000, "same-key-race-01", agentA.UserID, "")
+	assert.ErrorIs(t, err, ErrAgentIdempotencyConflict)
+	qSubA, _ := GetUserQuota(subA.Id, true)
+	assert.Equal(t, 0, qSubA)
+
+	// 4. CreateAgentSubUserTx with colliding IdempotencyKey rolls back cleanly and returns ErrAgentIdempotencyConflict.
+	_, _, _, err = CreateAgentSubUserTx(CreateAgentSubUserParams{
+		AgentID: agentA.ID, Username: "race_sub_b", Password: "StrongPass123!",
+		InitialTransferQuota: 10000, IdempotencyKey: "same-key-race-01",
+	})
+	assert.ErrorIs(t, err, ErrAgentIdempotencyConflict)
+	var cnt int64
+	require.NoError(t, DB.Model(&User{}).Where("username = ?", "race_sub_b").Count(&cnt).Error)
+	assert.Equal(t, int64(0), cnt, "sub-user creation must roll back on idempotency conflict")
+}
+
+// Regression test for P0-2 (subset enforcement), P0-5/P1-8 (CreateAgentTx guards), and P2-5 (disable revokes sessions).
+func TestAgentCreationGuardsSubsetWhitelistAndDisableRevokesSessions(t *testing.T) {
+	db := setupAgentTestDB(t)
+	require.NoError(t, db.AutoMigrate(&UserSubscription{}, &TopUp{}))
+	prev := agent_setting.GetConfig()
+	t.Cleanup(func() { agent_setting.SetConfig(prev) })
+	agent_setting.SetConfig(agent_setting.Config{Enabled: true, RootDomain: "28.al", PrimaryDomain: "new.28.al"})
+
+	// P1-8: reject negative-quota user.
+	negUser := &User{Username: "neg_user", Password: "h", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Quota: -100, AffCode: "NEG1", AuthVersion: 1}
+	require.NoError(t, db.Create(negUser).Error)
+	_, _, err := CreateAgentTx(CreateAgentParams{UserID: negUser.Id, Name: "Neg", SubdomainPrefix: "negag"})
+	assert.ErrorIs(t, err, ErrAgentUserNegativeQuota)
+
+	// P0-5: reject user with active subscription.
+	subUser := &User{Username: "active_sub_u", Password: "h", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Quota: 100, AffCode: "SUB1", AuthVersion: 1}
+	require.NoError(t, db.Create(subUser).Error)
+	require.NoError(t, db.Create(&UserSubscription{UserId: subUser.Id, PlanId: 1, Status: "active", EndTime: common.GetTimestamp() + 3600}).Error)
+	_, _, err = CreateAgentTx(CreateAgentParams{UserID: subUser.Id, Name: "Sub", SubdomainPrefix: "subag"})
+	assert.ErrorIs(t, err, ErrAgentUserHasActiveSubscription)
+
+	// P0-5: reject user with pending top-up order.
+	topUser := &User{Username: "pending_top_u", Password: "h", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Quota: 100, AffCode: "TOP1", AuthVersion: 1}
+	require.NoError(t, db.Create(topUser).Error)
+	require.NoError(t, db.Create(&TopUp{UserId: topUser.Id, TradeNo: "PEND-001", Status: common.TopUpStatusPending}).Error)
+	_, _, err = CreateAgentTx(CreateAgentParams{UserID: topUser.Id, Name: "Top", SubdomainPrefix: "topag"})
+	assert.ErrorIs(t, err, ErrAgentUserHasPendingTopUp)
+
+	// P0-2: sub-user allowed models/groups must be subset of agent whitelist.
+	agent, agentUser, err := CreateAgentTx(CreateAgentParams{
+		Username: "subset_agent", Password: "StrongPass123!", Name: "Subset", SubdomainPrefix: "subset",
+		AllowedModels: []string{"gpt-4o-mini"}, AllowedGroups: []string{"cheap"},
+	})
+	require.NoError(t, err)
+	_, _, _, err = CreateAgentSubUserTx(CreateAgentSubUserParams{
+		AgentID: agent.ID, Username: "bad_sub_model", Password: "StrongPass123!",
+		AllowedModels: []string{"o3-pro"},
+	})
+	assert.ErrorIs(t, err, ErrAgentSubUserWhitelistExceedsAgent)
+
+	goodSub, _, _, err := CreateAgentSubUserTx(CreateAgentSubUserParams{
+		AgentID: agent.ID, Username: "good_sub", Password: "StrongPass123!",
+		AllowedModels: []string{"gpt-4o-mini"}, AllowedGroups: []string{"cheap"},
+	})
+	require.NoError(t, err)
+	badGroups := []string{"vip"}
+	_, _, err = UpdateAgentSubUserTx(agent.ID, goodSub.Id, UpdateAgentSubUserParams{AllowedGroups: &badGroups})
+	assert.ErrorIs(t, err, ErrAgentSubUserWhitelistExceedsAgent)
+
+	// P2-5: disabling agent revokes active sessions of BOTH agent and sub-user.
+	now := common.GetTimestamp()
+	require.NoError(t, db.Create(&UserSession{SID: "sid-agent", UserID: agentUser.Id, UserAuthVersion: 1, Version: 1, RefreshHash: "h1", Status: UserSessionStatusActive, ExpiresAt: now + 3600, CreatedAt: now}).Error)
+	require.NoError(t, db.Create(&UserSession{SID: "sid-sub", UserID: goodSub.Id, UserAuthVersion: 1, Version: 1, RefreshHash: "h2", Status: UserSessionStatusActive, ExpiresAt: now + 3600, CreatedAt: now}).Error)
+
+	disabled := AgentStatusDisabled
+	_, _, err = UpdateAgentTx(agent.ID, UpdateAgentParams{Status: &disabled})
+	require.NoError(t, err)
+
+	var activeSessions int64
+	require.NoError(t, db.Model(&UserSession{}).Where("user_id IN ? AND status = ?", []int{agentUser.Id, goodSub.Id}, UserSessionStatusActive).Count(&activeSessions).Error)
+	assert.Equal(t, int64(0), activeSessions, "disabling agent must revoke both agent and sub-user active sessions")
+}

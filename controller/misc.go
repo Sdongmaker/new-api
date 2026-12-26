@@ -261,6 +261,12 @@ func SendEmailVerification(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	// FORK-MOUNT: agent — respect agent AllowSelfRegister before sending verification email
+	domainCtx := service.GetAgentDomainContext(c)
+	if service.IsAgentSubdomainRequest(c) && (domainCtx.Snapshot == nil || !domainCtx.Snapshot.AllowSelfRegister) {
+		common.ApiErrorT(c, "New user registration has been disabled by administrator")
+		return
+	}
 	if !requireEmail {
 		common.ApiErrorT(c, "Email verification for registration is disabled")
 		return
@@ -270,8 +276,6 @@ func SendEmailVerification(c *gin.Context) {
 		writeSecurityOperationError(c, err)
 		return
 	}
-	// FORK-MOUNT: agent
-	domainCtx := service.GetAgentDomainContext(c)
 	dispatchAccountEmail(c, email, func(email, lang, requestID string) {
 		deliverRegistrationEmailForDomain(email, lang, requestID, domainCtx)
 	})

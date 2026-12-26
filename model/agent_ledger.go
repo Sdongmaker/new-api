@@ -20,6 +20,21 @@ const (
 	AgentLedgerTypeProfitReversal = "profit_reversal"
 )
 
+// errAgentLedgerCreateFailed wraps an agent_ledger insert failure so the
+// surrounding transaction ALWAYS rolls back (preventing double wallet writes on
+// MySQL/SQLite and SQLSTATE 25P02 on PostgreSQL) before re-checking outside TX.
+type errAgentLedgerCreateFailed struct {
+	cause error
+}
+
+func (e errAgentLedgerCreateFailed) Error() string {
+	return e.cause.Error()
+}
+
+func (e errAgentLedgerCreateFailed) Unwrap() error {
+	return e.cause
+}
+
 type AgentLedger struct {
 	ID               int64  `json:"id" gorm:"primaryKey"`
 	IdempotencyKey   string `json:"idempotency_key" gorm:"type:varchar(128);not null;uniqueIndex:uk_al_idempotency_key"`
@@ -45,20 +60,22 @@ func (AgentLedger) TableName() string {
 func ValidateIdempotencyKey(key string) (string, error) {
 	key = strings.TrimSpace(key)
 	if len(key) < 8 || len(key) > 128 {
-		return "", errors.New("idempotency_key must be between 8 and 128 characters")
+		return "", common.NewMessage("Invalid idempotency key")
 	}
 	return key, nil
 }
 
 // PlatformFundAgentTx atomically funds or deducts an agent's prepaid wallet pool
 // with strict idempotency_key deduplication and lockForUpdate(tx) row locking.
+// P0-1: locks agent row BEFORE checking idempotency, and on any unique insert
+// race rolls back the entire transaction before re-checking outside the TX.
 func PlatformFundAgentTx(agentID int64, action string, amount int64, idempotencyKey string, operatorUserID int, operatorRole string, remark string) (*AgentLedger, bool, error) {
 	idemKey, err := ValidateIdempotencyKey(idempotencyKey)
 	if err != nil {
 		return nil, false, err
 	}
 	if amount <= 0 || amount > common.MaxWalletQuota {
-		return nil, false, errors.New("amount must be positive and within wallet quota limit")
+		return nil, false, common.NewMessage("Amount must be positive and within wallet quota limit")
 	}
 	var ledgerType string
 	switch action {
@@ -67,7 +84,7 @@ func PlatformFundAgentTx(agentID int64, action string, amount int64, idempotency
 	case "deduct":
 		ledgerType = AgentLedgerTypePlatformDeduct
 	default:
-		return nil, false, errors.New("action must be 'fund' or 'deduct'")
+		return nil, false, common.NewMessage("Action must be fund or deduct")
 	}
 
 	var result AgentLedger
@@ -77,6 +94,17 @@ func PlatformFundAgentTx(agentID int64, action string, amount int64, idempotency
 	now := common.GetTimestamp()
 
 	err = DB.Transaction(func(tx *gorm.DB) error {
+		// Fixed lock order: 1. agents (serializes same-agent funding & idempotency check)
+		var agent Agent
+		if err := lockForUpdate(tx).Where("id = ?", agentID).First(&agent).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrAgentNotFound
+			}
+			return err
+		}
+		agentUserID = agent.UserID
+
+		// Check idempotency AFTER holding the agent row lock.
 		var existing AgentLedger
 		if err := tx.Where("idempotency_key = ?", idemKey).First(&existing).Error; err == nil {
 			if existing.AgentID != agentID || existing.Type != ledgerType || existing.Amount != amount {
@@ -89,16 +117,7 @@ func PlatformFundAgentTx(agentID int64, action string, amount int64, idempotency
 			return err
 		}
 
-		// Fixed lock order: agents -> users
-		var agent Agent
-		if err := lockForUpdate(tx).Where("id = ?", agentID).First(&agent).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return ErrAgentNotFound
-			}
-			return err
-		}
-		agentUserID = agent.UserID
-
+		// 2. users
 		var user User
 		if err := lockForUpdate(tx).Where("id = ?", agent.UserID).First(&user).Error; err != nil {
 			return err
@@ -140,22 +159,24 @@ func PlatformFundAgentTx(agentID int64, action string, amount int64, idempotency
 			CreatedAt:        now,
 		}
 		if err := tx.Create(&result).Error; err != nil {
-			// Handle concurrent insert race on unique idempotency_key.
-			var raced AgentLedger
-			if lookupErr := tx.Where("idempotency_key = ?", idemKey).First(&raced).Error; lookupErr == nil {
-				if raced.AgentID == agentID && raced.Type == ledgerType && raced.Amount == amount {
-					result = raced
-					replayed = true
-					delta = 0
-					return nil
-				}
-				return ErrAgentIdempotencyConflict
-			}
-			return err
+			// Must return error so DB.Transaction rolls back the users.quota update cleanly.
+			return errAgentLedgerCreateFailed{cause: err}
 		}
 		return nil
 	})
 	if err != nil {
+		var createErr errAgentLedgerCreateFailed
+		if errors.As(err, &createErr) {
+			// Transaction has rolled back cleanly. Re-check idempotency_key outside TX.
+			var existing AgentLedger
+			if lookupErr := DB.Where("idempotency_key = ?", idemKey).First(&existing).Error; lookupErr == nil {
+				if existing.AgentID == agentID && existing.Type == ledgerType && existing.Amount == amount {
+					return &existing, true, nil
+				}
+				return nil, false, ErrAgentIdempotencyConflict
+			}
+			return nil, false, createErr.cause
+		}
 		return nil, false, err
 	}
 	if !replayed && delta != 0 {
@@ -166,13 +187,15 @@ func PlatformFundAgentTx(agentID int64, action string, amount int64, idempotency
 
 // TransferAgentSubUserQuotaTx atomically transfers quota between an agent and one
 // of its sub-users using fixed lock order: agents -> users (id ASC) -> agent_sub_users.
+// P1-7: locks agent first, checks idempotency under lock, and rolls back before
+// re-checking outside TX on any unique insert conflict.
 func TransferAgentSubUserQuotaTx(agentID int64, subUserID int, action string, amount int64, idempotencyKey string, operatorUserID int, remark string) (*AgentLedger, bool, error) {
 	idemKey, err := ValidateIdempotencyKey(idempotencyKey)
 	if err != nil {
 		return nil, false, err
 	}
 	if amount <= 0 || amount > common.MaxWalletQuota {
-		return nil, false, errors.New("amount must be positive and within wallet quota limit")
+		return nil, false, common.NewMessage("Amount must be positive and within wallet quota limit")
 	}
 	var ledgerType string
 	switch action {
@@ -181,7 +204,7 @@ func TransferAgentSubUserQuotaTx(agentID int64, subUserID int, action string, am
 	case "recall":
 		ledgerType = AgentLedgerTypeRecallFromSub
 	default:
-		return nil, false, errors.New("action must be 'transfer' or 'recall'")
+		return nil, false, common.NewMessage("Action must be transfer or recall")
 	}
 
 	var result AgentLedger
@@ -191,18 +214,6 @@ func TransferAgentSubUserQuotaTx(agentID int64, subUserID int, action string, am
 	now := common.GetTimestamp()
 
 	err = DB.Transaction(func(tx *gorm.DB) error {
-		var existing AgentLedger
-		if err := tx.Where("idempotency_key = ?", idemKey).First(&existing).Error; err == nil {
-			if existing.AgentID != agentID || existing.SubUserID != subUserID || existing.Type != ledgerType || existing.Amount != amount {
-				return ErrAgentIdempotencyConflict
-			}
-			result = existing
-			replayed = true
-			return nil
-		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-			return err
-		}
-
 		// Fixed lock order: 1. agents
 		var agent Agent
 		if err := lockForUpdate(tx).Where("id = ?", agentID).First(&agent).Error; err != nil {
@@ -217,6 +228,19 @@ func TransferAgentSubUserQuotaTx(agentID int64, subUserID int, action string, am
 		agentUserID = agent.UserID
 		if agentUserID == subUserID {
 			return ErrAgentSubUserNotFound
+		}
+
+		// Check idempotency AFTER acquiring agent row lock.
+		var existing AgentLedger
+		if err := tx.Where("idempotency_key = ?", idemKey).First(&existing).Error; err == nil {
+			if existing.AgentID != agentID || existing.SubUserID != subUserID || existing.Type != ledgerType || existing.Amount != amount {
+				return ErrAgentIdempotencyConflict
+			}
+			result = existing
+			replayed = true
+			return nil
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
 		}
 
 		// 2. users ordered by id ASC to prevent AB-BA deadlocks
@@ -302,11 +326,22 @@ func TransferAgentSubUserQuotaTx(agentID int64, subUserID int, action string, am
 			CreatedAt:        now,
 		}
 		if err := tx.Create(&result).Error; err != nil {
-			return err
+			return errAgentLedgerCreateFailed{cause: err}
 		}
 		return nil
 	})
 	if err != nil {
+		var createErr errAgentLedgerCreateFailed
+		if errors.As(err, &createErr) {
+			var existing AgentLedger
+			if lookupErr := DB.Where("idempotency_key = ?", idemKey).First(&existing).Error; lookupErr == nil {
+				if existing.AgentID == agentID && existing.SubUserID == subUserID && existing.Type == ledgerType && existing.Amount == amount {
+					return &existing, true, nil
+				}
+				return nil, false, ErrAgentIdempotencyConflict
+			}
+			return nil, false, createErr.cause
+		}
 		return nil, false, err
 	}
 	if !replayed {

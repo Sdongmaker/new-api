@@ -11,6 +11,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/setting/agent_setting"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
@@ -492,7 +493,9 @@ func ApplyAgentPricingDisplay(c *gin.Context, pricing []model.Pricing, groupRati
 	var agentID int64
 	var templateID int64
 	var allowedModels []string
+	var modelRestricted bool
 	var allowedGroups []string
+	var groupRestricted bool
 
 	userID := c.GetInt("id")
 	if userID > 0 {
@@ -501,7 +504,9 @@ func ApplyAgentPricingDisplay(c *gin.Context, pricing []model.Pricing, groupRati
 			agentID = relayCtx.Agent.ID
 			templateID = relayCtx.SubUser.PricingTemplateID
 			allowedModels = relayCtx.EffectiveAllowedModels
+			modelRestricted = relayCtx.ModelRestricted
 			allowedGroups = relayCtx.EffectiveAllowedGroups
+			groupRestricted = relayCtx.GroupRestricted
 		}
 	}
 	if agentID == 0 {
@@ -510,7 +515,9 @@ func ApplyAgentPricingDisplay(c *gin.Context, pricing []model.Pricing, groupRati
 			agentID = domainCtx.AgentID
 			templateID = domainCtx.Snapshot.DefaultTemplateID
 			allowedModels = domainCtx.Snapshot.AllowedModels
+			modelRestricted = len(allowedModels) > 0
 			allowedGroups = domainCtx.Snapshot.AllowedGroups
+			groupRestricted = len(allowedGroups) > 0
 		}
 	}
 	if agentID == 0 {
@@ -522,16 +529,24 @@ func ApplyAgentPricingDisplay(c *gin.Context, pricing []model.Pricing, groupRati
 		return pricing, groupRatio, usableGroup
 	}
 
-	if len(allowedGroups) > 0 {
+	if groupRestricted {
 		nextUsable := make(map[string]string, len(usableGroup))
 		nextGroupRatio := make(map[string]float64, len(groupRatio))
+		nonAuto := 0
 		for g, desc := range usableGroup {
-			if IsGroupAllowedByWhitelist(allowedGroups, g) {
+			if g == "auto" {
+				continue
+			}
+			if IsGroupAllowedByPolicy(allowedGroups, groupRestricted, g) {
 				nextUsable[g] = desc
+				nonAuto++
 			}
 		}
+		if autoDesc, ok := usableGroup["auto"]; ok && nonAuto > 0 {
+			nextUsable["auto"] = autoDesc
+		}
 		for g, r := range groupRatio {
-			if IsGroupAllowedByWhitelist(allowedGroups, g) {
+			if IsGroupAllowedByPolicy(allowedGroups, groupRestricted, g) {
 				nextGroupRatio[g] = r
 			}
 		}
@@ -541,13 +556,13 @@ func ApplyAgentPricingDisplay(c *gin.Context, pricing []model.Pricing, groupRati
 
 	out := make([]model.Pricing, 0, len(pricing))
 	for _, item := range pricing {
-		if !IsModelAllowedByWhitelist(allowedModels, item.ModelName) {
+		if !IsModelAllowedByPolicy(allowedModels, modelRestricted, item.ModelName) {
 			continue
 		}
-		if len(allowedGroups) > 0 {
+		if groupRestricted {
 			keptGroups := make([]string, 0, len(item.EnableGroup))
 			for _, g := range item.EnableGroup {
-				if g == "all" || IsGroupAllowedByWhitelist(allowedGroups, g) {
+				if g == "all" || IsGroupAllowedByPolicy(allowedGroups, groupRestricted, g) {
 					keptGroups = append(keptGroups, g)
 				}
 			}
@@ -561,14 +576,56 @@ func ApplyAgentPricingDisplay(c *gin.Context, pricing []model.Pricing, groupRati
 		rEff, _, _, _, _, _ := resolveRetailEffRatio(bundle, templateID, item.ModelName, wEff)
 		rMult := rEff.InexactFloat64()
 		if !math.IsNaN(rMult) && !math.IsInf(rMult, 0) && rMult >= 0 {
-			if item.ModelPrice > 0 {
-				item.ModelPrice = decimal.NewFromFloat(item.ModelPrice).Mul(rEff).Round(6).InexactFloat64()
-			}
-			if item.ModelRatio > 0 {
-				item.ModelRatio = decimal.NewFromFloat(item.ModelRatio).Mul(rEff).Round(6).InexactFloat64()
+			if item.BillingMode == billing_setting.BillingModeTieredExpr || item.BillingExpr != "" || len(item.BillingPluginVariants) > 0 {
+				// P1-4: never expose raw unscaled platform tiered_expr base expressions to sub-users
+				// or agent subdomain visitors; project retail-scaled effective pricing instead.
+				applyRetailProjectionForTieredItem(&item, rEff)
+			} else {
+				if item.ModelPrice > 0 {
+					item.ModelPrice = decimal.NewFromFloat(item.ModelPrice).Mul(rEff).Round(6).InexactFloat64()
+				}
+				if item.ModelRatio > 0 {
+					item.ModelRatio = decimal.NewFromFloat(item.ModelRatio).Mul(rEff).Round(6).InexactFloat64()
+				}
 			}
 		}
 		out = append(out, item)
 	}
 	return out, groupRatio, usableGroup
+}
+
+func applyRetailProjectionForTieredItem(item *model.Pricing, rEff decimal.Decimal) {
+	rawExpr := strings.TrimSpace(item.BillingExpr)
+	if rawExpr != "" {
+		if billingexpr.UsesFixedPricing(rawExpr) {
+			if rawCost, _, err := billingexpr.RunExpr(rawExpr, billingexpr.TokenParams{P: 1, Len: 1}); err == nil && rawCost > 0 {
+				baseUSD := decimal.NewFromFloat(rawCost).Div(decimal.NewFromInt(1_000_000))
+				item.ModelPrice = baseUSD.Mul(rEff).Round(6).InexactFloat64()
+				item.QuotaType = 1
+			}
+		} else {
+			inCost, _, inErr := billingexpr.RunExpr(rawExpr, billingexpr.TokenParams{P: 1_000_000, C: 0, Len: 1_000_000})
+			outCost, _, outErr := billingexpr.RunExpr(rawExpr, billingexpr.TokenParams{P: 0, C: 1_000_000, Len: 1_000_000})
+			if inErr == nil && inCost > 0 {
+				inUSDPerM := decimal.NewFromFloat(inCost).Div(decimal.NewFromInt(1_000_000))
+				// ModelRatio = (USD per 1M input tokens) / 2.0 (at QuotaPerUnit = 500000).
+				item.ModelRatio = inUSDPerM.Div(decimal.NewFromInt(2)).Mul(rEff).Round(6).InexactFloat64()
+				item.QuotaType = 0
+				if outErr == nil && outCost > 0 {
+					item.CompletionRatio = decimal.NewFromFloat(outCost).Div(decimal.NewFromFloat(inCost)).Round(6).InexactFloat64()
+				}
+			}
+		}
+	} else {
+		if item.ModelPrice > 0 {
+			item.ModelPrice = decimal.NewFromFloat(item.ModelPrice).Mul(rEff).Round(6).InexactFloat64()
+		}
+		if item.ModelRatio > 0 {
+			item.ModelRatio = decimal.NewFromFloat(item.ModelRatio).Mul(rEff).Round(6).InexactFloat64()
+		}
+	}
+	// Strip raw platform expressions so wholesale/platform base prices cannot leak.
+	item.BillingMode = ""
+	item.BillingExpr = ""
+	item.BillingPluginVariants = nil
 }

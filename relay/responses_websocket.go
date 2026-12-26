@@ -297,6 +297,11 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	if apiErr = checkResponsesWSModelAccess(c, modelName); apiErr != nil {
 		return apiErr
 	}
+	// FORK-MOUNT: agent — enforce model/group/status/daily/total limits on Responses WS
+	if agentErr := service.CheckAgentRelayAccess(c, modelName); agentErr != nil {
+		return types.NewErrorWithStatusCode(errors.New(agentErr.Message), types.ErrorCode(agentErr.Code), agentErr.StatusCode, types.ErrOptionWithSkipRetry())
+	}
+	defer service.ReleaseAgentPreConsumeQuota(c)
 	service.GetChannelConstraints(c).AddFilter(appdto.ChannelFilter{Kind: appdto.FilterRequestPath, RequestPath: c.Request.URL.Path})
 
 	if s.lockedChannelID != 0 {

@@ -121,8 +121,8 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.GET("/aff", controller.GetAffCode)
 				selfRoute.GET("/topup/info", controller.GetTopUpInfo)
 				selfRoute.GET("/topup/self", controller.GetUserTopUps)
-				// FORK-MOUNT: agent — block agent sub-users from platform-direct funding, affiliate transfer, and check-in
-				rejectSubFunding := middleware.RejectAgentSubUserPlatformFunding()
+				// FORK-MOUNT: agent — block agents and sub-users from platform-direct funding, affiliate transfer, and check-in
+				rejectSubFunding := middleware.RejectAgentOrSubUserPlatformFunding()
 				selfRoute.POST("/topup", rejectSubFunding, middleware.CriticalRateLimit(), controller.TopUp)
 				selfRoute.POST("/pay", rejectSubFunding, middleware.CriticalRateLimit(), controller.RequestEpay)
 				selfRoute.POST("/amount", rejectSubFunding, controller.RequestAmount)
@@ -180,7 +180,7 @@ func SetApiRouter(router *gin.Engine) {
 		subscriptionRoute.Use(middleware.UserAuth())
 		{
 			// FORK-MOUNT: agent
-			rejectSubSubscription := middleware.RejectAgentSubUserPlatformFunding()
+			rejectSubSubscription := middleware.RejectAgentOrSubUserPlatformFunding()
 			subscriptionRoute.GET("/plans", controller.GetSubscriptionPlans)
 			subscriptionRoute.GET("/self", controller.GetSubscriptionSelf)
 			subscriptionRoute.PUT("/self/preference", rejectSubSubscription, controller.UpdateSubscriptionPreference)

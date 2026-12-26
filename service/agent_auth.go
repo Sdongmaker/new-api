@@ -150,8 +150,12 @@ func ApplyAgentStatusOverrides(c *gin.Context, data gin.H) {
 	if snap.LogoURL != "" {
 		data["logo"] = snap.LogoURL
 	}
+	safeFooter := ""
 	if snap.FooterHTML != "" {
-		data["footer_html"] = snap.FooterHTML
+		if sanitized, err := SanitizeAgentFooterHTML(snap.FooterHTML); err == nil {
+			safeFooter = sanitized
+		}
+		data["footer_html"] = safeFooter
 	}
 	data["server_address"] = "https://" + snap.Prefix + "." + agent_setting.RootDomain()
 	regEnabled, _ := data["register_enabled"].(bool)
@@ -170,7 +174,7 @@ func ApplyAgentStatusOverrides(c *gin.Context, data gin.H) {
 		"prefix":                     snap.Prefix,
 		"brand_name":                 snap.BrandName,
 		"logo_url":                   snap.LogoURL,
-		"footer_html":                snap.FooterHTML,
+		"footer_html":                safeFooter,
 		"contact_info":               snap.ContactInfo,
 		"allow_self_register":        snap.AllowSelfRegister,
 		"enforce_api_host_isolation": snap.EnforceAPIHostIsolation,

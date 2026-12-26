@@ -25,18 +25,22 @@ const (
 )
 
 var (
-	ErrAgentNotFound                = errors.New("agent not found")
-	ErrAgentAlreadyExists           = errors.New("agent already exists for this user")
-	ErrAgentSubdomainTaken          = errors.New("subdomain prefix is already in use")
-	ErrAgentInvalidUser             = errors.New("target user cannot become an agent")
-	ErrAgentInactive                = errors.New("agent is not active")
-	ErrAgentIdempotencyConflict     = errors.New("idempotency key conflict")
-	ErrAgentInsufficientBalance     = errors.New("insufficient wallet balance")
-	ErrAgentSubUserLimitExceeded    = errors.New("agent sub-user limit exceeded")
-	ErrAgentSubUserNotFound         = errors.New("agent sub-user not found")
-	ErrAgentPricingTemplateNotFound = errors.New("agent pricing template not found")
-	ErrAgentPricingTemplateInUse    = errors.New("agent pricing template is in use or default")
-	ErrAgentPricingVersionConflict  = errors.New("agent pricing template version conflict")
+	ErrAgentNotFound                     = errors.New("agent not found")
+	ErrAgentAlreadyExists                = errors.New("agent already exists for this user")
+	ErrAgentSubdomainTaken               = errors.New("subdomain prefix is already in use")
+	ErrAgentInvalidUser                  = errors.New("target user cannot become an agent")
+	ErrAgentUserNegativeQuota            = errors.New("target user has negative wallet balance")
+	ErrAgentUserHasActiveSubscription    = errors.New("target user has an active platform subscription")
+	ErrAgentUserHasPendingTopUp          = errors.New("target user has a pending platform top-up order")
+	ErrAgentSubUserWhitelistExceedsAgent = errors.New("sub-user allowed models or groups must be a subset of agent whitelist")
+	ErrAgentInactive                     = errors.New("agent is not active")
+	ErrAgentIdempotencyConflict          = errors.New("idempotency key conflict")
+	ErrAgentInsufficientBalance          = errors.New("insufficient wallet balance")
+	ErrAgentSubUserLimitExceeded         = errors.New("agent sub-user limit exceeded")
+	ErrAgentSubUserNotFound              = errors.New("agent sub-user not found")
+	ErrAgentPricingTemplateNotFound      = errors.New("agent pricing template not found")
+	ErrAgentPricingTemplateInUse         = errors.New("agent pricing template is in use or default")
+	ErrAgentPricingVersionConflict       = errors.New("agent pricing template version conflict")
 )
 
 // StringListJSON stores a string slice as a JSON array in a TEXT column across
@@ -162,7 +166,7 @@ type Agent struct {
 	LogoURL                 string         `json:"logo_url" gorm:"type:varchar(512);not null;default:''"`
 	FooterHTML              string         `json:"footer_html" gorm:"type:text"`
 	ContactInfo             string         `json:"contact_info" gorm:"type:varchar(255);not null;default:''"`
-	DefaultWholesaleRatio   DecimalString  `json:"default_wholesale_ratio" gorm:"type:decimal(18,6);not null;default:1"`
+	DefaultWholesaleRatio   DecimalString  `json:"default_wholesale_ratio" gorm:"type:decimal(18,6);not null;default:1.000000"`
 	AllowedModels           StringListJSON `json:"allowed_models" gorm:"type:text"`
 	AllowedGroups           StringListJSON `json:"allowed_groups" gorm:"type:text"`
 	DefaultSubUserGroup     string         `json:"default_sub_user_group" gorm:"type:varchar(64);not null;default:'default'"`
@@ -212,6 +216,22 @@ func NormalizeStringList(items []string) StringListJSON {
 	}
 	slices.Sort(out)
 	return StringListJSON(out)
+}
+
+func isSubsetOfStrings(parent, child []string) bool {
+	if len(parent) == 0 || len(child) == 0 {
+		return true
+	}
+	allowed := make(map[string]struct{}, len(parent))
+	for _, item := range parent {
+		allowed[item] = struct{}{}
+	}
+	for _, item := range child {
+		if _, ok := allowed[item]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func GetAgentByID(id int64) (*Agent, error) {
@@ -282,6 +302,85 @@ func ListAgents(filter AgentListFilter, startIdx, num int) ([]*Agent, int64, err
 	return agents, total, nil
 }
 
+// AgentBatchStat aggregates per-agent dashboard stats in bulk (eliminating N+1).
+type AgentBatchStat struct {
+	Username           string
+	WalletQuota        int64
+	SubUserCount       int64
+	PendingProfitQuota int64
+	SettledProfitQuota int64
+}
+
+func BatchGetAgentStats(agents []*Agent) map[int64]AgentBatchStat {
+	stats := make(map[int64]AgentBatchStat, len(agents))
+	if len(agents) == 0 || DB == nil {
+		return stats
+	}
+	agentIDs := make([]int64, 0, len(agents))
+	userIDs := make([]int, 0, len(agents))
+	agentByUserID := make(map[int]int64, len(agents))
+	for _, a := range agents {
+		if a == nil {
+			continue
+		}
+		agentIDs = append(agentIDs, a.ID)
+		userIDs = append(userIDs, a.UserID)
+		agentByUserID[a.UserID] = a.ID
+		stats[a.ID] = AgentBatchStat{}
+	}
+
+	var users []User
+	if err := DB.Unscoped().Select("id, username, quota").Where("id IN ?", userIDs).Find(&users).Error; err == nil {
+		for _, u := range users {
+			if aid, ok := agentByUserID[u.Id]; ok {
+				s := stats[aid]
+				s.Username = u.Username
+				s.WalletQuota = int64(u.Quota)
+				stats[aid] = s
+			}
+		}
+	}
+
+	var subRows []struct {
+		AgentID int64
+		Cnt     int64
+	}
+	if err := DB.Model(&AgentSubUser{}).
+		Select("agent_id, COUNT(*) AS cnt").
+		Where("agent_id IN ?", agentIDs).
+		Group("agent_id").
+		Scan(&subRows).Error; err == nil {
+		for _, r := range subRows {
+			s := stats[r.AgentID]
+			s.SubUserCount = r.Cnt
+			stats[r.AgentID] = s
+		}
+	}
+
+	var profitRows []struct {
+		AgentID   int64
+		Status    string
+		ProfitSum int64
+	}
+	if err := DB.Model(&AgentProfitRecord{}).
+		Select("agent_id, status, COALESCE(SUM(profit_quota), 0) AS profit_sum").
+		Where("agent_id IN ? AND status IN ?", agentIDs, []string{AgentProfitStatusPending, AgentProfitStatusSettled}).
+		Group("agent_id, status").
+		Scan(&profitRows).Error; err == nil {
+		for _, r := range profitRows {
+			s := stats[r.AgentID]
+			switch r.Status {
+			case AgentProfitStatusPending:
+				s.PendingProfitQuota = r.ProfitSum
+			case AgentProfitStatusSettled:
+				s.SettledProfitQuota = r.ProfitSum
+			}
+			stats[r.AgentID] = s
+		}
+	}
+	return stats
+}
+
 type CreateAgentParams struct {
 	// Bind existing user if UserID > 0; otherwise create a new common user with Username & Password.
 	UserID                  int
@@ -314,20 +413,20 @@ func CreateAgentTx(params CreateAgentParams) (*Agent, *User, error) {
 	}
 	name := strings.TrimSpace(params.Name)
 	if name == "" {
-		return nil, nil, errors.New("agent name is required")
+		return nil, nil, common.NewMessage("Agent name is required")
 	}
 	ratio := params.DefaultWholesaleRatio
 	if ratio.IsZero() {
 		ratio = decimal.NewFromInt(1)
 	}
 	if ratio.LessThanOrEqual(decimal.Zero) || ratio.GreaterThan(decimal.NewFromInt(100)) {
-		return nil, nil, errors.New("default wholesale ratio must be in (0, 100]")
+		return nil, nil, common.NewMessage("Default wholesale ratio must be between 0 and 100")
 	}
 	if params.MaxSubUsers <= 0 {
 		params.MaxSubUsers = 500
 	}
 	if params.RegisterWelcomeQuota < 0 || params.RegisterWelcomeQuota > common.MaxWalletQuota {
-		return nil, nil, errors.New("invalid register welcome quota")
+		return nil, nil, common.NewMessage("Invalid register welcome quota")
 	}
 	defaultGroup := strings.TrimSpace(params.DefaultSubUserGroup)
 	if defaultGroup == "" {
@@ -362,6 +461,10 @@ func CreateAgentTx(params CreateAgentParams) (*Agent, *User, error) {
 			if targetUser.Role != common.RoleCommonUser {
 				return ErrAgentInvalidUser
 			}
+			// P1-8: reject existing users with negative wallet balance to preserve day-0 reconciliation.
+			if targetUser.Quota < 0 {
+				return ErrAgentUserNegativeQuota
+			}
 			var existingAgentCount int64
 			if err := tx.Model(&Agent{}).Where("user_id = ?", targetUser.Id).Count(&existingAgentCount).Error; err != nil {
 				return err
@@ -376,10 +479,33 @@ func CreateAgentTx(params CreateAgentParams) (*Agent, *User, error) {
 			if subCount > 0 {
 				return ErrAgentInvalidUser
 			}
+			// P0-5: reject binding users with active subscriptions or pending top-up orders.
+			if tx.Migrator().HasTable(&UserSubscription{}) {
+				var activeSubCount int64
+				if err := tx.Model(&UserSubscription{}).
+					Where("user_id = ? AND status = ? AND end_time > ?", targetUser.Id, "active", now).
+					Count(&activeSubCount).Error; err != nil {
+					return err
+				}
+				if activeSubCount > 0 {
+					return ErrAgentUserHasActiveSubscription
+				}
+			}
+			if tx.Migrator().HasTable(&TopUp{}) {
+				var pendingTopUpCount int64
+				if err := tx.Model(&TopUp{}).
+					Where("user_id = ? AND status = ?", targetUser.Id, common.TopUpStatusPending).
+					Count(&pendingTopUpCount).Error; err != nil {
+					return err
+				}
+				if pendingTopUpCount > 0 {
+					return ErrAgentUserHasPendingTopUp
+				}
+			}
 		} else {
 			username := strings.TrimSpace(params.Username)
 			if username == "" || len(params.Password) < 8 {
-				return errors.New("username and password (at least 8 characters) are required")
+				return common.NewMessage("Username and password (at least 8 characters) are required")
 			}
 			email := NormalizeEmail(params.Email)
 			if err := withNormalizedEmailLock(tx, email, func(tx *gorm.DB) error {
@@ -388,7 +514,7 @@ func CreateAgentTx(params CreateAgentParams) (*Agent, *User, error) {
 					return err
 				}
 				if existCount > 0 {
-					return errors.New("username already exists")
+					return common.NewMessage("Username already exists or has been deleted")
 				}
 				targetUser = User{
 					Username:    username,
@@ -446,13 +572,11 @@ func CreateAgentTx(params CreateAgentParams) (*Agent, *User, error) {
 			return err
 		}
 
-		// Create a canonical code based on ID if preferred, keeping uniqueness guaranteed.
 		canonicalCode := "AG-" + strconv.FormatInt(10000+createdAgent.ID, 10)
 		if err := tx.Model(&Agent{}).Where("id = ?", createdAgent.ID).Update("code", canonicalCode).Error; err == nil {
 			createdAgent.Code = canonicalCode
 		}
 
-		// Create default pricing template for this agent (default_markup_ratio = 1.000000).
 		defaultTpl := AgentPricingTemplate{
 			AgentID:            createdAgent.ID,
 			Name:               "Default",
@@ -471,7 +595,6 @@ func CreateAgentTx(params CreateAgentParams) (*Agent, *User, error) {
 			return err
 		}
 
-		// Record initial wallet balance into immutable ledger so reconciliation holds from day 0.
 		if initialWallet > 0 {
 			ledger := AgentLedger{
 				IdempotencyKey:   fmt.Sprintf("agent_init:%d", createdAgent.ID),
@@ -529,6 +652,7 @@ func UpdateAgentTx(agentID int64, params UpdateAgentParams) (*Agent, *Agent, err
 	var before Agent
 	var after Agent
 	now := common.GetTimestamp()
+	revokeUserIDs := []int{}
 
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		if err := lockForUpdate(tx).Where("id = ?", agentID).First(&before).Error; err != nil {
@@ -544,7 +668,7 @@ func UpdateAgentTx(agentID int64, params UpdateAgentParams) (*Agent, *Agent, err
 		if params.Name != nil {
 			n := strings.TrimSpace(*params.Name)
 			if n == "" {
-				return errors.New("agent name is required")
+				return common.NewMessage("Agent name is required")
 			}
 			after.Name = n
 			updates["name"] = n
@@ -552,10 +676,17 @@ func UpdateAgentTx(agentID int64, params UpdateAgentParams) (*Agent, *Agent, err
 		if params.Status != nil {
 			st := *params.Status
 			if st != AgentStatusActive && st != AgentStatusSuspended && st != AgentStatusDisabled {
-				return errors.New("invalid agent status")
+				return common.NewMessage("Invalid agent status")
 			}
 			after.Status = st
 			updates["status"] = st
+			if st == AgentStatusDisabled && before.Status != AgentStatusDisabled {
+				revokeUserIDs = append(revokeUserIDs, before.UserID)
+				var subIDs []int
+				if err := tx.Model(&AgentSubUser{}).Where("agent_id = ?", agentID).Pluck("user_id", &subIDs).Error; err == nil {
+					revokeUserIDs = append(revokeUserIDs, subIDs...)
+				}
+			}
 		}
 		if params.SubdomainPrefix != nil {
 			prefix, err := agent_setting.ValidateSubdomainPrefix(*params.SubdomainPrefix)
@@ -593,7 +724,7 @@ func UpdateAgentTx(agentID int64, params UpdateAgentParams) (*Agent, *Agent, err
 		if params.DefaultWholesaleRatio != nil {
 			r := *params.DefaultWholesaleRatio
 			if r.LessThanOrEqual(decimal.Zero) || r.GreaterThan(decimal.NewFromInt(100)) {
-				return errors.New("default wholesale ratio must be in (0, 100]")
+				return common.NewMessage("Default wholesale ratio must be between 0 and 100")
 			}
 			after.DefaultWholesaleRatio = FormatDecimalString(r)
 			updates["default_wholesale_ratio"] = after.DefaultWholesaleRatio
@@ -641,14 +772,14 @@ func UpdateAgentTx(agentID int64, params UpdateAgentParams) (*Agent, *Agent, err
 		if params.RegisterWelcomeQuota != nil {
 			q := *params.RegisterWelcomeQuota
 			if q < 0 || q > common.MaxWalletQuota {
-				return errors.New("invalid register welcome quota")
+				return common.NewMessage("Invalid register welcome quota")
 			}
 			after.RegisterWelcomeQuota = q
 			updates["register_welcome_quota"] = q
 		}
 		if params.MaxSubUsers != nil {
 			if *params.MaxSubUsers <= 0 {
-				return errors.New("max_sub_users must be positive")
+				return common.NewMessage("Max sub-users must be positive")
 			}
 			after.MaxSubUsers = *params.MaxSubUsers
 			updates["max_sub_users"] = *params.MaxSubUsers
@@ -662,6 +793,11 @@ func UpdateAgentTx(agentID int64, params UpdateAgentParams) (*Agent, *Agent, err
 	})
 	if err != nil {
 		return nil, nil, err
+	}
+	// P2-5: immediately revoke sessions of disabled agent and all sub-users (OWASP ASVS §3.3).
+	for _, uid := range revokeUserIDs {
+		_, _ = RevokeAllUserSessions(uid, "agent_disabled")
+		_ = InvalidateUserTokensCache(uid)
 	}
 	BumpSyncTopic(SyncTopicAgents)
 	if params.DefaultWholesaleRatio != nil {

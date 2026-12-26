@@ -399,6 +399,30 @@ func AgentUpdateSiteConfig(c *gin.Context) {
 			return
 		}
 	}
+	if req.FooterHTML != nil {
+		sanitizedFooter, err := service.SanitizeAgentFooterHTML(*req.FooterHTML)
+		if err != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, err)
+			return
+		}
+		req.FooterHTML = &sanitizedFooter
+	}
+	if req.BrandName != nil {
+		cleanBrand, err := service.ValidateAgentBrandName(*req.BrandName)
+		if err != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, err)
+			return
+		}
+		req.BrandName = &cleanBrand
+	}
+	if req.ContactInfo != nil {
+		cleanContact, err := service.ValidateAgentContactInfo(*req.ContactInfo)
+		if err != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, err)
+			return
+		}
+		req.ContactInfo = &cleanContact
+	}
 	before, after, err := model.UpdateAgentTx(agent.ID, model.UpdateAgentParams{
 		BrandName:               req.BrandName,
 		LogoURL:                 req.LogoURL,

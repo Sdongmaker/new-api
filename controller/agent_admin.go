@@ -121,9 +121,20 @@ func AdminListAgents(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	// P2-3: batch aggregate stats instead of per-agent N+1 queries.
+	stats := model.BatchGetAgentStats(agents)
 	items := make([]adminAgentSummary, 0, len(agents))
 	for _, a := range agents {
-		items = append(items, buildAdminAgentSummary(a))
+		st := stats[a.ID]
+		items = append(items, adminAgentSummary{
+			Agent:              a,
+			Username:           st.Username,
+			WalletQuota:        st.WalletQuota,
+			SubUserCount:       st.SubUserCount,
+			PendingProfitQuota: st.PendingProfitQuota,
+			SettledProfitQuota: st.SettledProfitQuota,
+			SubdomainURL:       "https://" + a.SubdomainPrefix + "." + agent_setting.RootDomain(),
+		})
 	}
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(items)
@@ -154,6 +165,25 @@ func AdminCreateAgent(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Logo URL must be a valid HTTPS URL"))
 		return
 	}
+	// P0-8: sanitize footer_html and validate brand_name / contact_info lengths & control chars.
+	sanitizedFooter, err := service.SanitizeAgentFooterHTML(req.FooterHTML)
+	if err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, err)
+		return
+	}
+	cleanBrand, err := service.ValidateAgentBrandName(req.BrandName)
+	if err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, err)
+		return
+	}
+	cleanContact, err := service.ValidateAgentContactInfo(req.ContactInfo)
+	if err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, err)
+		return
+	}
+	req.FooterHTML = sanitizedFooter
+	req.BrandName = cleanBrand
+	req.ContactInfo = cleanContact
 	ratio := decimal.NewFromInt(1)
 	if s := strings.TrimSpace(req.DefaultWholesaleRatio); s != "" {
 		parsed, err := decimal.NewFromString(s)
@@ -234,6 +264,30 @@ func AdminUpdateAgent(c *gin.Context) {
 			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Logo URL must be a valid HTTPS URL"))
 			return
 		}
+	}
+	if req.FooterHTML != nil {
+		sanitizedFooter, err := service.SanitizeAgentFooterHTML(*req.FooterHTML)
+		if err != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, err)
+			return
+		}
+		req.FooterHTML = &sanitizedFooter
+	}
+	if req.BrandName != nil {
+		cleanBrand, err := service.ValidateAgentBrandName(*req.BrandName)
+		if err != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, err)
+			return
+		}
+		req.BrandName = &cleanBrand
+	}
+	if req.ContactInfo != nil {
+		cleanContact, err := service.ValidateAgentContactInfo(*req.ContactInfo)
+		if err != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, err)
+			return
+		}
+		req.ContactInfo = &cleanContact
 	}
 	var ratioPtr *decimal.Decimal
 	if req.DefaultWholesaleRatio != nil {
@@ -381,6 +435,14 @@ func writeAgentModelError(c *gin.Context, err error) {
 		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("User is already an agent"))
 	case errors.Is(err, model.ErrAgentInvalidUser):
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Target user cannot become an agent"))
+	case errors.Is(err, model.ErrAgentUserNegativeQuota):
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Target user has a negative wallet balance"))
+	case errors.Is(err, model.ErrAgentUserHasActiveSubscription):
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Target user has an active platform subscription"))
+	case errors.Is(err, model.ErrAgentUserHasPendingTopUp):
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Target user has a pending platform top-up order"))
+	case errors.Is(err, model.ErrAgentSubUserWhitelistExceedsAgent):
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Sub-user allowed models and groups must be within the agent whitelist"))
 	case errors.Is(err, model.ErrAgentInactive):
 		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Agent is not active"))
 	case errors.Is(err, model.ErrAgentIdempotencyConflict):

@@ -487,3 +487,134 @@ func TestAgent50GoroutineConcurrencyReconciliationIdentity(t *testing.T) {
 		assert.Equal(t, p.RetailQuota, p.WholesaleQuota+p.ProfitQuota, "exact integer split identity violated")
 	}
 }
+
+// Regression tests for P0-6 (Midjourney async/UPLOAD/SwapFace), P0-7 (ProtocolOpenAIImage non-terminal lock),
+// P1-2 (burst pre-consume reservation & cross-midnight guard), P1-3 (fallback true upstream G),
+// P1-6 (multi-batch drain), and P1-8 (Unscoped reconcile).
+func TestAgentP0P1ProfitEngineRegressions(t *testing.T) {
+	f := setupAgentPhase3Fixture(t)
+
+	// P0-7: ProtocolOpenAIImage task in SUBMITTED state with other["task_sync"]=true MUST remain locked (settle_eligible=0).
+	recOpenAI := httptest.NewRecorder()
+	cOpenAI, _ := gin.CreateTestContext(recOpenAI)
+	cOpenAI.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+	cOpenAI.Set(common.RequestIdKey, "req-oai-img-1")
+	ResolveAgentPricing(cOpenAI, &relaycommon.RelayInfo{UserId: f.subUser.Id, OriginModelName: "img-fixed"}, hosttypes.GroupRatioInfo{GroupRatio: 1.0})
+	require.NoError(t, model.DecreaseUserQuota(f.subUser.Id, 50000, true))
+	model.UpdateUserUsedQuotaAndRequestCount(f.subUser.Id, 50000)
+	otherOAI := model.NewLogOther()
+	otherOAI.SetPublic("is_task", true)
+	otherOAI.SetPublic("task_id", "oai-img-task-1")
+	otherOAI.SetPublic("task_sync", true) // upstream presentation flag
+	SetAgentTaskStatus(cOpenAI, model.TaskStatusSubmitted)
+	model.RecordConsumeLog(cOpenAI, f.subUser.Id, model.RecordConsumeLogParams{ModelName: "img-fixed", Quota: 50000, Group: "default", Other: otherOAI})
+
+	// Immediate FAILURE task must NOT create any pending profit record.
+	cFail, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cFail.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+	cFail.Set(common.RequestIdKey, "req-oai-fail-1")
+	ResolveAgentPricing(cFail, &relaycommon.RelayInfo{UserId: f.subUser.Id, OriginModelName: "img-fixed"}, hosttypes.GroupRatioInfo{GroupRatio: 1.0})
+	otherFail := model.NewLogOther()
+	otherFail.SetPublic("is_task", true)
+	otherFail.SetPublic("task_id", "oai-img-fail-1")
+	SetAgentTaskStatus(cFail, model.TaskStatusFailure)
+	model.RecordConsumeLog(cFail, f.subUser.Id, model.RecordConsumeLogParams{ModelName: "img-fixed", Quota: 50000, Group: "default", Other: otherFail})
+	var failCnt int64
+	require.NoError(t, f.db.Model(&model.AgentProfitRecord{}).Where("source_task_id = ?", "oai-img-fail-1").Count(&failCnt).Error)
+	assert.Equal(t, int64(0), failCnt, "immediate FAILURE task must not create pending profit")
+
+	// P0-6: Midjourney SwapFace tagged explicitly with is_task+task_id stays locked and refunds cleanly;
+	// Midjourney UPLOAD tagged task_sync_terminal=true settles immediately.
+	cSwap, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cSwap.Request = httptest.NewRequest(http.MethodPost, "/mj/insight-face/swap", nil)
+	cSwap.Set(common.RequestIdKey, "req-mj-swap-1")
+	ResolveAgentPricing(cSwap, &relaycommon.RelayInfo{UserId: f.subUser.Id, OriginModelName: "img-fixed"}, hosttypes.GroupRatioInfo{GroupRatio: 1.0})
+	require.NoError(t, model.DecreaseUserQuota(f.subUser.Id, 40000, true))
+	model.UpdateUserUsedQuotaAndRequestCount(f.subUser.Id, 40000)
+	otherSwap := model.NewLogOther()
+	otherSwap.SetPublic("is_task", true)
+	otherSwap.SetPublic("task_id", "mj-swap-1")
+	model.RecordConsumeLog(cSwap, f.subUser.Id, model.RecordConsumeLogParams{ModelName: "img-fixed", Quota: 40000, Group: "default", Other: otherSwap})
+
+	cUpload, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cUpload.Request = httptest.NewRequest(http.MethodPost, "/mj/submit/upload-discord-images", nil)
+	cUpload.Set(common.RequestIdKey, "req-mj-upload-1")
+	ResolveAgentPricing(cUpload, &relaycommon.RelayInfo{UserId: f.subUser.Id, OriginModelName: "img-fixed"}, hosttypes.GroupRatioInfo{GroupRatio: 1.0})
+	require.NoError(t, model.DecreaseUserQuota(f.subUser.Id, 20000, true))
+	model.UpdateUserUsedQuotaAndRequestCount(f.subUser.Id, 20000)
+	otherUpload := model.NewLogOther()
+	otherUpload.SetPublic("is_task", true)
+	otherUpload.SetPublic("task_id", "mj-upload-1")
+	otherUpload.SetPublic("task_sync_terminal", true)
+	SetAgentTaskStatus(cUpload, model.TaskStatusSuccess)
+	model.RecordConsumeLog(cUpload, f.subUser.Id, model.RecordConsumeLogParams{ModelName: "img-fixed", Quota: 20000, Group: "default", Other: otherUpload})
+
+	// Batch settle now: ONLY mj-upload-1 (profit=4000) should settle; oai-img-task-1 and mj-swap-1 remain locked!
+	res, err := SettleDueAgentProfits(f.agent.ID, 500)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), res.SettledRecords)
+	assert.Equal(t, int64(4000), res.SettledProfit)
+
+	// Refund SwapFace -> voids pending mj-swap-1 with zero wallet deduction.
+	mjSwap := &model.Midjourney{MjId: "mj-swap-1", UserId: f.subUser.Id, Quota: 40000, Action: "SWAP_FACE"}
+	require.NoError(t, f.db.Create(mjSwap).Error)
+	require.True(t, RefundMidjourneyQuota(context.Background(), mjSwap, "swap failed"))
+
+	// Unlock oai-img-task-1 on terminal SUCCESS -> settles 10,000 profit!
+	OnAgentTaskSucceeded("oai-img-task-1")
+	res2, err := SettleDueAgentProfits(f.agent.ID, 500)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), res2.SettledRecords)
+	assert.Equal(t, int64(10000), res2.SettledProfit)
+
+	// P1-3: OnConsumeSettled fallback (missing snapshot on c) resolves true upstream G from ratio_setting,
+	// NOT double-multiplying params.Other["group_ratio"] (which holds R_final).
+	cFallback, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cFallback.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	cFallback.Set(common.RequestIdKey, "req-fallback-1")
+	require.NoError(t, model.DecreaseUserQuota(f.subUser.Id, 10000, true))
+	model.UpdateUserUsedQuotaAndRequestCount(f.subUser.Id, 10000)
+	otherFB := model.NewLogOther()
+	otherFB.SetPublic("group_ratio", 99.0) // simulated overwritten R_final; must NOT be multiplied again
+	model.RecordConsumeLog(cFallback, f.subUser.Id, model.RecordConsumeLogParams{ModelName: "gpt-4o", Quota: 10000, Group: "default", Other: otherFB})
+	var fbRec model.AgentProfitRecord
+	require.NoError(t, f.db.Where("source_event_key = ?", "consume:req-fallback-1").First(&fbRec).Error)
+	assert.Equal(t, "1.000000", string(fbRec.UpstreamGroupRatio), "fallback must use true upstream G=1.0, not overwritten 99.0")
+	assert.Equal(t, "0.800000", string(fbRec.WholesaleRatio))
+	assert.Equal(t, "1.000000", string(fbRec.RetailRatio))
+
+	// P1-2: Burst pre-consume reservation stops concurrent overrun and releases cleanly.
+	dailyLimit := int64(100000)
+	_, _, err = model.UpdateAgentSubUserTx(f.agent.ID, f.subUser.Id, model.UpdateAgentSubUserParams{DailyQuotaLimit: &dailyLimit})
+	require.NoError(t, err)
+	cRes1, _ := gin.CreateTestContext(httptest.NewRecorder())
+	// Already consumed today: 50k + 20k + 10k = 80k; remaining headroom = 20k.
+	require.NoError(t, ReserveAgentPreConsumeQuota(cRes1, f.subUser.Id, 15000))
+	cRes2, _ := gin.CreateTestContext(httptest.NewRecorder())
+	err = ReserveAgentPreConsumeQuota(cRes2, f.subUser.Id, 10000)
+	assert.Error(t, err, "second concurrent request exceeding daily limit must be rejected")
+	ReleaseAgentPreConsumeQuota(cRes1)
+	require.NoError(t, ReserveAgentPreConsumeQuota(cRes2, f.subUser.Id, 10000))
+	ReleaseAgentPreConsumeQuota(cRes2)
+
+	// P1-6: Multi-batch settlement drains > batchLimit records in one call.
+	for i := range 5 {
+		require.NoError(t, f.db.Create(&model.AgentProfitRecord{
+			SourceEventKey: fmt.Sprintf("drain-rec-%d", i), AgentID: f.agent.ID, SubUserID: f.subUser.Id,
+			ModelName: "gpt-4o", UpstreamGroupRatio: "1.000000", WholesaleRatio: "0.800000", RetailRatio: "1.000000",
+			RetailQuota: 1000, WholesaleQuota: 800, ProfitQuota: 200,
+			Status: model.AgentProfitStatusPending, SettleEligible: 1, SettleAfter: common.GetTimestamp() - 1,
+			CreatedAt: common.GetTimestamp(), UpdatedAt: common.GetTimestamp(),
+		}).Error)
+		require.NoError(t, model.DecreaseUserQuota(f.subUser.Id, 1000, true))
+	}
+	drainRes, err := SettleDueAgentProfits(f.agent.ID, 2) // batchLimit=2, 6 total due (5 + fallback) -> drains all in 3 loops!
+	require.NoError(t, err)
+	assert.Equal(t, int64(6), drainRes.SettledRecords)
+
+	// P1-8: ReconcileAgent remains balanced even if agentUser were soft-deleted (Unscoped).
+	rep, err := ReconcileAgent(f.agent.ID)
+	require.NoError(t, err)
+	assert.True(t, rep.Balanced, "reconciliation diff=%d", rep.Diff)
+	assert.Equal(t, int64(0), rep.Diff)
+}
