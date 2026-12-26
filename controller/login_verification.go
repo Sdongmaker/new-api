@@ -157,6 +157,13 @@ func completeVerifiedLoginResponse(c *gin.Context, bundle *service.AuthBundle, m
 		writeAuthSessionError(c, err)
 		return
 	}
+	// FORK-MOUNT: agent — prevent cross-subdomain flow_token replay on 2FA / Passkey completion
+	if err := service.ValidateAgentDomainLogin(c, user); err != nil {
+		_, _ = model.RevokeUserSession(identity.UserID, identity.SessionID, "domain_mismatch")
+		service.ClearRefreshCookie(c)
+		common.ApiErrorT(c, service.AgentLoginErrorMessage)
+		return
+	}
 	c.Set("login_verification_method", method)
 	if migration != nil {
 		// The legacy GitHub binding was rewritten together with this session.

@@ -66,6 +66,11 @@ func authHelper(c *gin.Context, minRole int) {
 		abortWithWebMessage(c, http.StatusForbidden, "AUTH_INSUFFICIENT_PRIVILEGE", common.NewMessage("Unauthorized, insufficient privileges"))
 		return
 	}
+	// FORK-MOUNT: agent
+	if err := service.ValidateAgentDomainAccess(c, user.Id, user.Role); err != nil {
+		abortWithWebMessage(c, http.StatusUnauthorized, "AUTH_DOMAIN_FORBIDDEN", common.NewMessage("Unauthorized, access token is invalid"))
+		return
+	}
 	var lookup *accessTokenLookup
 	if useAccessToken {
 		lookup = requestAccessTokenLookup(c)
@@ -651,6 +656,10 @@ func TokenAuth() func(c *gin.Context) {
 
 		err = SetupContextForToken(c, token, parts...)
 		if err != nil {
+			return
+		}
+		// FORK-MOUNT: agent
+		if !CheckAgentTokenAccess(c, token.UserId) {
 			return
 		}
 		c.Next()

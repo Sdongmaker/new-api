@@ -170,6 +170,9 @@ func GetStatus(c *gin.Context) {
 		data["custom_oauth_providers"] = providersInfo
 	}
 
+	// FORK-MOUNT: agent
+	service.ApplyAgentStatusOverrides(c, data)
+
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -267,10 +270,18 @@ func SendEmailVerification(c *gin.Context) {
 		writeSecurityOperationError(c, err)
 		return
 	}
-	dispatchAccountEmail(c, email, deliverRegistrationEmail)
+	// FORK-MOUNT: agent
+	domainCtx := service.GetAgentDomainContext(c)
+	dispatchAccountEmail(c, email, func(email, lang, requestID string) {
+		deliverRegistrationEmailForDomain(email, lang, requestID, domainCtx)
+	})
 }
 
 func deliverRegistrationEmail(email, lang, requestID string) {
+	deliverRegistrationEmailForDomain(email, lang, requestID, nil)
+}
+
+func deliverRegistrationEmailForDomain(email, lang, requestID string, domainCtx *service.AgentDomainContext) {
 	count, err := model.CountUsersByEmail(email)
 	if err != nil {
 		common.SysError(common.LogText("Registration email lookup failed (request %s)", requestID))
@@ -284,7 +295,8 @@ func deliverRegistrationEmail(email, lang, requestID string) {
 		return
 	}
 	common.OptionMapRWMutex.RLock()
-	systemName := map[string]any{"SystemName": common.SystemName}
+	brandName, _ := service.ResolveEmailBrandAndBaseURL(domainCtx, common.SystemName, system_setting.ServerAddress)
+	systemName := map[string]any{"SystemName": brandName}
 	common.OptionMapRWMutex.RUnlock()
 	code := common.GenerateVerificationCode(6)
 	subject := i18n.Translate(lang, i18n.MsgEmailVerificationSubject, systemName)
@@ -309,10 +321,18 @@ func SendPasswordResetEmail(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	dispatchAccountEmail(c, email, deliverPasswordResetEmail)
+	// FORK-MOUNT: agent
+	domainCtx := service.GetAgentDomainContext(c)
+	dispatchAccountEmail(c, email, func(email, lang, requestID string) {
+		deliverPasswordResetEmailForDomain(email, lang, requestID, domainCtx)
+	})
 }
 
 func deliverPasswordResetEmail(email, lang, requestID string) {
+	deliverPasswordResetEmailForDomain(email, lang, requestID, nil)
+}
+
+func deliverPasswordResetEmailForDomain(email, lang, requestID string, domainCtx *service.AgentDomainContext) {
 	user, err := model.GetUniqueUserByEmail(email)
 	if err != nil {
 		if !errors.Is(err, model.ErrEmailNotFound) {
@@ -324,9 +344,14 @@ func deliverPasswordResetEmail(email, lang, requestID string) {
 	if storedEmail == "" || storedEmail != email {
 		return
 	}
+	// FORK-MOUNT: agent — silently drop reset email when account does not belong to current domain
+	if err := service.ValidateAgentDomainForContext(domainCtx, user.Id, user.Role); err != nil {
+		return
+	}
 	common.OptionMapRWMutex.RLock()
 	enabled, serverAddress := common.PasswordLoginEnabled, system_setting.ServerAddress
-	systemName := map[string]any{"SystemName": common.SystemName}
+	brandName, resetBaseURL := service.ResolveEmailBrandAndBaseURL(domainCtx, common.SystemName, serverAddress)
+	systemName := map[string]any{"SystemName": brandName}
 	common.OptionMapRWMutex.RUnlock()
 	if !enabled {
 		return
@@ -335,7 +360,7 @@ func deliverPasswordResetEmail(email, lang, requestID string) {
 		lang = preferred
 	}
 	code := common.GenerateVerificationCode(0)
-	link := fmt.Sprintf("%s/user/reset?email=%s&token=%s", serverAddress, url.QueryEscape(storedEmail), url.QueryEscape(code))
+	link := fmt.Sprintf("%s/user/reset?email=%s&token=%s", resetBaseURL, url.QueryEscape(storedEmail), url.QueryEscape(code))
 	linkParams := map[string]any{"Link": link}
 	subject := i18n.Translate(lang, i18n.MsgEmailPasswordResetSubject, systemName)
 	content := fmt.Sprintf("<p>%s</p><p>%s</p><p>%s </p><p>%s</p>",
@@ -370,6 +395,13 @@ func ResetPassword(c *gin.Context) {
 	if req.Email == "" || req.Token == "" {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
+	}
+	// FORK-MOUNT: agent — verify target account belongs to current domain before consuming code
+	if targetUser, lookupErr := model.GetUniqueUserByEmail(req.Email); lookupErr == nil {
+		if err := service.ValidateAgentDomainLogin(c, targetUser); err != nil {
+			common.ApiErrorT(c, "Password reset link is invalid or has expired")
+			return
+		}
 	}
 	if !common.ConsumeCodeWithKey(req.Email, req.Token, common.PasswordResetPurpose) {
 		common.ApiErrorT(c, "Password reset link is invalid or has expired")

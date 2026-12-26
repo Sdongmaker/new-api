@@ -44,6 +44,11 @@ func providerParams(name string) map[string]any {
 
 // GenerateOAuthCode generates a state code for OAuth CSRF protection
 func GenerateOAuthCode(c *gin.Context) {
+	// FORK-MOUNT: agent
+	if service.IsAgentSubdomainRequest(c) {
+		writeAccountStatusError(c, http.StatusForbidden, "Third-party login is disabled on agent sites")
+		return
+	}
 	var request oauthStateRequest
 	if err := common.DecodeJson(c.Request.Body, &request); err != nil {
 		common.ApiErrorT(c, "Invalid parameters")
@@ -144,6 +149,11 @@ func GenerateOAuthCode(c *gin.Context) {
 
 // HandleOAuth handles OAuth callback for all standard OAuth providers
 func HandleOAuth(c *gin.Context) {
+	// FORK-MOUNT: agent
+	if service.IsAgentSubdomainRequest(c) {
+		writeAccountStatusError(c, http.StatusForbidden, "Third-party login is disabled on agent sites")
+		return
+	}
 	providerName := c.Param("provider")
 	provider := oauth.GetProvider(providerName)
 	if provider == nil {

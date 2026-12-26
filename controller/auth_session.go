@@ -30,6 +30,13 @@ func RefreshAuth(c *gin.Context) {
 		writeAuthSessionError(c, err)
 		return
 	}
+	// FORK-MOUNT: agent — re-verify domain ownership on token refresh
+	if err := service.ValidateAgentDomainLogin(c, user); err != nil {
+		_, _ = model.RevokeUserSession(user.Id, bundle.Session.SID, "domain_mismatch")
+		service.ClearRefreshCookie(c)
+		writeAuthSessionError(c, service.ErrLoginSessionRevoked)
+		return
+	}
 	service.WriteRefreshCookie(c, bundle.RefreshToken)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,

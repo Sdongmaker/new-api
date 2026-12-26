@@ -57,6 +57,11 @@ func getWeChatIdByCode(code string) (string, error) {
 }
 
 func WeChatAuth(c *gin.Context) {
+	// FORK-MOUNT: agent
+	if service.IsAgentSubdomainRequest(c) {
+		writeAccountStatusError(c, http.StatusForbidden, "Third-party login is disabled on agent sites")
+		return
+	}
 	if !common.WeChatAuthEnabled {
 		common.ApiErrorT(c, "{{provider}} login and registration has not been enabled by administrator", providerParams("WeChat"))
 		return

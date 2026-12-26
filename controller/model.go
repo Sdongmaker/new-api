@@ -278,6 +278,8 @@ func ListModels(c *gin.Context, modelType int) {
 	}
 	ownerGroups := groups.ownerGroups
 	models := service.GetGroupsEnabledModels(ownerGroups)
+	// FORK-MOUNT: agent
+	models = service.FilterModelsForAgentContext(c, c.GetInt("id"), models)
 	for _, modelName := range models {
 		if !policy.allows(modelName) {
 			continue
@@ -370,6 +372,18 @@ func EnabledListModels(c *gin.Context) {
 
 func RetrieveModel(c *gin.Context, modelType int) {
 	modelId := c.Param("model")
+	// FORK-MOUNT: agent
+	if !service.IsModelAllowedForAgentContext(c, c.GetInt("id"), modelId) {
+		c.JSON(200, gin.H{
+			"error": types.OpenAIError{
+				Message: fmt.Sprintf("The model '%s' does not exist", modelId),
+				Type:    "invalid_request_error",
+				Param:   "model",
+				Code:    "model_not_found",
+			},
+		})
+		return
+	}
 	if aiModel, ok := openAIModelsMap[modelId]; ok {
 		switch modelType {
 		case constant.ChannelTypeAnthropic:

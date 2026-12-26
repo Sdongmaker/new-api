@@ -18,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/agent_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/QuantumNous/new-api/constant"
@@ -157,6 +158,11 @@ func recordLoginAudit(user *model.User, c *gin.Context) {
 // pending legacy GitHub binding rewrite travels inside the challenge and is
 // written only when the verification completes.
 func setupLogin(user *model.User, migration *service.LegacyGitHubMigration, c *gin.Context) {
+	// FORK-MOUNT: agent
+	if err := service.ValidateAgentDomainLogin(c, user); err != nil {
+		common.ApiErrorT(c, service.AgentLoginErrorMessage)
+		return
+	}
 	challenge, err := service.StartLoginVerification(user, loginMethodFromContext(c), migration)
 	if err != nil {
 		writeSecurityOperationError(c, err)
@@ -173,6 +179,11 @@ func setupLogin(user *model.User, migration *service.LegacyGitHubMigration, c *g
 func setupLoginAtAuthVersion(user *model.User, expectedAuthVersion int64, c *gin.Context) {
 	if user == nil || user.Id <= 0 || user.Status != common.UserStatusEnabled {
 		common.ApiErrorT(c, "User has been banned")
+		return
+	}
+	// FORK-MOUNT: agent
+	if err := service.ValidateAgentDomainLogin(c, user); err != nil {
+		common.ApiErrorT(c, service.AgentLoginErrorMessage)
 		return
 	}
 	currentUser, err := model.GetSelfUserById(user.Id)
@@ -243,6 +254,12 @@ func Register(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	// FORK-MOUNT: agent
+	agentDomainCtx := service.GetAgentDomainContext(c)
+	if service.IsAgentSubdomainRequest(c) && (agentDomainCtx.Snapshot == nil || !agentDomainCtx.Snapshot.AllowSelfRegister) {
+		common.ApiErrorT(c, "New user registration has been disabled by administrator")
+		return
+	}
 	var user model.User
 	if err := common.DecodeJson(c.Request.Body, &user); err != nil {
 		common.ApiErrorT(c, "Invalid parameters")
@@ -293,30 +310,44 @@ func Register(c *gin.Context) {
 		common.ApiErrorT(c, "Verification code is incorrect or has expired")
 		return
 	}
-	affCode := user.AffCode // this code is the inviter's code, not the user's own code
-	inviterId, _ := model.GetUserIdByAffCode(affCode)
-	cleanUser := model.User{
-		Username:    user.Username,
-		Password:    user.Password,
-		Email:       verifiedEmail,
-		DisplayName: user.Username,
-		InviterId:   inviterId,
-		Role:        common.RoleCommonUser, // 明确设置角色为普通用户
-	}
-	if err := cleanUser.Insert(inviterId); err != nil {
-		if errors.Is(err, model.ErrEmailAlreadyTaken) {
-			common.ApiErrorT(c, "Email address is already in use")
+	// FORK-MOUNT: agent
+	var insertedUser model.User
+	if service.IsAgentSubdomainRequest(c) {
+		createdUser, _, err := service.SelfRegisterAgentSubUser(c, agentDomainCtx, user.Username, user.Password, verifiedEmail)
+		if err != nil {
+			if errors.Is(err, model.ErrEmailAlreadyTaken) {
+				common.ApiErrorT(c, "Email address is already in use")
+				return
+			}
+			writeAgentModelError(c, err)
 			return
 		}
-		common.ApiError(c, err)
-		return
-	}
+		insertedUser = *createdUser
+	} else {
+		affCode := user.AffCode // this code is the inviter's code, not the user's own code
+		inviterId, _ := model.GetUserIdByAffCode(affCode)
+		cleanUser := model.User{
+			Username:    user.Username,
+			Password:    user.Password,
+			Email:       verifiedEmail,
+			DisplayName: user.Username,
+			InviterId:   inviterId,
+			Role:        common.RoleCommonUser, // 明确设置角色为普通用户
+		}
+		if err := cleanUser.Insert(inviterId); err != nil {
+			if errors.Is(err, model.ErrEmailAlreadyTaken) {
+				common.ApiErrorT(c, "Email address is already in use")
+				return
+			}
+			common.ApiError(c, err)
+			return
+		}
 
-	// 获取插入后的用户ID
-	var insertedUser model.User
-	if err := model.DB.Where("username = ?", cleanUser.Username).First(&insertedUser).Error; err != nil {
-		common.ApiErrorT(c, "User registration failed or user ID retrieval failed")
-		return
+		// 获取插入后的用户ID
+		if err := model.DB.Where("username = ?", cleanUser.Username).First(&insertedUser).Error; err != nil {
+			common.ApiErrorT(c, "User registration failed or user ID retrieval failed")
+			return
+		}
 	}
 	// 生成默认令牌
 	if constant.GenerateDefaultToken {
@@ -329,7 +360,7 @@ func Register(c *gin.Context) {
 		// 生成默认令牌
 		token := model.Token{
 			UserId:             insertedUser.Id, // 使用插入后的用户ID
-			Name:               i18n.T(c, i18n.MsgUserDefaultTokenName, map[string]any{"Username": cleanUser.Username}),
+			Name:               i18n.T(c, i18n.MsgUserDefaultTokenName, map[string]any{"Username": insertedUser.Username}),
 			Key:                key,
 			CreatedTime:        common.GetTimestamp(),
 			AccessedTime:       common.GetTimestamp(),
@@ -542,6 +573,8 @@ func buildSelfUserData(user *model.User) map[string]any {
 		"stripe_customer":   user.StripeCustomer,
 		"sidebar_modules":   userSetting.SidebarModules, // 正确提取sidebar_modules字段
 		"permissions":       permissions,
+		// FORK-MOUNT: agent
+		"agent_info": service.BuildSelfAgentInfo(user.Id),
 	}
 }
 
@@ -662,10 +695,13 @@ func GetUserModels(c *gin.Context) {
 			groupsToQuery = []string{group}
 		}
 	}
+	models := service.GetGroupsEnabledModels(groupsToQuery)
+	// FORK-MOUNT: agent
+	models = service.FilterModelsForAgentContext(c, id, models)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    service.GetGroupsEnabledModels(groupsToQuery),
+		"data":    models,
 	})
 }
 
@@ -699,6 +735,13 @@ func UpdateUser(c *gin.Context) {
 	if !canManageTargetRole(myRole, originUser.Role) {
 		common.ApiErrorT(c, "No permission to update users of same or higher permission level")
 		return
+	}
+	// FORK-MOUNT: agent
+	if agent_setting.IsEnabled() && updatedUser.Quota != originUser.Quota {
+		if isAgent, isSubUser, checkErr := model.IsUserAgentOrSubUser(originUser.Id); checkErr == nil && (isAgent || isSubUser) {
+			common.ApiErrorT(c, "Quota for agents and sub-users must be managed through the agent funding flow")
+			return
+		}
 	}
 	updatePassword := updatedUser.Password != ""
 	auditParams := map[string]any{

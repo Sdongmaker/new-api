@@ -74,6 +74,11 @@ func Distribute() func(c *gin.Context) {
 				}
 			}
 
+			// FORK-MOUNT: agent
+			if !CheckAgentRelayLimits(c, modelRequest.Model) {
+				return
+			}
+
 			if shouldSelectChannel {
 				if modelRequest.Model == "" {
 					abortWithOpenAiMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorModelNameRequired))

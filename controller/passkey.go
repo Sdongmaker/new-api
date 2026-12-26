@@ -269,6 +269,11 @@ func PasskeyStatus(c *gin.Context) {
 }
 
 func PasskeyLoginBegin(c *gin.Context) {
+	// FORK-MOUNT: agent
+	if service.IsAgentSubdomainRequest(c) {
+		common.ApiErrorT(c, "Passkey authentication is disabled.")
+		return
+	}
 	if !system_setting.PasskeySettingsSnapshot().Enabled {
 		common.ApiErrorT(c, "Passkey authentication is disabled.")
 		return
@@ -318,6 +323,11 @@ func PasskeyLoginBegin(c *gin.Context) {
 }
 
 func PasskeyLoginFinish(c *gin.Context) {
+	// FORK-MOUNT: agent
+	if service.IsAgentSubdomainRequest(c) {
+		common.ApiErrorT(c, "Passkey authentication is disabled.")
+		return
+	}
 	if !system_setting.PasskeySettingsSnapshot().Enabled {
 		common.ApiErrorT(c, "Passkey authentication is disabled.")
 		return

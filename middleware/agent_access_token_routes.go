@@ -14,6 +14,19 @@ var agentAccessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/admin/agents/:id":               accessTokenSessionRule,
 	"PUT /api/admin/agents/:id":               accessTokenSessionRule,
 	"POST /api/admin/agents/:id/fund":         accessTokenSessionRule,
+
+	// Phase 2: agent console sub-user, ledger, site-config, and audit routes
+	"GET /api/agent/sub-users":                          accessTokenSessionRule,
+	"POST /api/agent/sub-users":                         accessTokenSessionRule,
+	"PUT /api/agent/sub-users/:user_id":                 accessTokenSessionRule,
+	"POST /api/agent/sub-users/:user_id/reset-password": accessTokenSessionRule,
+	"POST /api/agent/sub-users/:user_id/transfer":       accessTokenSessionRule,
+	"POST /api/agent/sub-users/:user_id/recall":         accessTokenSessionRule,
+	"GET /api/agent/sub-users/:user_id/logs":            accessTokenSessionRule,
+	"GET /api/agent/ledger":                             accessTokenSessionRule,
+	"GET /api/agent/site-config":                        accessTokenSessionRule,
+	"PUT /api/agent/site-config":                        accessTokenSessionRule,
+	"GET /api/agent/audit-logs":                         accessTokenSessionRule,
 }
 
 func registerAgentAccessTokenRouteRules() {
