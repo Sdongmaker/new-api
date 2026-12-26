@@ -53,6 +53,13 @@ func LoginPasskeyBegin(c *gin.Context) {
 		writeSecurityOperationError(c, err)
 		return
 	}
+	// FORK-MOUNT: agent — verify domain ownership before exposing Passkey challenge options
+	if targetUser, lookupErr := model.GetSelfUserById(verification.State.UserID); lookupErr == nil {
+		if err := service.ValidateAgentDomainLogin(c, targetUser); err != nil {
+			common.ApiErrorT(c, service.AgentLoginErrorMessage)
+			return
+		}
+	}
 	credential, err := model.GetPasskeyByUserID(verification.State.UserID)
 	if err != nil {
 		writeSecurityOperationError(c, err)
@@ -155,6 +162,13 @@ func completeVerifiedLoginResponse(c *gin.Context, bundle *service.AuthBundle, m
 	user, err := model.GetSelfUserById(identity.UserID)
 	if err != nil {
 		writeAuthSessionError(c, err)
+		return
+	}
+	// FORK-MOUNT: agent — prevent cross-subdomain flow_token replay on 2FA / Passkey completion
+	if err := service.ValidateAgentDomainLogin(c, user); err != nil {
+		_, _ = model.RevokeUserSession(identity.UserID, identity.SessionID, "domain_mismatch")
+		service.ClearRefreshCookie(c)
+		common.ApiErrorT(c, service.AgentLoginErrorMessage)
 		return
 	}
 	c.Set("login_verification_method", method)

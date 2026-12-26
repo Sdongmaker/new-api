@@ -66,6 +66,11 @@ func authHelper(c *gin.Context, minRole int) {
 		abortWithWebMessage(c, http.StatusForbidden, "AUTH_INSUFFICIENT_PRIVILEGE", common.NewMessage("Unauthorized, insufficient privileges"))
 		return
 	}
+	// FORK-MOUNT: agent
+	if err := service.ValidateAgentDomainAccess(c, user.Id, user.Role); err != nil {
+		abortWithWebMessage(c, http.StatusUnauthorized, "AUTH_DOMAIN_FORBIDDEN", common.NewMessage("Unauthorized, access token is invalid"))
+		return
+	}
 	var lookup *accessTokenLookup
 	if useAccessToken {
 		lookup = requestAccessTokenLookup(c)
@@ -116,6 +121,12 @@ func TryUserAuth() func(c *gin.Context) {
 		if credentialKind == dashboardCredentialPAT {
 			lookup = requestAccessTokenLookup(c)
 			if user.Status != common.UserStatusEnabled || !enforceAccessTokenRoute(c, lookup, false) {
+				credentialKind = dashboardCredentialUnmatched
+			}
+		}
+		if credentialKind != dashboardCredentialUnmatched {
+			// FORK-MOUNT: agent — treat cross-subdomain JWT/PAT as anonymous on optional-auth routes
+			if err := service.ValidateAgentDomainAccess(c, user.Id, user.Role); err != nil {
 				credentialKind = dashboardCredentialUnmatched
 			}
 		}
@@ -527,6 +538,10 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 		c.Set("id", token.UserId)
 		c.Set("token_id", token.Id)
 		c.Set("token_key", token.Key)
+		// FORK-MOUNT: agent — enforce domain isolation & active status on read-only token routes
+		if !CheckAgentTokenReadOnlyAccess(c, token.UserId) {
+			return
+		}
 		c.Next()
 	}
 }
@@ -651,6 +666,10 @@ func TokenAuth() func(c *gin.Context) {
 
 		err = SetupContextForToken(c, token, parts...)
 		if err != nil {
+			return
+		}
+		// FORK-MOUNT: agent
+		if !CheckAgentTokenAccess(c, token.UserId) {
 			return
 		}
 		c.Next()

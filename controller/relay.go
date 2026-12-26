@@ -543,6 +543,17 @@ func RelayTask(c *gin.Context) {
 		respondTaskSubmissionError(c, taskErr)
 		return
 	}
+	// FORK-MOUNT: agent — enforce model whitelist & limits on resolved remix origin model
+	if relayInfo.OriginModelName != "" {
+		if agentErr := service.CheckAgentRelayAccess(c, relayInfo.OriginModelName); agentErr != nil {
+			respondTaskSubmissionError(c, &taskdto.TaskError{
+				Code:       agentErr.Code,
+				Message:    agentErr.Message,
+				StatusCode: agentErr.StatusCode,
+			})
+			return
+		}
+	}
 	if taskErr = relay.ApplyOriginTaskAffinity(c, relayInfo); taskErr != nil {
 		respondTaskSubmissionError(c, taskErr)
 		return

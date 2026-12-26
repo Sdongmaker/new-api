@@ -711,6 +711,10 @@ func finalizeTerminalTask(ctx context.Context, adaptor TaskPollingAdaptor, task 
 	if task.Status == model.TaskStatusFailure && !billingSettled && task.Quota != 0 {
 		RefundTaskQuota(ctx, task, task.FailReason)
 	}
+	// FORK-MOUNT: agent — unlock pending async task profit only on terminal SUCCESS
+	if task.Status == model.TaskStatusSuccess {
+		OnAgentTaskSucceeded(task.TaskID)
+	}
 	reportFinalTask(task)
 }
 

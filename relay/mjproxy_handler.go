@@ -283,6 +283,9 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 			"action":      constant.MjActionSwapFace,
 		})}
 		other := service.GenerateMjOtherInfo(info, priceData)
+		// FORK-MOUNT: agent — tag Midjourney SwapFace task explicitly for async settlement/refund
+		other.SetPublic("is_task", true)
+		other.SetPublic("task_id", midjourneyTask.MjId)
 		service.AppendRelayLogAdminInfo(c, info, other)
 		model.RecordConsumeLog(c, info.UserId, model.RecordConsumeLogParams{
 			ChannelId: billingChannelId,
@@ -662,6 +665,13 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 			"id":          midjResponse.Result,
 		})}
 		other := service.GenerateMjOtherInfo(relayInfo, priceData)
+		// FORK-MOUNT: agent — tag Midjourney task explicitly and mark immediate UPLOAD SUCCESS terminal
+		other.SetPublic("is_task", true)
+		other.SetPublic("task_id", midjourneyTask.MjId)
+		if midjourneyTask.Status == "SUCCESS" {
+			other.SetPublic("task_sync_terminal", true)
+			service.SetAgentTaskStatus(c, model.TaskStatusSuccess)
+		}
 		service.AppendRelayLogAdminInfo(c, relayInfo, other)
 		model.RecordConsumeLog(c, relayInfo.UserId, model.RecordConsumeLogParams{
 			ChannelId: billingChannelId,

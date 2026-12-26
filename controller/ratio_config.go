@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
@@ -11,6 +12,11 @@ import (
 )
 
 func GetRatioConfig(c *gin.Context) {
+	// FORK-MOUNT: agent — never expose raw platform ratio_config on agent subdomains
+	if service.IsAgentSubdomainRequest(c) {
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("The ratio config API is not enabled"))
+		return
+	}
 	if !ratio_setting.IsExposeRatioEnabled() {
 		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("The ratio config API is not enabled"))
 		return

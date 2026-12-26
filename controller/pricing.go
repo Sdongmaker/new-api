@@ -55,6 +55,9 @@ func GetPricing(c *gin.Context) {
 			}
 		}
 	}
+	// FORK-MOUNT: agent — filter models/groups and apply retail pricebook display
+	pricing, groupRatio, usableGroup = service.ApplyAgentPricingDisplay(c, pricing, groupRatio, usableGroup)
+	autoGroups := service.FilterGroupsForAgentContext(c, c.GetInt("id"), service.GetUserAutoGroup(userGroup))
 
 	c.JSON(200, gin.H{
 		"success":            true,
@@ -63,7 +66,7 @@ func GetPricing(c *gin.Context) {
 		"group_ratio":        groupRatio,
 		"usable_group":       usableGroup,
 		"supported_endpoint": model.GetSupportedEndpointMap(),
-		"auto_groups":        service.GetUserAutoGroup(userGroup),
+		"auto_groups":        autoGroups,
 		"model_order":        service.BuildModelSquareOrder(pricing),
 		"pricing_version":    "a42d372ccf0b5dd13ecf71203521f9d2",
 	})

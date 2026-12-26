@@ -46,6 +46,8 @@ func GetUserGroups(c *gin.Context) {
 			"desc":  setting.GetUsableGroupDescription("auto"),
 		}
 	}
+	// FORK-MOUNT: agent — filter exposed groups by effective agent/sub-user group whitelist
+	usableGroups = service.FilterGroupsMapForAgentContext(c, c.GetInt("id"), usableGroups)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",

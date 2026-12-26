@@ -214,6 +214,9 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 				logger.LogError(ctx, common.LogText("UpdateMidjourneyTask task error: %s", err.Error()))
 			} else if won && shouldReturnQuota {
 				service.RefundMidjourneyQuota(ctx, task, "Composition failed")
+			} else if won && task.Status == "SUCCESS" {
+				// FORK-MOUNT: agent — unlock pending Midjourney profit upon terminal SUCCESS
+				service.OnAgentTaskSucceeded(task.MjId)
 			}
 		}
 	}

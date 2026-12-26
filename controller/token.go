@@ -181,8 +181,10 @@ func GetTokenAutoGroups(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	// FORK-MOUNT: agent — filter auto_groups by effective agent/sub-user group whitelist
+	groups := service.FilterGroupsForAgentContext(c, c.GetInt("id"), service.GetUserAutoGroup(userGroup))
 	common.ApiSuccess(c, gin.H{
-		"groups":    service.GetUserAutoGroup(userGroup),
+		"groups":    groups,
 		"max_count": setting.GetMaxTokenAutoGroups(),
 	})
 }

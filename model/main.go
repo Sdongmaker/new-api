@@ -399,6 +399,10 @@ func migrateDB() error {
 			return err
 		}
 	}
+	// FORK-MOUNT: agent
+	if err := migrateAgentTables(); err != nil {
+		return err
+	}
 	return nil
 }
 

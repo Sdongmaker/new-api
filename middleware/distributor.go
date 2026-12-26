@@ -35,6 +35,8 @@ func Distribute() func(c *gin.Context) {
 	return func(c *gin.Context) {
 		var channel *model.Channel
 		defer func() {
+			// FORK-MOUNT: agent — always release any in-flight pre-consume quota reservation
+			service.ReleaseAgentPreConsumeQuota(c)
 			if c.Writer.Status() >= 400 {
 				service.RecordRequestPolicyTermination(c, types.NewErrorWithStatusCode(errors.New("request rejected"), types.ErrorCodeInvalidRequest, c.Writer.Status(), types.ErrOptionWithSkipRetry()))
 			}
@@ -74,6 +76,11 @@ func Distribute() func(c *gin.Context) {
 				}
 			}
 
+			// FORK-MOUNT: agent
+			if !CheckAgentRelayLimits(c, modelRequest.Model) {
+				return
+			}
+
 			if shouldSelectChannel {
 				if modelRequest.Model == "" {
 					abortWithOpenAiMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorModelNameRequired))
@@ -94,6 +101,10 @@ func Distribute() func(c *gin.Context) {
 							return
 						}
 						common.SetContextKey(c, constant.ContextKeyUsingGroup, playgroundRequest.Group)
+						// FORK-MOUNT: agent — re-check allowed group whitelist after Playground group override
+						if !CheckAgentRelayGroup(c) {
+							return
+						}
 					}
 				}
 			}

@@ -6,6 +6,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/agent_setting"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
@@ -42,6 +43,15 @@ func manageUserQuota(c *gin.Context, req ManageRequest) {
 			}, c)
 		markAuditLogged(c)
 	}()
+
+	// FORK-MOUNT: agent
+	if agent_setting.IsEnabled() {
+		if isAgent, isSubUser, checkErr := model.IsUserAgentOrSubUser(req.Id); checkErr == nil && (isAgent || isSubUser) {
+			params["failure_reason"] = "agent_funding_required"
+			common.ApiErrorT(c, "Quota for agents and sub-users must be managed through the agent funding flow")
+			return
+		}
+	}
 
 	adjustment, err := model.AdjustUserQuota(req.Id, c.GetInt("role"), req.Mode, req.Value)
 	if err != nil {

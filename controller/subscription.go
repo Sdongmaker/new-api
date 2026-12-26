@@ -6,6 +6,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/agent_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
@@ -362,6 +363,13 @@ func AdminBindSubscription(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
+	// FORK-MOUNT: agent — block platform subscription binding for agents and sub-users
+	if agent_setting.IsEnabled() {
+		if isAgent, isSubUser, checkErr := model.IsUserAgentOrSubUser(req.UserId); checkErr == nil && (isAgent || isSubUser) {
+			common.ApiErrorT(c, "Quota for agents and sub-users must be managed through the agent funding flow")
+			return
+		}
+	}
 	msg, err := model.AdminBindSubscription(req.UserId, req.PlanId, "")
 	if err != nil {
 		common.ApiError(c, err)
@@ -442,6 +450,13 @@ func AdminCreateUserSubscription(c *gin.Context) {
 	if err := c.ShouldBindJSON(&req); err != nil || req.PlanId <= 0 {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
+	}
+	// FORK-MOUNT: agent — block platform subscription creation for agents and sub-users
+	if agent_setting.IsEnabled() {
+		if isAgent, isSubUser, checkErr := model.IsUserAgentOrSubUser(userId); checkErr == nil && (isAgent || isSubUser) {
+			common.ApiErrorT(c, "Quota for agents and sub-users must be managed through the agent funding flow")
+			return
+		}
 	}
 	msg, err := model.AdminBindSubscription(userId, req.PlanId, "")
 	if err != nil {
