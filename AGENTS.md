@@ -1,5 +1,13 @@
 # AGENTS.md — Project Conventions for new-api
 
+<!-- FORK-CONSTRAINTS:START -->
+> **Fork Project Constraints (`Sdongmaker/new-api` vs Upstream `QuantumNous/new-api`)**
+>
+> Before planning, coding, reviewing, or syncing upstream, you MUST read [FORK_CONSTRAINTS.md](FORK_CONSTRAINTS.md) in full and follow both core rules:
+> 1. **Custom features follow our own requirements** — Product design, APIs, UI, config, and our own image/release pipeline are owned by `Sdongmaker/new-api`; isolate custom code in dedicated files/modules/routes with feature toggles and minimal mount points.
+> 2. **Core relay business follows upstream** — Technical relay handlers (`relay/`, `relaykit/`, `tokenkit/`, `pluginkit/`, `controller/relay*`, routing/dispatch, pricing/billing core, and auth/security core) take `QuantumNous/new-api` as the source of truth; prioritize syncing upstream fixes/adapters and never arbitrarily modify core relay logic (emergency `FORK-HOTFIX` patches must be minimally isolated, tagged with upstream tracking, and removed once upstream fixes them).
+<!-- FORK-CONSTRAINTS:END -->
+
 Keep replies to what the task needs; leave out unrequested asides and suggestions.
 
 ## Overview
