@@ -4,8 +4,8 @@
 > **Fork Project Constraints (`Sdongmaker/new-api` vs Upstream `QuantumNous/new-api`)**
 >
 > Before planning, coding, reviewing, or syncing upstream, you MUST read [FORK_CONSTRAINTS.md](FORK_CONSTRAINTS.md) in full and follow both core rules:
-> 1. **Custom features follow our own requirements** — Product design, APIs, UI, config, and our own image/release pipeline are owned by `Sdongmaker/new-api`; isolate custom code in dedicated files/modules/routes with feature toggles and minimal mount points.
-> 2. **Core relay business follows upstream** — Technical relay handlers (`relay/`, `relaykit/`, `tokenkit/`, `pluginkit/`, `controller/relay*`, routing/dispatch, pricing/billing core, and auth/security core) take `QuantumNous/new-api` as the source of truth; prioritize syncing upstream fixes/adapters and never arbitrarily modify core relay logic (emergency `FORK-HOTFIX` patches must be minimally isolated, tagged with upstream tracking, and removed once upstream fixes them).
+> 1. **Sole custom domain — Agent/Reseller system only** — Custom development is strictly limited to the **Agent/Reseller domain** (freely adding agents, agent sub-user creation & management, dedicated subdomain prefixes, fine-grained sub-user controls such as quota & allowed models; concrete rules require design alignment first) plus our own image/release pipeline. Isolate custom code in dedicated tables/modules/routes/UI features with minimal `FORK-MOUNT` hooks.
+> 2. **Everything else follows upstream (no non-agent custom features)** — All non-agent features, general platform capabilities, and core technical relay/billing/auth paths (`relay/`, `relaykit/`, `tokenkit/`, `pluginkit/`, `controller/relay*`, routing/dispatch, pricing/billing core, auth/security core) take `QuantumNous/new-api` as the source of truth; do not diverge outside the agent domain, prioritize syncing upstream, and never arbitrarily modify core relay logic (emergency `FORK-HOTFIX` patches must be minimally isolated, tagged with upstream tracking, and removed once upstream fixes them).
 <!-- FORK-CONSTRAINTS:END -->
 
 Keep replies to what the task needs; leave out unrequested asides and suggestions.
