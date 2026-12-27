@@ -13,9 +13,11 @@ import (
 )
 
 const (
-	MaxAgentFooterHTMLLen  = 2048
-	MaxAgentBrandNameLen   = 64
-	MaxAgentContactInfoLen = 255
+	MaxAgentFooterHTMLLen   = 2048
+	MaxAgentBrandNameLen    = 64
+	MaxAgentContactInfoLen  = 255
+	MaxAgentApplyReasonLen  = 1000
+	MaxAgentReviewRemarkLen = 255
 )
 
 var allowedFooterTags = map[atom.Atom]bool{
@@ -177,6 +179,25 @@ func ValidateAgentContactInfo(raw string) (string, error) {
 	cleaned := strings.TrimSpace(stripControlChars(raw, false))
 	if utf8.RuneCountInString(cleaned) > MaxAgentContactInfoLen {
 		return "", common.NewMessage("Contact info exceeds the maximum allowed length")
+	}
+	return cleaned, nil
+}
+
+// ValidateAgentApplyReason trims, strips unsafe control characters (preserving newlines),
+// and enforces <= 1000 runes.
+func ValidateAgentApplyReason(raw string) (string, error) {
+	cleaned := strings.TrimSpace(stripControlChars(raw, true))
+	if utf8.RuneCountInString(cleaned) > MaxAgentApplyReasonLen {
+		return "", common.NewMessage("Application description exceeds the maximum allowed length")
+	}
+	return cleaned, nil
+}
+
+// ValidateAgentReviewRemark trims, strips control characters, and enforces <= 255 runes.
+func ValidateAgentReviewRemark(raw string) (string, error) {
+	cleaned := strings.TrimSpace(stripControlChars(raw, false))
+	if utf8.RuneCountInString(cleaned) > MaxAgentReviewRemarkLen {
+		return "", common.NewMessage("Review remark exceeds the maximum allowed length")
 	}
 	return cleaned, nil
 }

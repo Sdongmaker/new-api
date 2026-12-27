@@ -50,6 +50,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useDebounce } from '@/hooks/use-debounce'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatQuotaWithCurrency } from '@/lib/currency'
@@ -57,9 +58,10 @@ import { formatNumber } from '@/lib/format'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
-import { listAdminAgents } from '../api'
+import { listAdminAgentApplications, listAdminAgents } from '../api'
 import { ServerPagination } from '../components/server-pagination'
 import {
+  AGENT_APPLICATION_STATUS,
   AGENT_QUERY_KEYS,
   AGENT_STATUS,
   AGENT_STATUS_META,
@@ -68,6 +70,7 @@ import { formatRatioNumber } from '../lib/pricing'
 import type { AdminAgentSummary } from '../types'
 import { AgentFormDialog } from './agent-form-dialog'
 import { AgentFundDialog } from './agent-fund-dialog'
+import { AdminAgentApplicationsTab } from './applications-tab'
 import {
   AdminAuditLogsDrawer,
   ReservedPrefixesDialog,
@@ -81,6 +84,9 @@ export function AdminAgentsPage() {
   const userRole = useAuthStore((s) => s.auth.user?.role ?? ROLE.GUEST)
   const isRoot = userRole >= ROLE.SUPER_ADMIN
 
+  const [activeTab, setActiveTab] = useState<'agents' | 'applications'>(
+    'agents'
+  )
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
   const [keyword, setKeyword] = useState('')
@@ -111,7 +117,19 @@ export function AdminAgentsPage() {
   const listQuery = useQuery({
     queryKey: AGENT_QUERY_KEYS.adminList(queryParams),
     queryFn: () => listAdminAgents(queryParams),
+    enabled: activeTab === 'agents',
   })
+
+  const pendingBadgeQuery = useQuery({
+    queryKey: AGENT_QUERY_KEYS.adminApplicationsPendingCount,
+    queryFn: () =>
+      listAdminAgentApplications({
+        p: 1,
+        page_size: 1,
+        status: AGENT_APPLICATION_STATUS.PENDING,
+      }),
+  })
+  const pendingApplicationsCount = pendingBadgeQuery.data?.pending_count ?? 0
 
   const columns = useMemo<StaticDataTableColumn<AdminAgentSummary>[]>(
     () => [
@@ -323,86 +341,118 @@ export function AdminAgentsPage() {
 
         <SectionPageLayout.Content>
           <div className='space-y-4'>
-            <div className='flex flex-wrap items-center gap-2'>
-              <div className='relative w-full max-w-xs'>
-                <Search
-                  className='text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2'
-                  aria-hidden='true'
-                />
-                <Input
-                  className='pl-8'
-                  value={keyword}
-                  onChange={(e) => {
-                    setKeyword(e.target.value)
-                    setPage(1)
-                  }}
-                  placeholder={t('Search name, code, or prefix...')}
-                />
-              </div>
+            <Tabs
+              value={activeTab}
+              onValueChange={(next) => {
+                if (next === 'agents' || next === 'applications') {
+                  setActiveTab(next)
+                }
+              }}
+            >
+              <TabsList>
+                <TabsTrigger value='agents' className='px-3'>
+                  {t('Agents')}
+                </TabsTrigger>
+                <TabsTrigger value='applications' className='px-3'>
+                  <span>{t('Applications')}</span>
+                  {pendingApplicationsCount > 0 && (
+                    <Badge
+                      variant='destructive'
+                      className='ml-1 h-5 min-w-5 rounded-full px-1.5 text-[11px] tabular-nums'
+                    >
+                      {pendingApplicationsCount}
+                    </Badge>
+                  )}
+                </TabsTrigger>
+              </TabsList>
+            </Tabs>
 
-              <Select
-                value={statusFilter}
-                onValueChange={(v) => {
-                  if (!v) return
-                  setStatusFilter(v)
-                  setPage(1)
-                }}
-              >
-                <SelectTrigger className='w-40'>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value='all'>{t('All Statuses')}</SelectItem>
-                  <SelectItem value={String(AGENT_STATUS.ACTIVE)}>
-                    {t('Active')}
-                  </SelectItem>
-                  <SelectItem value={String(AGENT_STATUS.SUSPENDED)}>
-                    {t('Suspended')}
-                  </SelectItem>
-                  <SelectItem value={String(AGENT_STATUS.DISABLED)}>
-                    {t('Disabled')}
-                  </SelectItem>
-                </SelectContent>
-              </Select>
-
-              <Button
-                type='button'
-                variant='outline'
-                size='sm'
-                onClick={() => void listQuery.refetch()}
-                disabled={listQuery.isFetching}
-              >
-                <RefreshCw
-                  className={
-                    listQuery.isFetching
-                      ? 'size-3.5 animate-spin'
-                      : 'size-3.5'
-                  }
-                  aria-hidden='true'
-                />
-                {t('Refresh')}
-              </Button>
-            </div>
-
-            {listQuery.isLoading && <LoadingState />}
-            {!listQuery.isLoading && listQuery.isError && (
-              <ErrorState onRetry={() => void listQuery.refetch()} />
-            )}
-            {!listQuery.isLoading && !listQuery.isError && (
+            {activeTab === 'applications' ? (
+              <AdminAgentApplicationsTab isRoot={isRoot} />
+            ) : (
               <>
-                <StaticDataTable
-                  columns={columns}
-                  data={listQuery.data?.items ?? []}
-                  getRowKey={(row) => row.id}
-                  emptyContent={t('No agents found')}
-                />
-                <ServerPagination
-                  page={page}
-                  pageSize={pageSize}
-                  total={listQuery.data?.total ?? 0}
-                  onPageChange={setPage}
-                  onPageSizeChange={setPageSize}
-                />
+                <div className='flex flex-wrap items-center gap-2'>
+                  <div className='relative w-full max-w-xs'>
+                    <Search
+                      className='text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2'
+                      aria-hidden='true'
+                    />
+                    <Input
+                      className='pl-8'
+                      value={keyword}
+                      onChange={(e) => {
+                        setKeyword(e.target.value)
+                        setPage(1)
+                      }}
+                      placeholder={t('Search name, code, or prefix...')}
+                    />
+                  </div>
+
+                  <Select
+                    value={statusFilter}
+                    onValueChange={(v) => {
+                      if (!v) return
+                      setStatusFilter(v)
+                      setPage(1)
+                    }}
+                  >
+                    <SelectTrigger className='w-40'>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value='all'>{t('All Statuses')}</SelectItem>
+                      <SelectItem value={String(AGENT_STATUS.ACTIVE)}>
+                        {t('Active')}
+                      </SelectItem>
+                      <SelectItem value={String(AGENT_STATUS.SUSPENDED)}>
+                        {t('Suspended')}
+                      </SelectItem>
+                      <SelectItem value={String(AGENT_STATUS.DISABLED)}>
+                        {t('Disabled')}
+                      </SelectItem>
+                    </SelectContent>
+                  </Select>
+
+                  <Button
+                    type='button'
+                    variant='outline'
+                    size='sm'
+                    onClick={() => void listQuery.refetch()}
+                    disabled={listQuery.isFetching}
+                  >
+                    <RefreshCw
+                      className={
+                        listQuery.isFetching
+                          ? 'size-3.5 animate-spin'
+                          : 'size-3.5'
+                      }
+                      aria-hidden='true'
+                    />
+                    {t('Refresh')}
+                  </Button>
+                </div>
+
+                {listQuery.isLoading && <LoadingState />}
+                {!listQuery.isLoading && listQuery.isError && (
+                  <ErrorState onRetry={() => void listQuery.refetch()} />
+                )}
+                {!listQuery.isLoading && !listQuery.isError && (
+                  <>
+                    <StaticDataTable
+                      columns={columns}
+                      data={listQuery.data?.items ?? []}
+                      getRowKey={(row) => row.id}
+                      emptyContent={t('No agents found')}
+                    />
+                    <ServerPagination
+                      page={page}
+                      pageSize={pageSize}
+                      total={listQuery.data?.total ?? 0}
+                      onPageChange={setPage}
+                      onPageSizeChange={setPageSize}
+                    />
+                  </>
+                )}
               </>
             )}
           </div>

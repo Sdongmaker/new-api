@@ -40,6 +40,11 @@ type Config struct {
 	EnvReservedPrefixes       []string
 	ProfitSyncDelaySeconds    int
 	ProfitBatchIntervalSecond int
+	SelfApplyEnabled          bool
+	ApplyCooldownHours        int
+	ApplyMinQuota             int64
+	ApplyMinUsedQuota         int64
+	ApplyRequireEmail         bool
 }
 
 var (
@@ -70,6 +75,11 @@ func ReloadFromEnv() {
 	}
 	syncDelay := parsePositiveIntOrDefault(os.Getenv("AGENT_PROFIT_SYNC_DELAY_SECONDS"), 5, 0)
 	batchInterval := parsePositiveIntOrDefault(os.Getenv("AGENT_PROFIT_BATCH_INTERVAL_SECONDS"), 15, 1)
+	selfApplyEnabled := parseBoolOrDefault(os.Getenv("AGENT_SELF_APPLY_ENABLED"), true)
+	applyCooldownHours := parsePositiveIntOrDefault(os.Getenv("AGENT_APPLY_COOLDOWN_HOURS"), 24, 0)
+	applyMinQuota := parsePositiveInt64OrDefault(os.Getenv("AGENT_APPLY_MIN_QUOTA"), 0, 0)
+	applyMinUsedQuota := parsePositiveInt64OrDefault(os.Getenv("AGENT_APPLY_MIN_USED_QUOTA"), 0, 0)
+	applyRequireEmail := parseBoolOrDefault(os.Getenv("AGENT_APPLY_REQUIRE_EMAIL"), false)
 
 	envPrefixes := parsePrefixList(os.Getenv("AGENT_RESERVED_PREFIXES"))
 
@@ -80,6 +90,11 @@ func ReloadFromEnv() {
 		EnvReservedPrefixes:       envPrefixes,
 		ProfitSyncDelaySeconds:    syncDelay,
 		ProfitBatchIntervalSecond: batchInterval,
+		SelfApplyEnabled:          selfApplyEnabled,
+		ApplyCooldownHours:        applyCooldownHours,
+		ApplyMinQuota:             applyMinQuota,
+		ApplyMinUsedQuota:         applyMinUsedQuota,
+		ApplyRequireEmail:         applyRequireEmail,
 	})
 }
 
@@ -98,6 +113,15 @@ func SetConfig(next Config) {
 	}
 	if next.ProfitBatchIntervalSecond <= 0 {
 		next.ProfitBatchIntervalSecond = 15
+	}
+	if next.ApplyCooldownHours < 0 {
+		next.ApplyCooldownHours = 24
+	}
+	if next.ApplyMinQuota < 0 {
+		next.ApplyMinQuota = 0
+	}
+	if next.ApplyMinUsedQuota < 0 {
+		next.ApplyMinUsedQuota = 0
 	}
 
 	cleanedEnv := make([]string, 0, len(next.EnvReservedPrefixes))
@@ -158,6 +182,36 @@ func ProfitBatchIntervalSeconds() int {
 	configMu.RLock()
 	defer configMu.RUnlock()
 	return cfg.ProfitBatchIntervalSecond
+}
+
+func IsSelfApplyEnabled() bool {
+	configMu.RLock()
+	defer configMu.RUnlock()
+	return cfg.Enabled && cfg.SelfApplyEnabled
+}
+
+func ApplyCooldownHours() int {
+	configMu.RLock()
+	defer configMu.RUnlock()
+	return cfg.ApplyCooldownHours
+}
+
+func ApplyMinQuota() int64 {
+	configMu.RLock()
+	defer configMu.RUnlock()
+	return cfg.ApplyMinQuota
+}
+
+func ApplyMinUsedQuota() int64 {
+	configMu.RLock()
+	defer configMu.RUnlock()
+	return cfg.ApplyMinUsedQuota
+}
+
+func ApplyRequireEmail() bool {
+	configMu.RLock()
+	defer configMu.RUnlock()
+	return cfg.ApplyRequireEmail
 }
 
 // IsReservedPrefix reports whether prefix is blocked by either the built-in or env blacklist.
@@ -247,4 +301,31 @@ func parsePositiveIntOrDefault(raw string, def int, minVal int) int {
 		return def
 	}
 	return v
+}
+
+func parsePositiveInt64OrDefault(raw string, def int64, minVal int64) int64 {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return def
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v < minVal {
+		return def
+	}
+	return v
+}
+
+func parseBoolOrDefault(raw string, def bool) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return def
+	}
+	switch strings.ToLower(s) {
+	case "true", "1", "yes", "on":
+		return true
+	case "false", "0", "no", "off":
+		return false
+	default:
+		return def
+	}
 }

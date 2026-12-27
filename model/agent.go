@@ -33,6 +33,7 @@ var (
 	ErrAgentUserHasActiveSubscription       = errors.New("target user has an active platform subscription")
 	ErrAgentUserHasPendingTopUp             = errors.New("target user has a pending platform top-up order")
 	ErrAgentUserHasPendingSubscriptionOrder = errors.New("target user has a pending platform subscription order")
+	ErrAgentUserHasPendingTask              = errors.New("target user has in-progress async tasks")
 	ErrAgentSubUserWhitelistExceedsAgent    = errors.New("sub-user allowed models or groups must be a subset of agent whitelist")
 	ErrAgentInactive                        = errors.New("agent is not active")
 	ErrAgentIdempotencyConflict             = errors.New("idempotency key conflict")
@@ -43,6 +44,34 @@ var (
 	ErrAgentPricingTemplateInUse            = errors.New("agent pricing template is in use or default")
 	ErrAgentPricingVersionConflict          = errors.New("agent pricing template version conflict")
 )
+
+// AgentValidationError represents a client input validation failure from model
+// methods so controllers consistently map it to HTTP 400 Bad Request.
+type AgentValidationError struct {
+	Message string
+}
+
+func (e *AgentValidationError) Error() string {
+	return e.Message
+}
+
+func newAgentValidationError(msg string) error {
+	return &AgentValidationError{Message: msg}
+}
+
+// errAgentCreateFailed wraps an agents INSERT failure so the transaction rolls
+// back cleanly before checking for unique-index races outside the TX.
+type errAgentCreateFailed struct {
+	cause error
+}
+
+func (e errAgentCreateFailed) Error() string {
+	return e.cause.Error()
+}
+
+func (e errAgentCreateFailed) Unwrap() error {
+	return e.cause
+}
 
 // StringListJSON stores a string slice as a JSON array in a TEXT column across
 // SQLite, MySQL, and PostgreSQL. Value always returns a string (never []byte)
@@ -196,6 +225,7 @@ func migrateAgentTables() error {
 		&AgentLedger{},
 		&AgentProfitRecord{},
 		&AgentAuditLog{},
+		&AgentApplication{},
 	)
 }
 
@@ -407,6 +437,180 @@ type CreateAgentParams struct {
 	OperatorRole            string
 }
 
+// checkExistingUserAgentEligibilityTx verifies that targetUser satisfies all
+// platform identity and accounting preconditions to become an agent.
+func checkExistingUserAgentEligibilityTx(tx *gorm.DB, targetUser *User, now int64) error {
+	if targetUser == nil || targetUser.Role != common.RoleCommonUser || targetUser.Status != common.UserStatusEnabled {
+		return ErrAgentInvalidUser
+	}
+	// P1-8: reject existing users with negative wallet balance to preserve day-0 reconciliation.
+	if targetUser.Quota < 0 {
+		return ErrAgentUserNegativeQuota
+	}
+	var existingAgentCount int64
+	if err := tx.Model(&Agent{}).Where("user_id = ?", targetUser.Id).Count(&existingAgentCount).Error; err != nil {
+		return err
+	}
+	if existingAgentCount > 0 {
+		return ErrAgentAlreadyExists
+	}
+	var subCount int64
+	if err := tx.Model(&AgentSubUser{}).Where("user_id = ?", targetUser.Id).Count(&subCount).Error; err != nil {
+		return err
+	}
+	if subCount > 0 {
+		return ErrAgentInvalidUser
+	}
+	// P0-5: reject binding users with active subscriptions or pending top-up/subscription orders.
+	if tx.Migrator().HasTable(&UserSubscription{}) {
+		var activeSubCount int64
+		if err := tx.Model(&UserSubscription{}).
+			Where("user_id = ? AND status = ? AND end_time > ?", targetUser.Id, "active", now).
+			Count(&activeSubCount).Error; err != nil {
+			return err
+		}
+		if activeSubCount > 0 {
+			return ErrAgentUserHasActiveSubscription
+		}
+	}
+	if tx.Migrator().HasTable(&TopUp{}) {
+		var pendingTopUpCount int64
+		if err := tx.Model(&TopUp{}).
+			Where("user_id = ? AND status = ?", targetUser.Id, common.TopUpStatusPending).
+			Count(&pendingTopUpCount).Error; err != nil {
+			return err
+		}
+		if pendingTopUpCount > 0 {
+			return ErrAgentUserHasPendingTopUp
+		}
+	}
+	if tx.Migrator().HasTable(&SubscriptionOrder{}) {
+		var pendingSubOrderCount int64
+		if err := tx.Model(&SubscriptionOrder{}).
+			Where("user_id = ? AND status = ?", targetUser.Id, common.TopUpStatusPending).
+			Count(&pendingSubOrderCount).Error; err != nil {
+			return err
+		}
+		if pendingSubOrderCount > 0 {
+			return ErrAgentUserHasPendingSubscriptionOrder
+		}
+	}
+	if tx.Migrator().HasTable(&Task{}) {
+		var pendingTaskCount int64
+		if err := tx.Model(&Task{}).
+			Where("user_id = ? AND status IN ?", targetUser.Id, []TaskStatus{
+				TaskStatusNotStart,
+				TaskStatusSubmitted,
+				TaskStatusQueued,
+				TaskStatusInProgress,
+			}).
+			Count(&pendingTaskCount).Error; err != nil {
+			return err
+		}
+		if pendingTaskCount > 0 {
+			return ErrAgentUserHasPendingTask
+		}
+	}
+	if tx.Migrator().HasTable(&Midjourney{}) {
+		var pendingMjCount int64
+		if err := tx.Model(&Midjourney{}).
+			Where("user_id = ? AND status IN ?", targetUser.Id, []string{
+				"NOT_START",
+				"SUBMITTED",
+				"QUEUED",
+				"IN_PROGRESS",
+				"MODAL",
+			}).
+			Count(&pendingMjCount).Error; err != nil {
+			return err
+		}
+		if pendingMjCount > 0 {
+			return ErrAgentUserHasPendingTask
+		}
+	}
+	return nil
+}
+
+// createAgentEntityForUserTx creates an Agent row, its default pricing template,
+// and its day-0 initial balance ledger inside an active transaction where
+// targetUser has already been locked and validated.
+func createAgentEntityForUserTx(tx *gorm.DB, targetUser *User, params CreateAgentParams, prefix string, ratio decimal.Decimal, name string, brandName string, defaultGroup string, now int64) (*Agent, error) {
+	initialWallet := int64(targetUser.Quota)
+	initialUsed := int64(targetUser.UsedQuota)
+
+	createdAgent := Agent{
+		UserID:                  targetUser.Id,
+		Code:                    "AG-" + strings.ToUpper(common.GetRandomString(8)),
+		Name:                    name,
+		Status:                  AgentStatusActive,
+		SubdomainPrefix:         prefix,
+		BrandName:               brandName,
+		LogoURL:                 strings.TrimSpace(params.LogoURL),
+		FooterHTML:              params.FooterHTML,
+		ContactInfo:             strings.TrimSpace(params.ContactInfo),
+		DefaultWholesaleRatio:   FormatDecimalString(ratio),
+		AllowedModels:           NormalizeStringList(params.AllowedModels),
+		AllowedGroups:           NormalizeStringList(params.AllowedGroups),
+		DefaultSubUserGroup:     defaultGroup,
+		AllowSelfRegister:       boolInt(params.AllowSelfRegister != 0),
+		EnforceAPIHostIsolation: boolInt(params.EnforceAPIHostIsolation != 0),
+		RegisterWelcomeQuota:    params.RegisterWelcomeQuota,
+		MaxSubUsers:             params.MaxSubUsers,
+		InitialWalletQuota:      initialWallet,
+		InitialUsedQuota:        initialUsed,
+		Remark:                  strings.TrimSpace(params.Remark),
+		CreatedAt:               now,
+		UpdatedAt:               now,
+	}
+	if err := tx.Create(&createdAgent).Error; err != nil {
+		return nil, errAgentCreateFailed{cause: err}
+	}
+
+	canonicalCode := "AG-" + strconv.FormatInt(10000+createdAgent.ID, 10)
+	if err := tx.Model(&Agent{}).Where("id = ?", createdAgent.ID).Update("code", canonicalCode).Error; err == nil {
+		createdAgent.Code = canonicalCode
+	}
+
+	defaultTpl := AgentPricingTemplate{
+		AgentID:            createdAgent.ID,
+		Name:               "Default",
+		Description:        "Default retail pricing template",
+		DefaultMarkupRatio: FormatDecimalString(decimal.NewFromInt(1)),
+		IsDefault:          1,
+		Version:            1,
+		CreatedAt:          now,
+		UpdatedAt:          now,
+	}
+	if err := tx.Create(&defaultTpl).Error; err != nil {
+		return nil, err
+	}
+	createdAgent.DefaultTemplateID = defaultTpl.ID
+	if err := tx.Model(&Agent{}).Where("id = ?", createdAgent.ID).Update("default_template_id", defaultTpl.ID).Error; err != nil {
+		return nil, err
+	}
+
+	if initialWallet > 0 {
+		ledger := AgentLedger{
+			IdempotencyKey:   fmt.Sprintf("agent_init:%d", createdAgent.ID),
+			AgentID:          createdAgent.ID,
+			SubUserID:        0,
+			Type:             AgentLedgerTypeInitBalance,
+			Amount:           initialWallet,
+			AgentQuotaBefore: 0,
+			AgentQuotaAfter:  initialWallet,
+			OperatorUserID:   params.OperatorUserID,
+			OperatorRole:     defaultOperatorRole(params.OperatorRole),
+			RefID:            createdAgent.Code,
+			Remark:           "Initial wallet balance carried into agent account",
+			CreatedAt:        now,
+		}
+		if err := tx.Create(&ledger).Error; err != nil {
+			return nil, err
+		}
+	}
+	return &createdAgent, nil
+}
+
 func CreateAgentTx(params CreateAgentParams) (*Agent, *User, error) {
 	prefix, err := agent_setting.ValidateSubdomainPrefix(params.SubdomainPrefix)
 	if err != nil {
@@ -439,7 +643,7 @@ func CreateAgentTx(params CreateAgentParams) (*Agent, *User, error) {
 	}
 
 	now := common.GetTimestamp()
-	var createdAgent Agent
+	var createdAgent *Agent
 	var targetUser User
 	createdNewUser := false
 
@@ -459,60 +663,8 @@ func CreateAgentTx(params CreateAgentParams) (*Agent, *User, error) {
 				}
 				return err
 			}
-			if targetUser.Role != common.RoleCommonUser {
-				return ErrAgentInvalidUser
-			}
-			// P1-8: reject existing users with negative wallet balance to preserve day-0 reconciliation.
-			if targetUser.Quota < 0 {
-				return ErrAgentUserNegativeQuota
-			}
-			var existingAgentCount int64
-			if err := tx.Model(&Agent{}).Where("user_id = ?", targetUser.Id).Count(&existingAgentCount).Error; err != nil {
+			if err := checkExistingUserAgentEligibilityTx(tx, &targetUser, now); err != nil {
 				return err
-			}
-			if existingAgentCount > 0 {
-				return ErrAgentAlreadyExists
-			}
-			var subCount int64
-			if err := tx.Model(&AgentSubUser{}).Where("user_id = ?", targetUser.Id).Count(&subCount).Error; err != nil {
-				return err
-			}
-			if subCount > 0 {
-				return ErrAgentInvalidUser
-			}
-			// P0-5: reject binding users with active subscriptions or pending top-up/subscription orders.
-			if tx.Migrator().HasTable(&UserSubscription{}) {
-				var activeSubCount int64
-				if err := tx.Model(&UserSubscription{}).
-					Where("user_id = ? AND status = ? AND end_time > ?", targetUser.Id, "active", now).
-					Count(&activeSubCount).Error; err != nil {
-					return err
-				}
-				if activeSubCount > 0 {
-					return ErrAgentUserHasActiveSubscription
-				}
-			}
-			if tx.Migrator().HasTable(&TopUp{}) {
-				var pendingTopUpCount int64
-				if err := tx.Model(&TopUp{}).
-					Where("user_id = ? AND status = ?", targetUser.Id, common.TopUpStatusPending).
-					Count(&pendingTopUpCount).Error; err != nil {
-					return err
-				}
-				if pendingTopUpCount > 0 {
-					return ErrAgentUserHasPendingTopUp
-				}
-			}
-			if tx.Migrator().HasTable(&SubscriptionOrder{}) {
-				var pendingSubOrderCount int64
-				if err := tx.Model(&SubscriptionOrder{}).
-					Where("user_id = ? AND status = ?", targetUser.Id, common.TopUpStatusPending).
-					Count(&pendingSubOrderCount).Error; err != nil {
-					return err
-				}
-				if pendingSubOrderCount > 0 {
-					return ErrAgentUserHasPendingSubscriptionOrder
-				}
 			}
 		} else {
 			username := strings.TrimSpace(params.Username)
@@ -553,82 +705,28 @@ func CreateAgentTx(params CreateAgentParams) (*Agent, *User, error) {
 			}
 		}
 
-		initialWallet := int64(targetUser.Quota)
-		initialUsed := int64(targetUser.UsedQuota)
-
-		createdAgent = Agent{
-			UserID:                  targetUser.Id,
-			Code:                    "AG-" + strings.ToUpper(common.GetRandomString(8)),
-			Name:                    name,
-			Status:                  AgentStatusActive,
-			SubdomainPrefix:         prefix,
-			BrandName:               brandName,
-			LogoURL:                 strings.TrimSpace(params.LogoURL),
-			FooterHTML:              params.FooterHTML,
-			ContactInfo:             strings.TrimSpace(params.ContactInfo),
-			DefaultWholesaleRatio:   FormatDecimalString(ratio),
-			AllowedModels:           NormalizeStringList(params.AllowedModels),
-			AllowedGroups:           NormalizeStringList(params.AllowedGroups),
-			DefaultSubUserGroup:     defaultGroup,
-			AllowSelfRegister:       boolInt(params.AllowSelfRegister != 0),
-			EnforceAPIHostIsolation: boolInt(params.EnforceAPIHostIsolation != 0),
-			RegisterWelcomeQuota:    params.RegisterWelcomeQuota,
-			MaxSubUsers:             params.MaxSubUsers,
-			InitialWalletQuota:      initialWallet,
-			InitialUsedQuota:        initialUsed,
-			Remark:                  strings.TrimSpace(params.Remark),
-			CreatedAt:               now,
-			UpdatedAt:               now,
-		}
-		if err := tx.Create(&createdAgent).Error; err != nil {
+		agent, err := createAgentEntityForUserTx(tx, &targetUser, params, prefix, ratio, name, brandName, defaultGroup, now)
+		if err != nil {
 			return err
 		}
-
-		canonicalCode := "AG-" + strconv.FormatInt(10000+createdAgent.ID, 10)
-		if err := tx.Model(&Agent{}).Where("id = ?", createdAgent.ID).Update("code", canonicalCode).Error; err == nil {
-			createdAgent.Code = canonicalCode
-		}
-
-		defaultTpl := AgentPricingTemplate{
-			AgentID:            createdAgent.ID,
-			Name:               "Default",
-			Description:        "Default retail pricing template",
-			DefaultMarkupRatio: FormatDecimalString(decimal.NewFromInt(1)),
-			IsDefault:          1,
-			Version:            1,
-			CreatedAt:          now,
-			UpdatedAt:          now,
-		}
-		if err := tx.Create(&defaultTpl).Error; err != nil {
-			return err
-		}
-		createdAgent.DefaultTemplateID = defaultTpl.ID
-		if err := tx.Model(&Agent{}).Where("id = ?", createdAgent.ID).Update("default_template_id", defaultTpl.ID).Error; err != nil {
-			return err
-		}
-
-		if initialWallet > 0 {
-			ledger := AgentLedger{
-				IdempotencyKey:   fmt.Sprintf("agent_init:%d", createdAgent.ID),
-				AgentID:          createdAgent.ID,
-				SubUserID:        0,
-				Type:             AgentLedgerTypeInitBalance,
-				Amount:           initialWallet,
-				AgentQuotaBefore: 0,
-				AgentQuotaAfter:  initialWallet,
-				OperatorUserID:   params.OperatorUserID,
-				OperatorRole:     defaultOperatorRole(params.OperatorRole),
-				RefID:            createdAgent.Code,
-				Remark:           "Initial wallet balance carried into agent account",
-				CreatedAt:        now,
-			}
-			if err := tx.Create(&ledger).Error; err != nil {
-				return err
-			}
-		}
+		createdAgent = agent
 		return nil
 	})
 	if err != nil {
+		var createErr errAgentCreateFailed
+		if errors.As(err, &createErr) {
+			var prefixCount int64
+			if DB.Model(&Agent{}).Where("subdomain_prefix = ?", prefix).Count(&prefixCount).Error == nil && prefixCount > 0 {
+				return nil, nil, ErrAgentSubdomainTaken
+			}
+			if targetUser.Id > 0 {
+				var userAgentCount int64
+				if DB.Model(&Agent{}).Where("user_id = ?", targetUser.Id).Count(&userAgentCount).Error == nil && userAgentCount > 0 {
+					return nil, nil, ErrAgentAlreadyExists
+				}
+			}
+			return nil, nil, createErr.cause
+		}
 		return nil, nil, err
 	}
 
@@ -637,7 +735,7 @@ func CreateAgentTx(params CreateAgentParams) (*Agent, *User, error) {
 		_ = updateUserCache(targetUser)
 	}
 	BumpSyncTopic(SyncTopicAgents)
-	return &createdAgent, &targetUser, nil
+	return createdAgent, &targetUser, nil
 }
 
 type UpdateAgentParams struct {

@@ -20,14 +20,20 @@ import { api } from '@/lib/api'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
 import type {
+  AdminAgentApplicationsPageResponse,
   AdminAgentReconcileResponse,
   AdminAgentSummary,
+  AdminApproveAgentApplicationPayload,
+  AdminApproveAgentApplicationResponse,
   AdminCreateAgentPayload,
   AdminFundAgentPayload,
   AdminSaveWholesaleRulesPayload,
   AdminSaveWholesaleRulesResponse,
   AdminUpdateAgentPayload,
   AdminWholesaleRulesResponse,
+  AgentApplication,
+  AgentApplicationEligibility,
+  AgentApplicationRow,
   AgentAuditLog,
   AgentCreateSubUserPayload,
   AgentFundResponse,
@@ -52,6 +58,7 @@ import type {
   AgentUpdateSubUserPayload,
   PlatformPricingModelOption,
   ReservedPrefixesResponse,
+  SubmitAgentApplicationPayload,
 } from './types'
 
 function unwrapData<T>(payload: {
@@ -442,4 +449,73 @@ export async function listAgentAuditLogs(params: {
 }): Promise<AgentPageResponse<AgentAuditLog>> {
   const res = await api.get('/api/agent/audit-logs', { params })
   return normalizePage(unwrapData<AgentPageResponse<AgentAuditLog>>(res.data))
+}
+
+// ============================================================================
+// Self-Service Agent Application APIs
+// ============================================================================
+
+export async function getAgentApplicationEligibility(): Promise<AgentApplicationEligibility> {
+  const res = await api.get('/api/agent/application/eligibility')
+  const data = unwrapData<AgentApplicationEligibility>(res.data)
+  return {
+    ...data,
+    reserved_prefixes: Array.isArray(data.reserved_prefixes)
+      ? data.reserved_prefixes
+      : [],
+  }
+}
+
+export async function listMyAgentApplications(): Promise<
+  AgentApplicationRow[]
+> {
+  const res = await api.get('/api/agent/application/mine')
+  const data = unwrapData<{ items?: AgentApplicationRow[] }>(res.data)
+  return Array.isArray(data?.items) ? data.items : []
+}
+
+export async function submitAgentApplication(
+  payload: SubmitAgentApplicationPayload
+): Promise<AgentApplication> {
+  const res = await api.post('/api/agent/application', payload)
+  return unwrapData<AgentApplication>(res.data)
+}
+
+export async function withdrawAgentApplication(
+  id: number
+): Promise<AgentApplication> {
+  const res = await api.post(`/api/agent/application/${id}/withdraw`)
+  return unwrapData<AgentApplication>(res.data)
+}
+
+export async function listAdminAgentApplications(params: {
+  p?: number
+  page_size?: number
+  status?: string
+  keyword?: string
+}): Promise<AdminAgentApplicationsPageResponse> {
+  const res = await api.get('/api/admin/agent-applications', { params })
+  const raw = unwrapData<Partial<AdminAgentApplicationsPageResponse>>(res.data)
+  return {
+    ...normalizePage(raw),
+    pending_count: raw?.pending_count ?? 0,
+  }
+}
+
+export async function approveAdminAgentApplication(
+  id: number,
+  payload: AdminApproveAgentApplicationPayload
+): Promise<AdminApproveAgentApplicationResponse> {
+  const res = await api.post(`/api/admin/agent-applications/${id}/approve`, payload)
+  return unwrapData<AdminApproveAgentApplicationResponse>(res.data)
+}
+
+export async function rejectAdminAgentApplication(
+  id: number,
+  reviewRemark: string
+): Promise<AgentApplication> {
+  const res = await api.post(`/api/admin/agent-applications/${id}/reject`, {
+    review_remark: reviewRemark,
+  })
+  return unwrapData<AgentApplication>(res.data)
 }

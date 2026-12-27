@@ -34,9 +34,11 @@ export interface RetailRuleEvaluation {
   errorKey?: string
 }
 
+const STRICT_POSITIVE_DECIMAL_REGEX = /^\d+(?:\.\d+)?$/
+
 export function parsePositiveDecimal(raw: string | number): number | null {
   const str = String(raw).trim()
-  if (!str) return null
+  if (!str || !STRICT_POSITIVE_DECIMAL_REGEX.test(str)) return null
   const num = Number(str)
   if (!Number.isFinite(num) || num <= 0) return null
   return num

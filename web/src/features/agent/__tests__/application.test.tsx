@@ -1,0 +1,456 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { afterEach, describe, expect, test, vi } from 'vitest'
+
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
+import { useSystemConfigStore } from '@/stores/system-config-store'
+
+import { AdminAgentApplicationsTab } from '../admin/applications-tab'
+import { ApproveApplicationDialog } from '../admin/approve-application-dialog'
+import * as agentApi from '../api'
+import { ApplyAgentCard } from '../application/apply-agent-card'
+import { parseQuotaFromInput } from '../lib/helpers'
+import { parsePositiveDecimal } from '../lib/pricing'
+import type { AgentApplicationRow } from '../types'
+
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+  useAuthStore.getState().auth.reset()
+  useSystemConfigStore.getState().setConfig({
+    agentSite: undefined,
+  })
+})
+
+function createTestQueryClient() {
+  return new QueryClient({
+    defaultOptions: {
+      queries: { retry: false },
+      mutations: { retry: false },
+    },
+  })
+}
+
+const samplePendingApp: AgentApplicationRow = {
+  id: 42,
+  user_id: 108,
+  status: 'pending',
+  desired_name: 'Pixel Studio',
+  desired_prefix: 'pixelstudio',
+  contact_info: 'wechat:pixel_owner',
+  apply_reason: 'Image generation customers',
+  reviewer_user_id: 0,
+  review_remark: '',
+  approved_agent_id: 0,
+  reviewed_at: 0,
+  created_at: 1735000000,
+  updated_at: 1735000000,
+  username: 'pixel_user',
+  display_name: 'Pixel User',
+  email: 'pixel@example.com',
+  user_quota: 500000,
+  user_used_quota: 100000,
+  user_status: 1,
+  reviewer_username: '',
+  approved_agent_code: '',
+  approved_subdomain_url: '',
+}
+
+describe('self-service agent application UI and root approval workflow', () => {
+  test('ApplyAgentCard is hidden for agents, sub-users, admins, and agent subdomains without calling eligibility API', () => {
+    const eligSpy = vi.spyOn(agentApi, 'getAgentApplicationEligibility')
+
+    // Existing agent
+    useAuthStore.getState().auth.setUser({
+      id: 10,
+      username: 'agent_owner',
+      role: ROLE.USER,
+      agent_info: { is_agent: true, is_sub_user: false, agent_id: 1 },
+    })
+    const { container: c1 } = render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <ApplyAgentCard />
+      </QueryClientProvider>
+    )
+    expect(c1.firstChild).toBeNull()
+    cleanup()
+
+    // Sub-user
+    useAuthStore.getState().auth.setUser({
+      id: 11,
+      username: 'sub_customer',
+      role: ROLE.USER,
+      agent_info: { is_agent: false, is_sub_user: true, sub_user_agent_id: 1 },
+    })
+    const { container: c2 } = render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <ApplyAgentCard />
+      </QueryClientProvider>
+    )
+    expect(c2.firstChild).toBeNull()
+    cleanup()
+
+    // Direct user on agent subdomain
+    useAuthStore.getState().auth.setUser({
+      id: 12,
+      username: 'direct_user',
+      role: ROLE.USER,
+      agent_info: { is_agent: false, is_sub_user: false },
+    })
+    useSystemConfigStore.getState().setConfig({
+      agentSite: {
+        prefix: 'alice',
+        brand_name: 'Alice AI',
+        logo_url: '',
+        footer_html: '',
+        contact_info: '',
+        allow_self_register: true,
+        enforce_api_host_isolation: false,
+      },
+    })
+    const { container: c3 } = render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <ApplyAgentCard />
+      </QueryClientProvider>
+    )
+    expect(c3.firstChild).toBeNull()
+    expect(eligSpy).not.toHaveBeenCalled()
+  })
+
+  test('ApplyAgentCard displays rejection reason and cooldown info during rejection cooldown', async () => {
+    useAuthStore.getState().auth.setUser({
+      id: 108,
+      username: 'direct_user',
+      role: ROLE.USER,
+      agent_info: { is_agent: false, is_sub_user: false },
+    })
+
+    const futureCooldown = Math.floor(Date.now() / 1000) + 7200
+    vi.spyOn(agentApi, 'getAgentApplicationEligibility').mockResolvedValue({
+      enabled: true,
+      eligible: false,
+      reason_code: 'REJECT_COOLDOWN',
+      reason: 'Please wait until the rejection cooldown ends before reapplying',
+      cooldown_until: futureCooldown,
+      root_domain: '28.al',
+      reserved_prefixes: ['admin', 'new'],
+      cooldown_hours: 24,
+      min_quota: 0,
+      min_used_quota: 0,
+      require_email: false,
+    })
+    vi.spyOn(agentApi, 'listMyAgentApplications').mockResolvedValue([
+      {
+        ...samplePendingApp,
+        status: 'rejected',
+        review_remark: 'Please include expected monthly volume',
+        reviewed_at: Math.floor(Date.now() / 1000) - 3600,
+      },
+    ])
+
+    render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <ApplyAgentCard />
+      </QueryClientProvider>
+    )
+
+    expect(
+      await screen.findByText('Previous Application Rejected')
+    ).toBeVisible()
+    expect(
+      screen.getByText(/Please include expected monthly volume/)
+    ).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: 'Apply to Become an Agent' })
+    ).toBeNull()
+  })
+
+  test('ApplyAgentCard allows withdrawing a pending application via ConfirmDialog', async () => {
+    const user = userEvent.setup()
+    useAuthStore.getState().auth.setUser({
+      id: 108,
+      username: 'direct_user',
+      role: ROLE.USER,
+      agent_info: { is_agent: false, is_sub_user: false },
+    })
+
+    vi.spyOn(agentApi, 'getAgentApplicationEligibility').mockResolvedValue({
+      enabled: true,
+      eligible: false,
+      reason_code: 'PENDING_APPLICATION_EXISTS',
+      reason: 'You already have a pending agent application',
+      pending_application_id: samplePendingApp.id,
+      root_domain: '28.al',
+      reserved_prefixes: ['admin'],
+      cooldown_hours: 24,
+      min_quota: 0,
+      min_used_quota: 0,
+      require_email: false,
+    })
+    vi.spyOn(agentApi, 'listMyAgentApplications').mockResolvedValue([
+      samplePendingApp,
+    ])
+    const withdrawSpy = vi
+      .spyOn(agentApi, 'withdrawAgentApplication')
+      .mockResolvedValue({
+        ...samplePendingApp,
+        status: 'withdrawn',
+      })
+
+    render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <ApplyAgentCard />
+      </QueryClientProvider>
+    )
+
+    await user.click(
+      await screen.findByRole('button', { name: 'Withdraw Application' })
+    )
+    expect(
+      await screen.findByText('Withdraw Agent Application')
+    ).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Withdraw' }))
+
+    await waitFor(() => {
+      expect(withdrawSpy).toHaveBeenCalledWith(samplePendingApp.id)
+    })
+  })
+
+  test('ApproveApplicationDialog prefills applicant fields, preserves idempotency_key on retry, and rotates it when fund amount changes', async () => {
+    const user = userEvent.setup()
+    const capturedKeys: Array<string | undefined> = []
+
+    vi.spyOn(agentApi, 'getAdminReservedPrefixes').mockResolvedValue({
+      root_domain: '28.al',
+      primary_domain: 'new.28.al',
+      builtin: ['admin', 'new'],
+      env_configured: [],
+      merged: ['admin', 'new'],
+    })
+    vi.spyOn(agentApi, 'listPlatformPricingModels').mockResolvedValue([])
+    vi.spyOn(agentApi, 'listAdminPlatformGroups').mockResolvedValue(['default'])
+
+    vi.spyOn(agentApi, 'approveAdminAgentApplication')
+      .mockImplementationOnce(async (_id, payload) => {
+        capturedKeys.push(payload.idempotency_key)
+        throw new Error('transient network error')
+      })
+      .mockImplementationOnce(async (_id, payload) => {
+        capturedKeys.push(payload.idempotency_key)
+        throw new Error('still failing')
+      })
+      .mockImplementationOnce(async (_id, payload) => {
+        capturedKeys.push(payload.idempotency_key)
+        return {
+          application: { ...samplePendingApp, status: 'approved' },
+          agent: {
+            subdomain_url: 'https://pixelstudio.28.al',
+          } as never,
+          fund_ledger: null,
+        }
+      })
+
+    render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <ApproveApplicationDialog
+          open
+          onOpenChange={() => undefined}
+          application={samplePendingApp}
+        />
+      </QueryClientProvider>
+    )
+
+    expect(screen.getByLabelText('Agent Name')).toHaveValue('Pixel Studio')
+    expect(screen.getByLabelText('Final Subdomain Prefix')).toHaveValue(
+      'pixelstudio'
+    )
+    expect(screen.getByLabelText('Contact Info')).toHaveValue(
+      'wechat:pixel_owner'
+    )
+
+    const fundInput = screen.getByLabelText('Initial Platform Fund (Optional)')
+    await user.type(fundInput, '10')
+    await user.click(
+      screen.getByRole('button', { name: 'Approve & Activate Agent' })
+    )
+    await waitFor(() => expect(capturedKeys).toHaveLength(1))
+    expect(capturedKeys[0]).toBeTruthy()
+
+    // Retry with identical amount reuses the exact same idempotency_key.
+    await user.click(
+      screen.getByRole('button', { name: 'Approve & Activate Agent' })
+    )
+    await waitFor(() => expect(capturedKeys).toHaveLength(2))
+    expect(capturedKeys[1]).toBe(capturedKeys[0])
+
+    // Changing fund amount rotates idempotency_key to prevent 409 conflict.
+    await user.clear(fundInput)
+    await user.type(fundInput, '25')
+    await user.click(
+      screen.getByRole('button', { name: 'Approve & Activate Agent' })
+    )
+    await waitFor(() => expect(capturedKeys).toHaveLength(3))
+    expect(capturedKeys[2]).not.toBe(capturedKeys[0])
+  })
+
+  test('AdminAgentApplicationsTab hides Approve and Reject actions for non-root admins', async () => {
+    vi.spyOn(agentApi, 'listAdminAgentApplications').mockResolvedValue({
+      page: 1,
+      page_size: 20,
+      total: 1,
+      pending_count: 1,
+      items: [samplePendingApp],
+    })
+
+    const { rerender } = render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <AdminAgentApplicationsTab isRoot={false} />
+      </QueryClientProvider>
+    )
+
+    expect(await screen.findByText('Pixel Studio')).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Approve' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Reject' })).toBeNull()
+
+    rerender(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <AdminAgentApplicationsTab isRoot />
+      </QueryClientProvider>
+    )
+    expect(await screen.findByRole('button', { name: 'Approve' })).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Reject' })).toBeVisible()
+  })
+
+  test('ApplyAgentCard renders error retry when mineQuery fails and still shows cooldown when history is empty', async () => {
+    const user = userEvent.setup()
+    useAuthStore.getState().auth.setUser({
+      id: 108,
+      username: 'direct_user',
+      role: ROLE.USER,
+      agent_info: { is_agent: false, is_sub_user: false },
+    })
+
+    const futureCooldown = Math.floor(Date.now() / 1000) + 5400
+    vi.spyOn(agentApi, 'getAgentApplicationEligibility').mockResolvedValue({
+      enabled: true,
+      eligible: false,
+      reason_code: 'REJECT_COOLDOWN',
+      reason: 'Please wait until the rejection cooldown ends before reapplying',
+      cooldown_until: futureCooldown,
+      root_domain: '28.al',
+      reserved_prefixes: ['admin'],
+      cooldown_hours: 24,
+      min_quota: 0,
+      min_used_quota: 0,
+      require_email: false,
+    })
+
+    const mineSpy = vi
+      .spyOn(agentApi, 'listMyAgentApplications')
+      .mockRejectedValueOnce(new Error('network error'))
+      .mockResolvedValueOnce([])
+
+    render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <ApplyAgentCard />
+      </QueryClientProvider>
+    )
+
+    // Even when mineQuery errors, cooldown banner and Retry button are shown (never an empty card).
+    expect(
+      await screen.findByText('Reapplication Cooldown Active')
+    ).toBeVisible()
+    const retryBtn = await screen.findByRole('button', { name: 'Retry' })
+    expect(retryBtn).toBeVisible()
+
+    // After retrying and receiving empty history [], cooldown alert still renders from eligibility.cooldown_until.
+    await user.click(retryBtn)
+    await waitFor(() => expect(mineSpy).toHaveBeenCalledTimes(2))
+    expect(
+      await screen.findByText('Reapplication Cooldown Active')
+    ).toBeVisible()
+  })
+
+  test('ApproveApplicationDialog blocks submission when reference queries fail and recovers on retry', async () => {
+    const user = userEvent.setup()
+    vi.spyOn(agentApi, 'getAdminReservedPrefixes').mockResolvedValue({
+      root_domain: '28.al',
+      primary_domain: 'new.28.al',
+      builtin: ['admin', 'new'],
+      env_configured: [],
+      merged: ['admin', 'new'],
+    })
+    const modelsSpy = vi
+      .spyOn(agentApi, 'listPlatformPricingModels')
+      .mockRejectedValueOnce(new Error('models unavailable'))
+      .mockResolvedValueOnce([
+        {
+          model_name: 'gpt-image-1',
+          quota_type: 1,
+          model_price: 0.04,
+          model_ratio: 0,
+        },
+      ])
+    vi.spyOn(agentApi, 'listAdminPlatformGroups').mockResolvedValue(['default'])
+
+    render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <ApproveApplicationDialog
+          open
+          onOpenChange={() => undefined}
+          application={samplePendingApp}
+        />
+      </QueryClientProvider>
+    )
+
+    expect(
+      await screen.findByText(
+        /Failed to load platform configuration/
+      )
+    ).toBeVisible()
+    const submitBtn = screen.getByRole('button', {
+      name: 'Approve & Activate Agent',
+    })
+    expect(submitBtn).toBeDisabled()
+
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    await waitFor(() => expect(modelsSpy).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(submitBtn).toBeEnabled())
+  })
+
+  test('parseQuotaFromInput and parsePositiveDecimal enforce strict decimal syntax and reject tiny rounding-to-zero USD', () => {
+    expect(parseQuotaFromInput('0.0000001', 'usd', 500000)).toBeNull()
+    expect(parseQuotaFromInput('1e5', 'usd', 500000)).toBeNull()
+    expect(parseQuotaFromInput('0x10', 'quota', 500000)).toBeNull()
+    expect(parseQuotaFromInput('+10', 'usd', 500000)).toBeNull()
+    expect(parseQuotaFromInput('99999999999999999', 'quota', 500000)).toBeNull()
+    expect(parseQuotaFromInput('0', 'usd', 500000)).toBe(0)
+    expect(parseQuotaFromInput('12.5', 'usd', 500000)).toBe(6250000)
+
+    expect(parsePositiveDecimal('1e5')).toBeNull()
+    expect(parsePositiveDecimal('0x10')).toBeNull()
+    expect(parsePositiveDecimal('+1.5')).toBeNull()
+    expect(parsePositiveDecimal('0')).toBeNull()
+    expect(parsePositiveDecimal('0.75')).toBe(0.75)
+  })
+})

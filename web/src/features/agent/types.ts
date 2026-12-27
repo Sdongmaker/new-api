@@ -475,3 +475,91 @@ export interface PlatformPricingModelOption {
   model_ratio: number
   billing_mode?: string
 }
+
+export type AgentApplicationStatus =
+  | 'pending'
+  | 'approved'
+  | 'rejected'
+  | 'withdrawn'
+
+export interface AgentApplication {
+  id: number
+  user_id: number
+  status: AgentApplicationStatus
+  desired_name: string
+  desired_prefix: string
+  contact_info: string
+  apply_reason: string
+  reviewer_user_id: number
+  review_remark: string
+  approved_agent_id: number
+  reviewed_at: number
+  created_at: number
+  updated_at: number
+}
+
+export interface AgentApplicationRow extends AgentApplication {
+  username: string
+  display_name: string
+  email: string
+  user_quota: number
+  user_used_quota: number
+  user_status: number
+  reviewer_username: string
+  approved_agent_code: string
+  approved_subdomain_url: string
+}
+
+export interface AgentApplicationEligibility {
+  enabled: boolean
+  eligible: boolean
+  reason_code?: string
+  reason?: string
+  cooldown_until?: number
+  pending_application_id?: number
+  root_domain: string
+  reserved_prefixes: string[]
+  cooldown_hours: number
+  min_quota: number
+  min_used_quota: number
+  require_email: boolean
+}
+
+export interface SubmitAgentApplicationPayload {
+  desired_name: string
+  desired_prefix: string
+  contact_info: string
+  apply_reason?: string
+}
+
+export interface AdminApproveAgentApplicationPayload {
+  name: string
+  subdomain_prefix: string
+  brand_name?: string
+  logo_url?: string
+  footer_html?: string
+  contact_info?: string
+  default_wholesale_ratio?: string
+  allowed_models?: string[]
+  allowed_groups?: string[]
+  default_sub_user_group?: string
+  allow_self_register?: number
+  enforce_api_host_isolation?: number
+  register_welcome_quota?: number
+  max_sub_users?: number
+  remark?: string
+  review_remark?: string
+  initial_fund_quota?: number
+  idempotency_key?: string
+}
+
+export interface AdminApproveAgentApplicationResponse {
+  application: AgentApplication
+  agent: AdminAgentSummary
+  fund_ledger?: AgentLedger | null
+}
+
+export interface AdminAgentApplicationsPageResponse
+  extends AgentPageResponse<AgentApplicationRow> {
+  pending_count: number
+}

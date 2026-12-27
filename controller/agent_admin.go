@@ -79,6 +79,9 @@ func validateSafeLogoURL(raw string) error {
 	if raw == "" {
 		return nil
 	}
+	if len(raw) > 512 {
+		return errors.New("logo_url exceeds maximum length")
+	}
 	u, err := url.Parse(raw)
 	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
 		return errors.New("logo_url must be a valid https URL")
@@ -422,6 +425,11 @@ func roleNameForAudit(role int) string {
 }
 
 func writeAgentModelError(c *gin.Context, err error) {
+	var valErr *model.AgentValidationError
+	if errors.As(err, &valErr) {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage(valErr.Message))
+		return
+	}
 	switch {
 	case errors.Is(err, model.ErrAgentNotFound), errors.Is(err, model.ErrAgentSubUserNotFound), errors.Is(err, model.ErrAgentPricingTemplateNotFound):
 		common.ApiErrorStatus(c, http.StatusNotFound, common.NewMessage("Agent resource not found"))
@@ -443,6 +451,8 @@ func writeAgentModelError(c *gin.Context, err error) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Target user has a pending platform top-up order"))
 	case errors.Is(err, model.ErrAgentUserHasPendingSubscriptionOrder):
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Target user has a pending platform subscription order"))
+	case errors.Is(err, model.ErrAgentUserHasPendingTask):
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Target user has in-progress async tasks"))
 	case errors.Is(err, model.ErrAgentSubUserWhitelistExceedsAgent):
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Sub-user allowed models and groups must be within the agent whitelist"))
 	case errors.Is(err, model.ErrAgentInactive):
@@ -459,6 +469,22 @@ func writeAgentModelError(c *gin.Context, err error) {
 		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("Pricing template was modified concurrently, please refresh"))
 	case errors.Is(err, model.ErrWalletQuotaLimitExceeded):
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Wallet quota exceeds the maximum limit"))
+	case errors.Is(err, model.ErrAgentApplicationDisabled):
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Agent self-application is currently disabled"))
+	case errors.Is(err, model.ErrAgentApplicationNotFound):
+		common.ApiErrorStatus(c, http.StatusNotFound, common.NewMessage("Agent application not found"))
+	case errors.Is(err, model.ErrAgentApplicationAlreadyProcessed):
+		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("Agent application has already been processed"))
+	case errors.Is(err, model.ErrAgentApplicationPendingExists):
+		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("You already have a pending agent application"))
+	case errors.Is(err, model.ErrAgentApplicationInCooldown):
+		common.ApiErrorStatus(c, http.StatusTooManyRequests, common.NewMessage("Please wait until the rejection cooldown ends before reapplying"))
+	case errors.Is(err, model.ErrAgentApplicationMinQuotaNotMet):
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Account balance does not meet the minimum requirement for agent application"))
+	case errors.Is(err, model.ErrAgentApplicationMinUsedNotMet):
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Historical usage does not meet the minimum requirement for agent application"))
+	case errors.Is(err, model.ErrAgentApplicationEmailRequired):
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Please bind an email address to your account before applying"))
 	default:
 		common.ApiError(c, err)
 	}
