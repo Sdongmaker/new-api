@@ -33,6 +33,7 @@ var (
 	ErrAgentUserHasActiveSubscription       = errors.New("target user has an active platform subscription")
 	ErrAgentUserHasPendingTopUp             = errors.New("target user has a pending platform top-up order")
 	ErrAgentUserHasPendingSubscriptionOrder = errors.New("target user has a pending platform subscription order")
+	ErrAgentUserHasPendingTask              = errors.New("target user has in-progress async tasks")
 	ErrAgentSubUserWhitelistExceedsAgent    = errors.New("sub-user allowed models or groups must be a subset of agent whitelist")
 	ErrAgentInactive                        = errors.New("agent is not active")
 	ErrAgentIdempotencyConflict             = errors.New("idempotency key conflict")
@@ -43,6 +44,34 @@ var (
 	ErrAgentPricingTemplateInUse            = errors.New("agent pricing template is in use or default")
 	ErrAgentPricingVersionConflict          = errors.New("agent pricing template version conflict")
 )
+
+// AgentValidationError represents a client input validation failure from model
+// methods so controllers consistently map it to HTTP 400 Bad Request.
+type AgentValidationError struct {
+	Message string
+}
+
+func (e *AgentValidationError) Error() string {
+	return e.Message
+}
+
+func newAgentValidationError(msg string) error {
+	return &AgentValidationError{Message: msg}
+}
+
+// errAgentCreateFailed wraps an agents INSERT failure so the transaction rolls
+// back cleanly before checking for unique-index races outside the TX.
+type errAgentCreateFailed struct {
+	cause error
+}
+
+func (e errAgentCreateFailed) Error() string {
+	return e.cause.Error()
+}
+
+func (e errAgentCreateFailed) Unwrap() error {
+	return e.cause
+}
 
 // StringListJSON stores a string slice as a JSON array in a TEXT column across
 // SQLite, MySQL, and PostgreSQL. Value always returns a string (never []byte)
@@ -466,6 +495,39 @@ func checkExistingUserAgentEligibilityTx(tx *gorm.DB, targetUser *User, now int6
 			return ErrAgentUserHasPendingSubscriptionOrder
 		}
 	}
+	if tx.Migrator().HasTable(&Task{}) {
+		var pendingTaskCount int64
+		if err := tx.Model(&Task{}).
+			Where("user_id = ? AND status IN ?", targetUser.Id, []TaskStatus{
+				TaskStatusNotStart,
+				TaskStatusSubmitted,
+				TaskStatusQueued,
+				TaskStatusInProgress,
+			}).
+			Count(&pendingTaskCount).Error; err != nil {
+			return err
+		}
+		if pendingTaskCount > 0 {
+			return ErrAgentUserHasPendingTask
+		}
+	}
+	if tx.Migrator().HasTable(&Midjourney{}) {
+		var pendingMjCount int64
+		if err := tx.Model(&Midjourney{}).
+			Where("user_id = ? AND status IN ?", targetUser.Id, []string{
+				"NOT_START",
+				"SUBMITTED",
+				"QUEUED",
+				"IN_PROGRESS",
+				"MODAL",
+			}).
+			Count(&pendingMjCount).Error; err != nil {
+			return err
+		}
+		if pendingMjCount > 0 {
+			return ErrAgentUserHasPendingTask
+		}
+	}
 	return nil
 }
 
@@ -501,7 +563,7 @@ func createAgentEntityForUserTx(tx *gorm.DB, targetUser *User, params CreateAgen
 		UpdatedAt:               now,
 	}
 	if err := tx.Create(&createdAgent).Error; err != nil {
-		return nil, err
+		return nil, errAgentCreateFailed{cause: err}
 	}
 
 	canonicalCode := "AG-" + strconv.FormatInt(10000+createdAgent.ID, 10)
@@ -651,6 +713,20 @@ func CreateAgentTx(params CreateAgentParams) (*Agent, *User, error) {
 		return nil
 	})
 	if err != nil {
+		var createErr errAgentCreateFailed
+		if errors.As(err, &createErr) {
+			var prefixCount int64
+			if DB.Model(&Agent{}).Where("subdomain_prefix = ?", prefix).Count(&prefixCount).Error == nil && prefixCount > 0 {
+				return nil, nil, ErrAgentSubdomainTaken
+			}
+			if targetUser.Id > 0 {
+				var userAgentCount int64
+				if DB.Model(&Agent{}).Where("user_id = ?", targetUser.Id).Count(&userAgentCount).Error == nil && userAgentCount > 0 {
+					return nil, nil, ErrAgentAlreadyExists
+				}
+			}
+			return nil, nil, createErr.cause
+		}
 		return nil, nil, err
 	}
 

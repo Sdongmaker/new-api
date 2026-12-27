@@ -31,6 +31,8 @@ import { toast } from 'sonner'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { CopyButton } from '@/components/copy-button'
+import { ErrorState } from '@/components/error-state'
+import { LoadingState } from '@/components/loading-state'
 import { StatusBadge } from '@/components/status-badge'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
@@ -169,158 +171,197 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
         disableHoverEffect
       >
         <div className='space-y-4'>
-          {approvedApp && (
-            <Alert>
-              <CheckCircle2 className='size-4' aria-hidden='true' />
-              <AlertTitle>{t('Application Approved')}</AlertTitle>
-              <AlertDescription className='space-y-2'>
-                <p>
-                  {t(
-                    'Your agent account is now active. Refresh the page to open the Agent Console.'
-                  )}
-                </p>
-                {approvedApp.approved_subdomain_url && (
-                  <div className='flex flex-wrap items-center gap-1.5'>
-                    <code className='bg-muted rounded px-1.5 py-0.5 font-mono text-xs'>
-                      {approvedApp.approved_subdomain_url}
-                    </code>
-                    <CopyButton
-                      value={approvedApp.approved_subdomain_url}
-                      size='sm'
-                      tooltip={t('Copy domain')}
-                    />
-                  </div>
-                )}
-                <div>
-                  <Button
-                    type='button'
-                    size='sm'
-                    onClick={handleRefresh}
-                  >
-                    <RefreshCw className='size-3.5' aria-hidden='true' />
-                    {t('Refresh Page')}
-                  </Button>
-                </div>
-              </AlertDescription>
-            </Alert>
-          )}
+          {mineQuery.isLoading && <LoadingState />}
 
-          {!approvedApp && pendingApp && (
-            <div className='bg-muted/30 space-y-3 rounded-lg border p-3.5'>
-              <div className='flex flex-wrap items-center justify-between gap-2'>
-                <div className='flex items-center gap-2'>
-                  <span className='font-medium'>{pendingApp.desired_name}</span>
-                  <StatusBadge
-                    variant={AGENT_APPLICATION_STATUS_META.pending.variant}
-                    label={t(AGENT_APPLICATION_STATUS_META.pending.labelKey)}
-                    copyable={false}
-                  />
-                </div>
-                <Button
-                  type='button'
-                  variant='outline'
-                  size='sm'
-                  onClick={() => setWithdrawTargetId(pendingApp.id)}
-                  disabled={withdrawMutation.isPending}
-                >
-                  <Undo2 className='size-3.5' aria-hidden='true' />
-                  {t('Withdraw Application')}
-                </Button>
-              </div>
-              <dl className='grid gap-1.5 text-xs sm:grid-cols-2'>
-                <div>
-                  <dt className='text-muted-foreground'>
-                    {t('Desired Subdomain')}
-                  </dt>
-                  <dd className='font-mono'>
-                    https://{pendingApp.desired_prefix}
-                    {rootDomain ? `.${rootDomain}` : ''}
-                  </dd>
-                </div>
-                <div>
-                  <dt className='text-muted-foreground'>
-                    {t('Contact Information')}
-                  </dt>
-                  <dd className='break-all'>{pendingApp.contact_info}</dd>
-                </div>
-                <div>
-                  <dt className='text-muted-foreground'>{t('Submitted At')}</dt>
-                  <dd className='tabular-nums'>
-                    {formatTimestampToDate(pendingApp.created_at)}
-                  </dd>
-                </div>
-                {pendingApp.apply_reason && (
-                  <div className='sm:col-span-2'>
-                    <dt className='text-muted-foreground'>
-                      {t('Business Description')}
-                    </dt>
-                    <dd className='whitespace-pre-wrap'>
-                      {pendingApp.apply_reason}
-                    </dd>
-                  </div>
-                )}
-              </dl>
-            </div>
-          )}
-
-          {!approvedApp && !pendingApp && latestRejected && (
-            <Alert variant='destructive'>
-              <AlertCircle className='size-4' aria-hidden='true' />
-              <AlertTitle>{t('Previous Application Rejected')}</AlertTitle>
-              <AlertDescription className='space-y-1.5'>
-                {latestRejected.review_remark && (
-                  <p>
-                    {t('Rejection Reason')}: {latestRejected.review_remark}
-                  </p>
-                )}
-                {latestRejected.reviewed_at > 0 && (
-                  <p className='text-xs opacity-90'>
-                    {t('Reviewed At')}:{' '}
-                    {formatTimestampToDate(latestRejected.reviewed_at)}
-                  </p>
-                )}
-                {inCooldown && eligibility.cooldown_until && (
-                  <p className='flex items-center gap-1 text-xs font-medium'>
-                    <Clock className='size-3.5' aria-hidden='true' />
+          {!mineQuery.isLoading && mineQuery.isError && (
+            <div className='space-y-3'>
+              {inCooldown && eligibility.cooldown_until && (
+                <Alert variant='destructive'>
+                  <Clock className='size-4' aria-hidden='true' />
+                  <AlertTitle>{t('Reapplication Cooldown Active')}</AlertTitle>
+                  <AlertDescription>
                     {t('You can reapply after {{time}}', {
                       time: formatTimestampToDate(eligibility.cooldown_until),
                     })}{' '}
                     ({formatCooldownRemaining(eligibility.cooldown_until, t)})
-                  </p>
-                )}
-              </AlertDescription>
-            </Alert>
-          )}
-
-          {!approvedApp && !pendingApp && !eligibility.eligible && !inCooldown && (
-            <Alert>
-              <AlertCircle className='size-4' aria-hidden='true' />
-              <AlertTitle>{t('Currently Not Eligible')}</AlertTitle>
-              <AlertDescription>
-                {t(eligibility.reason ?? 'Account is not eligible to apply')}
-              </AlertDescription>
-            </Alert>
-          )}
-
-          {!approvedApp && !pendingApp && eligibility.eligible && (
-            <div className='flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between'>
-              <p className='text-muted-foreground text-xs sm:text-sm'>
-                {t(
-                  'Your account meets all requirements. Once approved by an administrator, your dedicated subdomain will be activated immediately.'
-                )}
-              </p>
-              <Button
-                type='button'
-                size='sm'
-                className='shrink-0'
-                onClick={() => setApplyOpen(true)}
-              >
-                <Store className='size-4' aria-hidden='true' />
-                {latestRejected
-                  ? t('Reapply as Agent')
-                  : t('Apply to Become an Agent')}
-              </Button>
+                  </AlertDescription>
+                </Alert>
+              )}
+              <ErrorState onRetry={() => void mineQuery.refetch()} />
             </div>
+          )}
+
+          {!mineQuery.isLoading && !mineQuery.isError && (
+            <>
+              {approvedApp && (
+                <Alert>
+                  <CheckCircle2 className='size-4' aria-hidden='true' />
+                  <AlertTitle>{t('Application Approved')}</AlertTitle>
+                  <AlertDescription className='space-y-2'>
+                    <p>
+                      {t(
+                        'Your agent account is now active. Refresh the page to open the Agent Console.'
+                      )}
+                    </p>
+                    {approvedApp.approved_subdomain_url && (
+                      <div className='flex flex-wrap items-center gap-1.5'>
+                        <code className='bg-muted rounded px-1.5 py-0.5 font-mono text-xs'>
+                          {approvedApp.approved_subdomain_url}
+                        </code>
+                        <CopyButton
+                          value={approvedApp.approved_subdomain_url}
+                          size='sm'
+                          tooltip={t('Copy domain')}
+                        />
+                      </div>
+                    )}
+                    <div>
+                      <Button
+                        type='button'
+                        size='sm'
+                        onClick={handleRefresh}
+                      >
+                        <RefreshCw className='size-3.5' aria-hidden='true' />
+                        {t('Refresh Page')}
+                      </Button>
+                    </div>
+                  </AlertDescription>
+                </Alert>
+              )}
+
+              {!approvedApp && pendingApp && (
+                <div className='bg-muted/30 space-y-3 rounded-lg border p-3.5'>
+                  <div className='flex flex-wrap items-center justify-between gap-2'>
+                    <div className='flex items-center gap-2'>
+                      <span className='font-medium'>
+                        {pendingApp.desired_name}
+                      </span>
+                      <StatusBadge
+                        variant={AGENT_APPLICATION_STATUS_META.pending.variant}
+                        label={t(AGENT_APPLICATION_STATUS_META.pending.labelKey)}
+                        copyable={false}
+                      />
+                    </div>
+                    <Button
+                      type='button'
+                      variant='outline'
+                      size='sm'
+                      onClick={() => setWithdrawTargetId(pendingApp.id)}
+                      disabled={withdrawMutation.isPending}
+                    >
+                      <Undo2 className='size-3.5' aria-hidden='true' />
+                      {t('Withdraw Application')}
+                    </Button>
+                  </div>
+                  <dl className='grid gap-1.5 text-xs sm:grid-cols-2'>
+                    <div>
+                      <dt className='text-muted-foreground'>
+                        {t('Desired Subdomain')}
+                      </dt>
+                      <dd className='font-mono'>
+                        https://{pendingApp.desired_prefix}
+                        {rootDomain ? `.${rootDomain}` : ''}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className='text-muted-foreground'>
+                        {t('Contact Information')}
+                      </dt>
+                      <dd className='break-all'>{pendingApp.contact_info}</dd>
+                    </div>
+                    <div>
+                      <dt className='text-muted-foreground'>
+                        {t('Submitted At')}
+                      </dt>
+                      <dd className='tabular-nums'>
+                        {formatTimestampToDate(pendingApp.created_at)}
+                      </dd>
+                    </div>
+                    {pendingApp.apply_reason && (
+                      <div className='sm:col-span-2'>
+                        <dt className='text-muted-foreground'>
+                          {t('Business Description')}
+                        </dt>
+                        <dd className='whitespace-pre-wrap'>
+                          {pendingApp.apply_reason}
+                        </dd>
+                      </div>
+                    )}
+                  </dl>
+                </div>
+              )}
+
+              {!approvedApp && !pendingApp && (latestRejected || inCooldown) && (
+                <Alert variant='destructive'>
+                  <AlertCircle className='size-4' aria-hidden='true' />
+                  <AlertTitle>
+                    {latestRejected
+                      ? t('Previous Application Rejected')
+                      : t('Reapplication Cooldown Active')}
+                  </AlertTitle>
+                  <AlertDescription className='space-y-1.5'>
+                    {latestRejected?.review_remark && (
+                      <p>
+                        {t('Rejection Reason')}: {latestRejected.review_remark}
+                      </p>
+                    )}
+                    {latestRejected && latestRejected.reviewed_at > 0 && (
+                      <p className='text-xs opacity-90'>
+                        {t('Reviewed At')}:{' '}
+                        {formatTimestampToDate(latestRejected.reviewed_at)}
+                      </p>
+                    )}
+                    {inCooldown && eligibility.cooldown_until && (
+                      <p className='flex items-center gap-1 text-xs font-medium'>
+                        <Clock className='size-3.5' aria-hidden='true' />
+                        {t('You can reapply after {{time}}', {
+                          time: formatTimestampToDate(
+                            eligibility.cooldown_until
+                          ),
+                        })}{' '}
+                        ({formatCooldownRemaining(eligibility.cooldown_until, t)})
+                      </p>
+                    )}
+                  </AlertDescription>
+                </Alert>
+              )}
+
+              {!approvedApp &&
+                !pendingApp &&
+                !eligibility.eligible &&
+                !inCooldown && (
+                  <Alert>
+                    <AlertCircle className='size-4' aria-hidden='true' />
+                    <AlertTitle>{t('Currently Not Eligible')}</AlertTitle>
+                    <AlertDescription>
+                      {t(
+                        eligibility.reason ?? 'Account is not eligible to apply'
+                      )}
+                    </AlertDescription>
+                  </Alert>
+                )}
+
+              {!approvedApp && !pendingApp && eligibility.eligible && (
+                <div className='flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between'>
+                  <p className='text-muted-foreground text-xs sm:text-sm'>
+                    {t(
+                      'Your account meets all requirements. Once approved by an administrator, your dedicated subdomain will be activated immediately.'
+                    )}
+                  </p>
+                  <Button
+                    type='button'
+                    size='sm'
+                    className='shrink-0'
+                    onClick={() => setApplyOpen(true)}
+                  >
+                    <Store className='size-4' aria-hidden='true' />
+                    {latestRejected
+                      ? t('Reapply as Agent')
+                      : t('Apply to Become an Agent')}
+                  </Button>
+                </div>
+              )}
+            </>
           )}
         </div>
       </TitledCard>

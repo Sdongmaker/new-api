@@ -27,6 +27,7 @@ import type { AgentLedger, SelfAgentInfo } from '../types'
 
 const SUBDOMAIN_PREFIX_REGEX = /^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/
 const DIGITS_ONLY_REGEX = /^\d+$/
+const STRICT_DECIMAL_REGEX = /^\d+(?:\.\d+)?$/
 
 export function generateIdempotencyKey(prefix = 'ag'): string {
   const cleanPrefix =
@@ -93,14 +94,21 @@ export function parseQuotaFromInput(
 ): number | null {
   const trimmed = rawValue.trim()
   if (!trimmed) return null
-  const num = Number(trimmed)
-  if (!Number.isFinite(num) || num < 0) return null
   if (unit === 'quota') {
-    if (!Number.isInteger(num)) return null
+    if (!DIGITS_ONLY_REGEX.test(trimmed)) return null
+    const num = Number(trimmed)
+    if (!Number.isSafeInteger(num) || num < 0) return null
     return num
   }
+  if (!STRICT_DECIMAL_REGEX.test(trimmed)) return null
+  const num = Number(trimmed)
+  if (!Number.isFinite(num) || num < 0) return null
   const safePerUnit = quotaPerUnit > 0 ? quotaPerUnit : 500000
-  return Math.round(num * safePerUnit)
+  const quota = Math.round(num * safePerUnit)
+  if (!Number.isSafeInteger(quota) || quota < 0) return null
+  // Reject non-zero USD inputs that silently round down to 0 quota.
+  if (num > 0 && quota === 0) return null
+  return quota
 }
 
 export function quotaToUsdNumber(quota: number, quotaPerUnit: number): number {

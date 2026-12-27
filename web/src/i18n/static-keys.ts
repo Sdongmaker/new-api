@@ -960,4 +960,10 @@ export const STATIC_I18N_KEYS = [
   'Agent application has already been processed',
   'Application description exceeds the maximum allowed length',
   'Review remark exceeds the maximum allowed length',
+  'Please wait for your in-progress async tasks to finish before applying',
+  'Target user has in-progress async tasks',
+  'Wholesale ratio must be between 0.000001 and 100',
+  'Logo URL exceeds the maximum allowed length',
+  'Default sub-user group exceeds the maximum allowed length',
+  'Default sub-user group must be included in allowed groups',
 ] as const

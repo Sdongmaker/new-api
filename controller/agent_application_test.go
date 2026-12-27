@@ -79,6 +79,8 @@ func setupAgentApplicationFixture(t *testing.T) *agentApplicationTestFixture {
 		&model.SubscriptionPlan{},
 		&model.UserSubscription{},
 		&model.SubscriptionOrder{},
+		&model.Task{},
+		&model.Midjourney{},
 		&model.Agent{},
 		&model.AgentSubUser{},
 		&model.AgentPricingTemplate{},
@@ -524,9 +526,11 @@ func TestAgentApplicationAtomicApproveFundingReconcileAndConcurrentDoubleApprove
 	_, err = model.GetAgentByUserID(f.directUserA.Id)
 	assert.ErrorIs(t, err, model.ErrAgentNotFound)
 
-	// Concurrent double approval: exactly 1 succeeds, others get 409.
+	// Concurrent double approval: exactly 1 succeeds, all 4 losers get 409 with exact
+	// "Agent application has already been processed" (never rewritten to subdomain taken).
 	var okCount atomic.Int32
 	var conflictApproveCount atomic.Int32
+	var wrongConflictMsgCount atomic.Int32
 	var wg sync.WaitGroup
 	for i := range 5 {
 		idx := i
@@ -548,12 +552,16 @@ func TestAgentApplicationAtomicApproveFundingReconcileAndConcurrentDoubleApprove
 				okCount.Add(1)
 			case http.StatusConflict:
 				conflictApproveCount.Add(1)
+				if !bytes.Contains(rec.Body.Bytes(), []byte("Agent application has already been processed")) {
+					wrongConflictMsgCount.Add(1)
+				}
 			}
 		})
 	}
 	wg.Wait()
 	assert.Equal(t, int32(1), okCount.Load())
 	assert.Equal(t, int32(4), conflictApproveCount.Load())
+	assert.Equal(t, int32(0), wrongConflictMsgCount.Load(), "losing concurrent approves must report already-processed, not subdomain-taken")
 
 	// Verify agent created, wallet = 200,000 (initial) + 500,000 (initial fund) = 700,000, and reconciliation diff == 0!
 	createdAgent, err := model.GetAgentByUserID(f.directUserA.Id)
@@ -584,4 +592,158 @@ func TestAgentApplicationAtomicApproveFundingReconcileAndConcurrentDoubleApprove
 		Where("action = ? AND agent_id = ?", "agent_application.approve", createdAgent.ID).
 		Count(&approveAuditCount).Error)
 	assert.Equal(t, int64(1), approveAuditCount)
+}
+
+func TestAgentApplicationReviewFixesRegressions(t *testing.T) {
+	f := setupAgentApplicationFixture(t)
+
+	// 1. P1-4: Pending async Task & Midjourney block eligibility; terminal task does not.
+	pendingTask := &model.Task{
+		TaskID: "task-pending-1",
+		UserId: f.directUserA.Id,
+		Status: model.TaskStatusInProgress,
+	}
+	require.NoError(t, f.db.Create(pendingTask).Error)
+	elig, err := model.CheckAgentApplicationEligibility(f.directUserA.Id)
+	require.NoError(t, err)
+	assert.False(t, elig.Eligible)
+	assert.Equal(t, "PENDING_ASYNC_TASK", elig.ReasonCode)
+
+	// Mark task finished -> user becomes eligible again.
+	require.NoError(t, f.db.Model(&model.Task{}).Where("id = ?", pendingTask.ID).Update("status", model.TaskStatusSuccess).Error)
+	elig, err = model.CheckAgentApplicationEligibility(f.directUserA.Id)
+	require.NoError(t, err)
+	assert.True(t, elig.Eligible)
+
+	// Pending Midjourney task also blocks eligibility.
+	pendingMj := &model.Midjourney{
+		UserId: f.directUserA.Id,
+		MjId:   "mj-pending-1",
+		Status: "IN_PROGRESS",
+	}
+	require.NoError(t, f.db.Create(pendingMj).Error)
+	elig, err = model.CheckAgentApplicationEligibility(f.directUserA.Id)
+	require.NoError(t, err)
+	assert.False(t, elig.Eligible)
+	assert.Equal(t, "PENDING_ASYNC_TASK", elig.ReasonCode)
+	require.NoError(t, f.db.Delete(pendingMj).Error)
+
+	// 2. Submit clean application for directUserA.
+	appA, err := model.SubmitAgentApplicationTx(model.SubmitAgentApplicationParams{
+		UserID:        f.directUserA.Id,
+		DesiredName:   "Studio Nova",
+		DesiredPrefix: "studionova",
+		ContactInfo:   "tg:@nova",
+	})
+	require.NoError(t, err)
+
+	// 3. P1-3: Validation rejects ratio "0", "0.0000001", default_sub_user_group outside allowed_groups, and oversized logo_url with HTTP 400.
+	badCases := []struct {
+		name    string
+		payload map[string]any
+	}{
+		{
+			name: "zero wholesale ratio",
+			payload: map[string]any{
+				"name":                    "Studio Nova",
+				"subdomain_prefix":        "studionova",
+				"default_wholesale_ratio": "0",
+			},
+		},
+		{
+			name: "sub-micro wholesale ratio",
+			payload: map[string]any{
+				"name":                    "Studio Nova",
+				"subdomain_prefix":        "studionova",
+				"default_wholesale_ratio": "0.0000001",
+			},
+		},
+		{
+			name: "default group not in allowed groups",
+			payload: map[string]any{
+				"name":                    "Studio Nova",
+				"subdomain_prefix":        "studionova",
+				"default_wholesale_ratio": "0.8",
+				"allowed_groups":          []string{"vip"},
+				"default_sub_user_group":  "default",
+			},
+		},
+		{
+			name: "oversized logo url",
+			payload: map[string]any{
+				"name":                    "Studio Nova",
+				"subdomain_prefix":        "studionova",
+				"default_wholesale_ratio": "0.8",
+				"logo_url":                "https://cdn.28.al/" + string(bytes.Repeat([]byte("a"), 510)),
+			},
+		},
+	}
+	for _, tc := range badCases {
+		rec := performAppJSON(newAgentApplicationTestEngine(f.rootUser), http.MethodPost, fmt.Sprintf("/api/admin/agent-applications/%d/approve", appA.ID), "new.28.al", tc.payload)
+		assert.Equal(t, http.StatusBadRequest, rec.Code, tc.name)
+	}
+
+	// 4. P1-1 + P1-4: If applicant acquires an active subscription between submit and approve,
+	// approval returns HTTP 400 ErrAgentUserHasActiveSubscription and is NOT rewritten to 409
+	// ErrAgentSubdomainTaken even when the requested prefix ("alice") already exists!
+	now := common.GetTimestamp()
+	subAfterSubmit := &model.UserSubscription{
+		UserId:    f.directUserA.Id,
+		PlanId:    1,
+		Status:    "active",
+		StartTime: now - 10,
+		EndTime:   now + 3600,
+	}
+	require.NoError(t, f.db.Create(subAfterSubmit).Error)
+	recSubBlock := performAppJSON(newAgentApplicationTestEngine(f.rootUser), http.MethodPost, fmt.Sprintf("/api/admin/agent-applications/%d/approve", appA.ID), "new.28.al", map[string]any{
+		"name":                    "Studio Nova",
+		"subdomain_prefix":        "alice", // collides with existing agentA!
+		"default_wholesale_ratio": "0.8",
+	})
+	assert.Equal(t, http.StatusBadRequest, recSubBlock.Code)
+	assert.Contains(t, recSubBlock.Body.String(), "active platform subscription")
+	require.NoError(t, f.db.Delete(subAfterSubmit).Error)
+
+	// Same check when pending async Task appears between submit and approve.
+	taskAfterSubmit := &model.Task{
+		TaskID: "task-after-submit",
+		UserId: f.directUserA.Id,
+		Status: model.TaskStatusQueued,
+	}
+	require.NoError(t, f.db.Create(taskAfterSubmit).Error)
+	recTaskBlock := performAppJSON(newAgentApplicationTestEngine(f.rootUser), http.MethodPost, fmt.Sprintf("/api/admin/agent-applications/%d/approve", appA.ID), "new.28.al", map[string]any{
+		"name":                    "Studio Nova",
+		"subdomain_prefix":        "studionova",
+		"default_wholesale_ratio": "0.8",
+	})
+	assert.Equal(t, http.StatusBadRequest, recTaskBlock.Code)
+	assert.Contains(t, recTaskBlock.Body.String(), "in-progress async tasks")
+	require.NoError(t, f.db.Delete(taskAfterSubmit).Error)
+
+	// 5. P2-2: Case-insensitive keyword search finds "Studio Nova" with uppercase query.
+	searchRec := performAppJSON(newAgentApplicationTestEngine(f.adminUser), http.MethodGet, "/api/admin/agent-applications?keyword=STUDIO+NOVA", "new.28.al", nil)
+	require.Equal(t, http.StatusOK, searchRec.Code)
+	assert.Contains(t, searchRec.Body.String(), "Studio Nova")
+
+	// 6. P1-2: Approve application and verify GET /api/agent/application/mine does NOT leak
+	// reviewer_username or reviewer_user_id to the applicant, while admin list still includes it.
+	okApproveRec := performAppJSON(newAgentApplicationTestEngine(f.rootUser), http.MethodPost, fmt.Sprintf("/api/admin/agent-applications/%d/approve", appA.ID), "new.28.al", map[string]any{
+		"name":                    "Studio Nova",
+		"subdomain_prefix":        "studionova",
+		"default_wholesale_ratio": "0.8",
+		"allowed_groups":          []string{"vip"},
+		"default_sub_user_group":  "vip",
+		"review_remark":           "Approved",
+	})
+	require.Equal(t, http.StatusOK, okApproveRec.Code)
+
+	mineRec := performAppJSON(newAgentApplicationTestEngine(f.directUserA), http.MethodGet, "/api/agent/application/mine", "new.28.al", nil)
+	require.Equal(t, http.StatusOK, mineRec.Code)
+	assert.NotContains(t, mineRec.Body.String(), "reviewer_username")
+	assert.NotContains(t, mineRec.Body.String(), "reviewer_user_id")
+	assert.NotContains(t, mineRec.Body.String(), f.rootUser.Username)
+
+	adminAfterRec := performAppJSON(newAgentApplicationTestEngine(f.adminUser), http.MethodGet, "/api/admin/agent-applications?status=approved", "new.28.al", nil)
+	require.Equal(t, http.StatusOK, adminAfterRec.Code)
+	assert.Contains(t, adminAfterRec.Body.String(), f.rootUser.Username)
 }

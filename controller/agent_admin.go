@@ -79,6 +79,9 @@ func validateSafeLogoURL(raw string) error {
 	if raw == "" {
 		return nil
 	}
+	if len(raw) > 512 {
+		return errors.New("logo_url exceeds maximum length")
+	}
 	u, err := url.Parse(raw)
 	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
 		return errors.New("logo_url must be a valid https URL")
@@ -422,6 +425,11 @@ func roleNameForAudit(role int) string {
 }
 
 func writeAgentModelError(c *gin.Context, err error) {
+	var valErr *model.AgentValidationError
+	if errors.As(err, &valErr) {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage(valErr.Message))
+		return
+	}
 	switch {
 	case errors.Is(err, model.ErrAgentNotFound), errors.Is(err, model.ErrAgentSubUserNotFound), errors.Is(err, model.ErrAgentPricingTemplateNotFound):
 		common.ApiErrorStatus(c, http.StatusNotFound, common.NewMessage("Agent resource not found"))
@@ -443,6 +451,8 @@ func writeAgentModelError(c *gin.Context, err error) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Target user has a pending platform top-up order"))
 	case errors.Is(err, model.ErrAgentUserHasPendingSubscriptionOrder):
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Target user has a pending platform subscription order"))
+	case errors.Is(err, model.ErrAgentUserHasPendingTask):
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Target user has in-progress async tasks"))
 	case errors.Is(err, model.ErrAgentSubUserWhitelistExceedsAgent):
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Sub-user allowed models and groups must be within the agent whitelist"))
 	case errors.Is(err, model.ErrAgentInactive):

@@ -202,6 +202,10 @@ func AdminApproveAgentApplication(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
+	if len(strings.TrimSpace(req.LogoURL)) > 512 {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Logo URL exceeds the maximum allowed length"))
+		return
+	}
 	if err := validateSafeLogoURL(req.LogoURL); err != nil {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Logo URL must be a valid HTTPS URL"))
 		return
@@ -242,13 +246,21 @@ func AdminApproveAgentApplication(c *gin.Context) {
 	}
 
 	ratio := decimal.NewFromInt(1)
+	ratioExplicit := false
+	minRatio := decimal.RequireFromString("0.000001")
+	maxRatio := decimal.NewFromInt(100)
 	if s := strings.TrimSpace(req.DefaultWholesaleRatio); s != "" {
 		parsed, err := decimal.NewFromString(s)
 		if err != nil {
 			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid wholesale ratio"))
 			return
 		}
+		if parsed.LessThan(minRatio) || parsed.GreaterThan(maxRatio) {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Wholesale ratio must be between 0.000001 and 100"))
+			return
+		}
 		ratio = parsed
+		ratioExplicit = true
 	}
 	allowSelfReg := 1
 	if req.AllowSelfRegister != nil {
@@ -261,27 +273,28 @@ func AdminApproveAgentApplication(c *gin.Context) {
 
 	actorRole := roleNameForAudit(c.GetInt("role"))
 	res, err := model.ApproveAgentApplicationTx(model.ApproveAgentApplicationParams{
-		ApplicationID:           appID,
-		Name:                    cleanName,
-		SubdomainPrefix:         req.SubdomainPrefix,
-		BrandName:               cleanBrand,
-		LogoURL:                 req.LogoURL,
-		FooterHTML:              sanitizedFooter,
-		ContactInfo:             cleanContact,
-		DefaultWholesaleRatio:   ratio,
-		AllowedModels:           req.AllowedModels,
-		AllowedGroups:           req.AllowedGroups,
-		DefaultSubUserGroup:     req.DefaultSubUserGroup,
-		AllowSelfRegister:       allowSelfReg,
-		EnforceAPIHostIsolation: enforceIsolation,
-		RegisterWelcomeQuota:    req.RegisterWelcomeQuota,
-		MaxSubUsers:             req.MaxSubUsers,
-		Remark:                  cleanRemark,
-		ReviewRemark:            cleanReviewRemark,
-		InitialFundQuota:        req.InitialFundQuota,
-		IdempotencyKey:          req.IdempotencyKey,
-		ReviewerUserID:          c.GetInt("id"),
-		ReviewerRole:            actorRole,
+		ApplicationID:                 appID,
+		Name:                          cleanName,
+		SubdomainPrefix:               req.SubdomainPrefix,
+		BrandName:                     cleanBrand,
+		LogoURL:                       req.LogoURL,
+		FooterHTML:                    sanitizedFooter,
+		ContactInfo:                   cleanContact,
+		DefaultWholesaleRatio:         ratio,
+		DefaultWholesaleRatioExplicit: ratioExplicit,
+		AllowedModels:                 req.AllowedModels,
+		AllowedGroups:                 req.AllowedGroups,
+		DefaultSubUserGroup:           req.DefaultSubUserGroup,
+		AllowSelfRegister:             allowSelfReg,
+		EnforceAPIHostIsolation:       enforceIsolation,
+		RegisterWelcomeQuota:          req.RegisterWelcomeQuota,
+		MaxSubUsers:                   req.MaxSubUsers,
+		Remark:                        cleanRemark,
+		ReviewRemark:                  cleanReviewRemark,
+		InitialFundQuota:              req.InitialFundQuota,
+		IdempotencyKey:                req.IdempotencyKey,
+		ReviewerUserID:                c.GetInt("id"),
+		ReviewerRole:                  actorRole,
 	})
 	if err != nil {
 		writeAgentModelError(c, err)
@@ -369,14 +382,17 @@ func isAgentEmailNotificationConfigured() bool {
 	if provider == "resend" {
 		return strings.TrimSpace(resendKey) != ""
 	}
-	return strings.TrimSpace(smtpServer) != "" || strings.TrimSpace(smtpAccount) != ""
+	return strings.TrimSpace(smtpServer) != "" && strings.TrimSpace(smtpAccount) != ""
 }
 
 func notifyAgentApplicationResultAsync(user *model.User, approved bool, subdomainURL string, reviewRemark string) {
-	if user == nil || strings.TrimSpace(user.Email) == "" || !isAgentEmailNotificationConfigured() {
+	if user == nil || !isAgentEmailNotificationConfigured() {
 		return
 	}
 	receiver := strings.TrimSpace(user.Email)
+	if receiver == "" || strings.ContainsAny(receiver, "\r\n;") {
+		return
+	}
 	username := html.EscapeString(user.Username)
 	safeRemark := html.EscapeString(strings.TrimSpace(reviewRemark))
 	safeURL := html.EscapeString(strings.TrimSpace(subdomainURL))

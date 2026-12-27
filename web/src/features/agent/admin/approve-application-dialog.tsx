@@ -110,26 +110,57 @@ function ApproveApplicationDialogContent(props: {
     setIdempotencyKey(generateIdempotencyKey(`app-${props.application.id}`))
   }
 
-  const { data: reservedData } = useQuery({
+  const reservedQuery = useQuery({
     queryKey: AGENT_QUERY_KEYS.adminReservedPrefixes,
     queryFn: getAdminReservedPrefixes,
     enabled: props.open,
     staleTime: 5 * 60 * 1000,
   })
 
-  const { data: platformModels = [] } = useQuery({
+  const modelsQuery = useQuery({
     queryKey: AGENT_QUERY_KEYS.platformPricingModels,
     queryFn: listPlatformPricingModels,
     enabled: props.open,
     staleTime: 5 * 60 * 1000,
   })
 
-  const { data: platformGroups = [] } = useQuery({
+  const groupsQuery = useQuery({
     queryKey: AGENT_QUERY_KEYS.adminPlatformGroups,
     queryFn: listAdminPlatformGroups,
     enabled: props.open,
     staleTime: 5 * 60 * 1000,
   })
+
+  const reservedData = reservedQuery.data
+  const platformModels = useMemo(
+    () => modelsQuery.data ?? [],
+    [modelsQuery.data]
+  )
+  const platformGroups = useMemo(
+    () => groupsQuery.data ?? [],
+    [groupsQuery.data]
+  )
+
+  const referenceLoading =
+    reservedQuery.isLoading || modelsQuery.isLoading || groupsQuery.isLoading
+  const referenceError =
+    reservedQuery.isError || modelsQuery.isError || groupsQuery.isError
+
+  const retryReferenceQueries = () => {
+    if (reservedQuery.isError) void reservedQuery.refetch()
+    if (modelsQuery.isError) void modelsQuery.refetch()
+    if (groupsQuery.isError) void groupsQuery.refetch()
+  }
+
+  const handleAllowedGroupsChange = (nextGroups: string[]) => {
+    setAllowedGroups(nextGroups)
+    if (
+      nextGroups.length > 0 &&
+      !nextGroups.includes(defaultSubUserGroup.trim() || 'default')
+    ) {
+      setDefaultSubUserGroup(nextGroups[0])
+    }
+  }
 
   const modelOptions = useMemo<Option[]>(
     () =>
@@ -167,11 +198,28 @@ function ApproveApplicationDialogContent(props: {
         throw new Error(t(prefixCheck.errorKey ?? 'Invalid subdomain prefix'))
       }
       const parsedRatio = parsePositiveDecimal(defaultWholesaleRatio)
-      if (parsedRatio === null || parsedRatio > 100) {
-        throw new Error(t('Wholesale ratio must be between 0 and 100'))
+      if (parsedRatio === null || parsedRatio < 0.000001 || parsedRatio > 100) {
+        throw new Error(t('Wholesale ratio must be between 0.000001 and 100'))
+      }
+      if (logoUrl.trim().length > 512) {
+        throw new Error(t('Logo URL exceeds the maximum allowed length'))
       }
       if (!validateHttpsLogoUrl(logoUrl)) {
         throw new Error(t('Logo URL must be a valid HTTPS URL'))
+      }
+      const trimmedDefaultGroup = defaultSubUserGroup.trim() || 'default'
+      if (trimmedDefaultGroup.length > 64) {
+        throw new Error(
+          t('Default sub-user group exceeds the maximum allowed length')
+        )
+      }
+      if (
+        allowedGroups.length > 0 &&
+        !allowedGroups.includes(trimmedDefaultGroup)
+      ) {
+        throw new Error(
+          t('Default sub-user group must be included in allowed groups')
+        )
       }
       const parsedMaxSub = Number(maxSubUsers)
       if (!Number.isInteger(parsedMaxSub) || parsedMaxSub <= 0) {
@@ -190,7 +238,7 @@ function ApproveApplicationDialogContent(props: {
         default_wholesale_ratio: defaultWholesaleRatio.trim(),
         allowed_models: allowedModels,
         allowed_groups: allowedGroups,
-        default_sub_user_group: defaultSubUserGroup.trim() || 'default',
+        default_sub_user_group: trimmedDefaultGroup,
         max_sub_users: parsedMaxSub,
         allow_self_register: allowSelfRegister ? 1 : 0,
         enforce_api_host_isolation: enforceApiHostIsolation ? 1 : 0,
@@ -244,13 +292,31 @@ function ApproveApplicationDialogContent(props: {
               setFormError(null)
               approveMutation.mutate()
             }}
-            disabled={locked}
+            disabled={locked || referenceLoading || referenceError}
           >
             {locked ? t('Approving...') : t('Approve & Activate Agent')}
           </Button>
         </>
       }
     >
+      {referenceError && (
+        <div className='bg-destructive/10 text-destructive border-destructive/30 flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm'>
+          <span>
+            {t(
+              'Failed to load platform configuration (reserved prefixes, models, or groups). Please retry before approving.'
+            )}
+          </span>
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            onClick={retryReferenceQueries}
+          >
+            {t('Retry')}
+          </Button>
+        </div>
+      )}
+
       {formError && (
         <div className='bg-destructive/10 text-destructive border-destructive/30 rounded-md border px-3 py-2 text-sm'>
           {formError}
@@ -293,6 +359,7 @@ function ApproveApplicationDialogContent(props: {
           <Label htmlFor='approve-agent-name'>{t('Agent Name')}</Label>
           <Input
             id='approve-agent-name'
+            maxLength={64}
             disabled={locked}
             value={name}
             onChange={(e) => setName(e.target.value)}
@@ -305,6 +372,7 @@ function ApproveApplicationDialogContent(props: {
           </Label>
           <Input
             id='approve-brand-name'
+            maxLength={64}
             disabled={locked}
             value={brandName}
             onChange={(e) => setBrandName(e.target.value)}
@@ -316,6 +384,7 @@ function ApproveApplicationDialogContent(props: {
           <div className='flex items-center gap-2'>
             <Input
               id='approve-prefix'
+              maxLength={32}
               disabled={locked}
               value={subdomainPrefix}
               onChange={(e) => setSubdomainPrefix(e.target.value.toLowerCase())}
@@ -389,7 +458,7 @@ function ApproveApplicationDialogContent(props: {
           <MultiSelect
             options={groupOptions}
             selected={allowedGroups}
-            onChange={setAllowedGroups}
+            onChange={handleAllowedGroupsChange}
             allowCreate
             disabled={locked}
             placeholder={t('Select allowed groups...')}
@@ -402,6 +471,7 @@ function ApproveApplicationDialogContent(props: {
           </Label>
           <Input
             id='approve-default-group'
+            maxLength={64}
             disabled={locked}
             value={defaultSubUserGroup}
             onChange={(e) => setDefaultSubUserGroup(e.target.value)}
@@ -412,6 +482,7 @@ function ApproveApplicationDialogContent(props: {
           <Label htmlFor='approve-contact-info'>{t('Contact Info')}</Label>
           <Input
             id='approve-contact-info'
+            maxLength={255}
             disabled={locked}
             value={contactInfo}
             onChange={(e) => setContactInfo(e.target.value)}
@@ -422,6 +493,7 @@ function ApproveApplicationDialogContent(props: {
           <Label htmlFor='approve-logo-url'>{t('Logo URL (HTTPS)')}</Label>
           <Input
             id='approve-logo-url'
+            maxLength={512}
             disabled={locked}
             value={logoUrl}
             onChange={(e) => setLogoUrl(e.target.value)}

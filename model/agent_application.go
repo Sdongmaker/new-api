@@ -2,7 +2,9 @@ package model
 
 import (
 	"errors"
+	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/agent_setting"
@@ -36,7 +38,7 @@ type AgentApplication struct {
 	DesiredPrefix   string `json:"desired_prefix" gorm:"type:varchar(32);not null;index"`
 	ContactInfo     string `json:"contact_info" gorm:"type:varchar(255);not null"`
 	ApplyReason     string `json:"apply_reason" gorm:"type:text"`
-	ReviewerUserID  int    `json:"reviewer_user_id" gorm:"not null;default:0"`
+	ReviewerUserID  int    `json:"reviewer_user_id,omitempty" gorm:"not null;default:0"`
 	ReviewRemark    string `json:"review_remark" gorm:"type:varchar(255);not null;default:''"`
 	ApprovedAgentID int64  `json:"approved_agent_id" gorm:"not null;default:0"`
 	ReviewedAt      int64  `json:"reviewed_at" gorm:"type:bigint;not null;default:0"`
@@ -71,7 +73,7 @@ type AgentApplicationRow struct {
 	UserQuota            int64  `json:"user_quota"`
 	UserUsedQuota        int64  `json:"user_used_quota"`
 	UserStatus           int    `json:"user_status"`
-	ReviewerUsername     string `json:"reviewer_username"`
+	ReviewerUsername     string `json:"reviewer_username,omitempty"`
 	ApprovedAgentCode    string `json:"approved_agent_code"`
 	ApprovedSubdomainURL string `json:"approved_subdomain_url"`
 }
@@ -219,6 +221,9 @@ func CheckAgentApplicationEligibility(userID int) (*AgentApplicationEligibility,
 		case errors.Is(err, ErrAgentUserHasPendingSubscriptionOrder):
 			res.ReasonCode = "PENDING_SUBSCRIPTION_ORDER"
 			res.Reason = "Please complete or cancel pending subscription orders before applying"
+		case errors.Is(err, ErrAgentUserHasPendingTask):
+			res.ReasonCode = "PENDING_ASYNC_TASK"
+			res.Reason = "Please wait for your in-progress async tasks to finish before applying"
 		case errors.Is(err, ErrAgentAlreadyExists):
 			res.ReasonCode = "ALREADY_AGENT"
 			res.Reason = "User is already an agent"
@@ -260,11 +265,11 @@ func SubmitAgentApplicationTx(params SubmitAgentApplicationParams) (*AgentApplic
 	}
 	desiredName := strings.TrimSpace(params.DesiredName)
 	if desiredName == "" {
-		return nil, common.NewMessage("Desired agent name is required")
+		return nil, newAgentValidationError("Desired agent name is required")
 	}
 	contactInfo := strings.TrimSpace(params.ContactInfo)
 	if contactInfo == "" {
-		return nil, common.NewMessage("Contact info is required")
+		return nil, newAgentValidationError("Contact info is required")
 	}
 
 	now := common.GetTimestamp()
@@ -416,27 +421,28 @@ func RejectAgentApplicationTx(applicationID int64, reviewerUserID int, reviewRem
 }
 
 type ApproveAgentApplicationParams struct {
-	ApplicationID           int64
-	Name                    string
-	SubdomainPrefix         string
-	BrandName               string
-	LogoURL                 string
-	FooterHTML              string
-	ContactInfo             string
-	DefaultWholesaleRatio   decimal.Decimal
-	AllowedModels           []string
-	AllowedGroups           []string
-	DefaultSubUserGroup     string
-	AllowSelfRegister       int
-	EnforceAPIHostIsolation int
-	RegisterWelcomeQuota    int64
-	MaxSubUsers             int
-	Remark                  string
-	ReviewRemark            string
-	InitialFundQuota        int64
-	IdempotencyKey          string
-	ReviewerUserID          int
-	ReviewerRole            string
+	ApplicationID                 int64
+	Name                          string
+	SubdomainPrefix               string
+	BrandName                     string
+	LogoURL                       string
+	FooterHTML                    string
+	ContactInfo                   string
+	DefaultWholesaleRatio         decimal.Decimal
+	DefaultWholesaleRatioExplicit bool
+	AllowedModels                 []string
+	AllowedGroups                 []string
+	DefaultSubUserGroup           string
+	AllowSelfRegister             int
+	EnforceAPIHostIsolation       int
+	RegisterWelcomeQuota          int64
+	MaxSubUsers                   int
+	Remark                        string
+	ReviewRemark                  string
+	InitialFundQuota              int64
+	IdempotencyKey                string
+	ReviewerUserID                int
+	ReviewerRole                  string
 }
 
 type ApproveAgentApplicationResult struct {
@@ -446,6 +452,8 @@ type ApproveAgentApplicationResult struct {
 	User              *User
 	FundLedger        *AgentLedger
 }
+
+var minAgentWholesaleRatio = decimal.RequireFromString("0.000001")
 
 // ApproveAgentApplicationTx atomically approves a pending application, provisions
 // the agent (reusing CreateAgentTx accounting preconditions and init-balance ledger),
@@ -461,34 +469,44 @@ func ApproveAgentApplicationTx(params ApproveAgentApplicationParams) (*ApproveAg
 	}
 	name := strings.TrimSpace(params.Name)
 	if name == "" {
-		return nil, common.NewMessage("Agent name is required")
+		return nil, newAgentValidationError("Agent name is required")
 	}
 	ratio := params.DefaultWholesaleRatio
-	if ratio.IsZero() {
+	if !params.DefaultWholesaleRatioExplicit && ratio.IsZero() {
 		ratio = decimal.NewFromInt(1)
 	}
-	if ratio.LessThanOrEqual(decimal.Zero) || ratio.GreaterThan(decimal.NewFromInt(100)) {
-		return nil, common.NewMessage("Default wholesale ratio must be between 0 and 100")
+	if ratio.LessThan(minAgentWholesaleRatio) || ratio.GreaterThan(decimal.NewFromInt(100)) {
+		return nil, newAgentValidationError("Wholesale ratio must be between 0.000001 and 100")
+	}
+	if len(strings.TrimSpace(params.LogoURL)) > 512 {
+		return nil, newAgentValidationError("Logo URL exceeds the maximum allowed length")
 	}
 	if params.MaxSubUsers <= 0 {
 		params.MaxSubUsers = 500
 	}
 	if params.RegisterWelcomeQuota < 0 || params.RegisterWelcomeQuota > common.MaxWalletQuota {
-		return nil, common.NewMessage("Invalid register welcome quota")
+		return nil, newAgentValidationError("Invalid register welcome quota")
 	}
 	if params.InitialFundQuota < 0 || params.InitialFundQuota > common.MaxWalletQuota {
-		return nil, common.NewMessage("Amount must be positive and within wallet quota limit")
+		return nil, newAgentValidationError("Amount must be positive and within wallet quota limit")
 	}
 	var idemKey string
 	if params.InitialFundQuota > 0 {
 		idemKey, err = ValidateIdempotencyKey(params.IdempotencyKey)
 		if err != nil {
-			return nil, err
+			return nil, newAgentValidationError("Invalid idempotency key")
 		}
 	}
 	defaultGroup := strings.TrimSpace(params.DefaultSubUserGroup)
 	if defaultGroup == "" {
 		defaultGroup = "default"
+	}
+	if utf8.RuneCountInString(defaultGroup) > 64 {
+		return nil, newAgentValidationError("Default sub-user group exceeds the maximum allowed length")
+	}
+	normalizedGroups := NormalizeStringList(params.AllowedGroups)
+	if len(normalizedGroups) > 0 && !slices.Contains(normalizedGroups, defaultGroup) {
+		return nil, newAgentValidationError("Default sub-user group must be included in allowed groups")
 	}
 	brandName := strings.TrimSpace(params.BrandName)
 	if brandName == "" {
@@ -577,10 +595,11 @@ func ApproveAgentApplicationTx(params ApproveAgentApplicationParams) (*ApproveAg
 		createdAgent = agent
 
 		// Optional initial platform fund inside the same atomic transaction.
+		// Use relative quota update so SQLite (where FOR UPDATE is a no-op) never clobbers concurrent deltas.
 		if params.InitialFundQuota > 0 {
 			beforeQuota := int64(targetUser.Quota)
 			afterQuota := beforeQuota + params.InitialFundQuota
-			if err := tx.Model(&User{}).Where("id = ?", targetUser.Id).Update("quota", afterQuota).Error; err != nil {
+			if err := tx.Model(&User{}).Where("id = ?", targetUser.Id).Update("quota", gorm.Expr("quota + ?", params.InitialFundQuota)).Error; err != nil {
 				return err
 			}
 			targetUser.Quota = int(afterQuota)
@@ -632,20 +651,29 @@ func ApproveAgentApplicationTx(params ApproveAgentApplicationParams) (*ApproveAg
 			}).Error
 	})
 	if err != nil {
-		var createErr errAgentLedgerCreateFailed
-		if errors.As(err, &createErr) {
+		var ledgerCreateErr errAgentLedgerCreateFailed
+		if errors.As(err, &ledgerCreateErr) {
 			var existing AgentLedger
 			if lookupErr := DB.Where("idempotency_key = ?", idemKey).First(&existing).Error; lookupErr == nil {
 				return nil, ErrAgentIdempotencyConflict
 			}
-			return nil, createErr.cause
+			return nil, ledgerCreateErr.cause
 		}
-		// Map concurrent unique-index races cleanly after rollback.
-		if !errors.Is(err, ErrAgentSubdomainTaken) && !errors.Is(err, ErrAgentAlreadyExists) {
+		// Only map concurrent unique-index races when the agents INSERT itself failed,
+		// never rewriting ErrAgentApplicationAlreadyProcessed or precondition errors.
+		var agentCreateErr errAgentCreateFailed
+		if errors.As(err, &agentCreateErr) {
 			var prefixCount int64
 			if DB.Model(&Agent{}).Where("subdomain_prefix = ?", prefix).Count(&prefixCount).Error == nil && prefixCount > 0 {
 				return nil, ErrAgentSubdomainTaken
 			}
+			if beforeApp.UserID > 0 {
+				var userAgentCount int64
+				if DB.Model(&Agent{}).Where("user_id = ?", beforeApp.UserID).Count(&userAgentCount).Error == nil && userAgentCount > 0 {
+					return nil, ErrAgentAlreadyExists
+				}
+			}
+			return nil, agentCreateErr.cause
 		}
 		return nil, err
 	}
@@ -676,7 +704,7 @@ func ListMyAgentApplications(userID int, limit int) ([]*AgentApplicationRow, err
 	if err := DB.Where("user_id = ?", userID).Order("id desc").Limit(limit).Find(&apps).Error; err != nil {
 		return nil, err
 	}
-	return enrichAgentApplicationRows(apps), nil
+	return enrichAgentApplicationRows(apps, false), nil
 }
 
 // ListAdminAgentApplications lists applications for platform admins with
@@ -689,9 +717,9 @@ func ListAdminAgentApplications(filter AgentApplicationListFilter, startIdx, num
 		tx = tx.Where("agent_applications.status = ?", st)
 	}
 	if kw := strings.TrimSpace(filter.Keyword); kw != "" {
-		like := "%" + kw + "%"
+		like := "%" + strings.ToLower(kw) + "%"
 		tx = tx.Where(
-			"agent_applications.desired_name LIKE ? OR agent_applications.desired_prefix LIKE ? OR agent_applications.contact_info LIKE ? OR users.username LIKE ? OR users.email LIKE ?",
+			"LOWER(agent_applications.desired_name) LIKE ? OR LOWER(agent_applications.desired_prefix) LIKE ? OR LOWER(agent_applications.contact_info) LIKE ? OR LOWER(users.username) LIKE ? OR LOWER(users.email) LIKE ?",
 			like, like, like, like, like,
 		)
 	}
@@ -713,10 +741,10 @@ func ListAdminAgentApplications(filter AgentApplicationListFilter, startIdx, num
 		return nil, 0, 0, err
 	}
 
-	return enrichAgentApplicationRows(apps), total, pendingCount, nil
+	return enrichAgentApplicationRows(apps, true), total, pendingCount, nil
 }
 
-func enrichAgentApplicationRows(apps []*AgentApplication) []*AgentApplicationRow {
+func enrichAgentApplicationRows(apps []*AgentApplication, includeReviewer bool) []*AgentApplicationRow {
 	rows := make([]*AgentApplicationRow, 0, len(apps))
 	if len(apps) == 0 {
 		return rows
@@ -731,7 +759,7 @@ func enrichAgentApplicationRows(apps []*AgentApplication) []*AgentApplicationRow
 		if a.UserID > 0 {
 			userIDSet[a.UserID] = struct{}{}
 		}
-		if a.ReviewerUserID > 0 {
+		if includeReviewer && a.ReviewerUserID > 0 {
 			userIDSet[a.ReviewerUserID] = struct{}{}
 		}
 		if a.ApprovedAgentID > 0 {
@@ -781,8 +809,13 @@ func enrichAgentApplicationRows(apps []*AgentApplication) []*AgentApplicationRow
 			row.UserUsedQuota = int64(u.UsedQuota)
 			row.UserStatus = u.Status
 		}
-		if reviewer, ok := userMap[a.ReviewerUserID]; ok {
-			row.ReviewerUsername = reviewer.Username
+		if includeReviewer {
+			if reviewer, ok := userMap[a.ReviewerUserID]; ok {
+				row.ReviewerUsername = reviewer.Username
+			}
+		} else {
+			row.ReviewerUserID = 0
+			row.ReviewerUsername = ""
 		}
 		if ag, ok := agentMap[a.ApprovedAgentID]; ok {
 			row.ApprovedAgentCode = ag.Code

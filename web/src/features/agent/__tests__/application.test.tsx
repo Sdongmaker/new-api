@@ -29,6 +29,8 @@ import { AdminAgentApplicationsTab } from '../admin/applications-tab'
 import { ApproveApplicationDialog } from '../admin/approve-application-dialog'
 import * as agentApi from '../api'
 import { ApplyAgentCard } from '../application/apply-agent-card'
+import { parseQuotaFromInput } from '../lib/helpers'
+import { parsePositiveDecimal } from '../lib/pricing'
 import type { AgentApplicationRow } from '../types'
 
 afterEach(() => {
@@ -337,5 +339,118 @@ describe('self-service agent application UI and root approval workflow', () => {
     )
     expect(await screen.findByRole('button', { name: 'Approve' })).toBeVisible()
     expect(screen.getByRole('button', { name: 'Reject' })).toBeVisible()
+  })
+
+  test('ApplyAgentCard renders error retry when mineQuery fails and still shows cooldown when history is empty', async () => {
+    const user = userEvent.setup()
+    useAuthStore.getState().auth.setUser({
+      id: 108,
+      username: 'direct_user',
+      role: ROLE.USER,
+      agent_info: { is_agent: false, is_sub_user: false },
+    })
+
+    const futureCooldown = Math.floor(Date.now() / 1000) + 5400
+    vi.spyOn(agentApi, 'getAgentApplicationEligibility').mockResolvedValue({
+      enabled: true,
+      eligible: false,
+      reason_code: 'REJECT_COOLDOWN',
+      reason: 'Please wait until the rejection cooldown ends before reapplying',
+      cooldown_until: futureCooldown,
+      root_domain: '28.al',
+      reserved_prefixes: ['admin'],
+      cooldown_hours: 24,
+      min_quota: 0,
+      min_used_quota: 0,
+      require_email: false,
+    })
+
+    const mineSpy = vi
+      .spyOn(agentApi, 'listMyAgentApplications')
+      .mockRejectedValueOnce(new Error('network error'))
+      .mockResolvedValueOnce([])
+
+    render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <ApplyAgentCard />
+      </QueryClientProvider>
+    )
+
+    // Even when mineQuery errors, cooldown banner and Retry button are shown (never an empty card).
+    expect(
+      await screen.findByText('Reapplication Cooldown Active')
+    ).toBeVisible()
+    const retryBtn = await screen.findByRole('button', { name: 'Retry' })
+    expect(retryBtn).toBeVisible()
+
+    // After retrying and receiving empty history [], cooldown alert still renders from eligibility.cooldown_until.
+    await user.click(retryBtn)
+    await waitFor(() => expect(mineSpy).toHaveBeenCalledTimes(2))
+    expect(
+      await screen.findByText('Reapplication Cooldown Active')
+    ).toBeVisible()
+  })
+
+  test('ApproveApplicationDialog blocks submission when reference queries fail and recovers on retry', async () => {
+    const user = userEvent.setup()
+    vi.spyOn(agentApi, 'getAdminReservedPrefixes').mockResolvedValue({
+      root_domain: '28.al',
+      primary_domain: 'new.28.al',
+      builtin: ['admin', 'new'],
+      env_configured: [],
+      merged: ['admin', 'new'],
+    })
+    const modelsSpy = vi
+      .spyOn(agentApi, 'listPlatformPricingModels')
+      .mockRejectedValueOnce(new Error('models unavailable'))
+      .mockResolvedValueOnce([
+        {
+          model_name: 'gpt-image-1',
+          quota_type: 1,
+          model_price: 0.04,
+          model_ratio: 0,
+        },
+      ])
+    vi.spyOn(agentApi, 'listAdminPlatformGroups').mockResolvedValue(['default'])
+
+    render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <ApproveApplicationDialog
+          open
+          onOpenChange={() => undefined}
+          application={samplePendingApp}
+        />
+      </QueryClientProvider>
+    )
+
+    expect(
+      await screen.findByText(
+        /Failed to load platform configuration/
+      )
+    ).toBeVisible()
+    const submitBtn = screen.getByRole('button', {
+      name: 'Approve & Activate Agent',
+    })
+    expect(submitBtn).toBeDisabled()
+
+    await user.click(screen.getByRole('button', { name: 'Retry' }))
+    await waitFor(() => expect(modelsSpy).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(submitBtn).toBeEnabled())
+  })
+
+  test('parseQuotaFromInput and parsePositiveDecimal enforce strict decimal syntax and reject tiny rounding-to-zero USD', () => {
+    expect(parseQuotaFromInput('0.0000001', 'usd', 500000)).toBeNull()
+    expect(parseQuotaFromInput('1e5', 'usd', 500000)).toBeNull()
+    expect(parseQuotaFromInput('0x10', 'quota', 500000)).toBeNull()
+    expect(parseQuotaFromInput('+10', 'usd', 500000)).toBeNull()
+    expect(parseQuotaFromInput('99999999999999999', 'quota', 500000)).toBeNull()
+    expect(parseQuotaFromInput('0', 'usd', 500000)).toBe(0)
+    expect(parseQuotaFromInput('12.5', 'usd', 500000)).toBe(6250000)
+
+    expect(parsePositiveDecimal('1e5')).toBeNull()
+    expect(parsePositiveDecimal('0x10')).toBeNull()
+    expect(parsePositiveDecimal('+1.5')).toBeNull()
+    expect(parsePositiveDecimal('0')).toBeNull()
+    expect(parsePositiveDecimal('0.75')).toBe(0.75)
   })
 })
