@@ -21,6 +21,7 @@ import { Bell, Megaphone } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { RichContent } from '@/components/rich-content'
+import { AgentSafeMarkdown } from '@/features/agent/components/agent-safe-markdown' // FORK-MOUNT: agent
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -43,6 +44,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { getAnnouncementColorClass } from '@/lib/colors'
 import { formatDateTimeObject } from '@/lib/time'
 import { cn } from '@/lib/utils'
+import { useSystemConfigStore } from '@/stores/system-config-store' // FORK-MOUNT: agent
 
 interface AnnouncementItem {
   id?: number | string
@@ -187,6 +189,11 @@ function NoticeContent({
   loading: boolean
   t: TFunction
 }) {
+  // FORK-MOUNT: agent
+  const isAgentSubdomain = useSystemConfigStore((s) =>
+    Boolean(s.config.agentSite)
+  )
+
   if (loading) {
     return (
       <EmptyState
@@ -205,7 +212,12 @@ function NoticeContent({
 
   return (
     <ScrollArea className='h-[min(52vh,28rem)] pr-3'>
-      <RichContent breaks content={notice} />
+      {/* FORK-MOUNT: agent */}
+      {isAgentSubdomain ? (
+        <AgentSafeMarkdown breaks content={notice} />
+      ) : (
+        <RichContent breaks content={notice} />
+      )}
     </ScrollArea>
   )
 }

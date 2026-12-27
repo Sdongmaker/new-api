@@ -27,24 +27,25 @@ const (
 const agentDomainContextKey = "agent_domain_ctx"
 
 type AgentDomainSnapshot struct {
-	AgentID                 int64    `json:"agent_id"`
-	AgentUserID             int      `json:"agent_user_id"`
-	Code                    string   `json:"code"`
-	Name                    string   `json:"name"`
-	Status                  int      `json:"status"`
-	Prefix                  string   `json:"prefix"`
-	BrandName               string   `json:"brand_name"`
-	LogoURL                 string   `json:"logo_url"`
-	FooterHTML              string   `json:"footer_html"`
-	ContactInfo             string   `json:"contact_info"`
-	DefaultWholesaleRatio   string   `json:"default_wholesale_ratio"`
-	AllowedModels           []string `json:"allowed_models"`
-	AllowedGroups           []string `json:"allowed_groups"`
-	DefaultSubUserGroup     string   `json:"default_sub_user_group"`
-	DefaultTemplateID       int64    `json:"default_template_id"`
-	AllowSelfRegister       bool     `json:"allow_self_register"`
-	EnforceAPIHostIsolation bool     `json:"enforce_api_host_isolation"`
-	RegisterWelcomeQuota    int64    `json:"register_welcome_quota"`
+	AgentID                 int64                   `json:"agent_id"`
+	AgentUserID             int                     `json:"agent_user_id"`
+	Code                    string                  `json:"code"`
+	Name                    string                  `json:"name"`
+	Status                  int                     `json:"status"`
+	Prefix                  string                  `json:"prefix"`
+	BrandName               string                  `json:"brand_name"`
+	LogoURL                 string                  `json:"logo_url"`
+	FooterHTML              string                  `json:"footer_html"`
+	ContactInfo             string                  `json:"contact_info"`
+	PortalConfig            model.AgentPortalConfig `json:"portal_config"`
+	DefaultWholesaleRatio   string                  `json:"default_wholesale_ratio"`
+	AllowedModels           []string                `json:"allowed_models"`
+	AllowedGroups           []string                `json:"allowed_groups"`
+	DefaultSubUserGroup     string                  `json:"default_sub_user_group"`
+	DefaultTemplateID       int64                   `json:"default_template_id"`
+	AllowSelfRegister       bool                    `json:"allow_self_register"`
+	EnforceAPIHostIsolation bool                    `json:"enforce_api_host_isolation"`
+	RegisterWelcomeQuota    int64                   `json:"register_welcome_quota"`
 }
 
 type AgentDomainContext struct {
@@ -251,6 +252,7 @@ func agentToDomainSnapshot(agent *model.Agent) *AgentDomainSnapshot {
 		LogoURL:                 agent.LogoURL,
 		FooterHTML:              agent.FooterHTML,
 		ContactInfo:             agent.ContactInfo,
+		PortalConfig:            model.AgentPortalConfig(agent.PortalConfig).WithDefaults(),
 		DefaultWholesaleRatio:   string(agent.DefaultWholesaleRatio),
 		AllowedModels:           allowedModels,
 		AllowedGroups:           allowedGroups,

@@ -206,10 +206,12 @@ func AdminApproveAgentApplication(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Logo URL exceeds the maximum allowed length"))
 		return
 	}
-	if err := validateSafeLogoURL(req.LogoURL); err != nil {
-		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Logo URL must be a valid HTTPS URL"))
+	cleanLogo, err := service.ValidateAgentHTTPSURL(req.LogoURL, "Logo URL must be a valid HTTPS URL")
+	if err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, err)
 		return
 	}
+	req.LogoURL = cleanLogo
 	sanitizedFooter, err := service.SanitizeAgentFooterHTML(req.FooterHTML)
 	if err != nil {
 		common.ApiErrorStatus(c, http.StatusBadRequest, err)

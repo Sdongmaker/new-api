@@ -966,4 +966,6 @@ export const STATIC_I18N_KEYS = [
   'Logo URL exceeds the maximum allowed length',
   'Default sub-user group exceeds the maximum allowed length',
   'Default sub-user group must be included in allowed groups',
+  // FORK-MOUNT: agent portal branding
+  'OpenAI-compatible API endpoint',
 ] as const

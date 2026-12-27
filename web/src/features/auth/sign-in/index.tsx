@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { Link, useSearch } from '@tanstack/react-router'
 import { useTranslation } from 'react-i18next'
 
+import { AgentAuthBrandingBanner } from '@/features/agent/components/agent-auth-branding-banner' // FORK-MOUNT: agent
 import { useStatus } from '@/hooks/use-status'
 
 import { AuthLayout } from '../auth-layout'
@@ -33,6 +34,8 @@ export function SignIn() {
   return (
     <AuthLayout>
       <div className='w-full space-y-8'>
+        {/* FORK-MOUNT: agent */}
+        <AgentAuthBrandingBanner />
         <div className='space-y-2'>
           <h2 className='text-center text-2xl font-semibold tracking-tight sm:text-left'>
             {t('Sign in')}

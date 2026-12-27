@@ -146,39 +146,45 @@ func ApplyAgentStatusOverrides(c *gin.Context, data gin.H) {
 	snap := domainCtx.Snapshot
 	if snap.BrandName != "" {
 		data["system_name"] = snap.BrandName
+	} else if snap.Name != "" {
+		data["system_name"] = snap.Name
 	}
-	if snap.LogoURL != "" {
-		data["logo"] = snap.LogoURL
-	}
+	// Always override logo so an empty agent logo falls back to DEFAULT_LOGO on the frontend
+	// rather than leaking the primary platform's custom logo URL.
+	data["logo"] = snap.LogoURL
 	safeFooter := ""
 	if snap.FooterHTML != "" {
 		if sanitized, err := SanitizeAgentFooterHTML(snap.FooterHTML); err == nil {
 			safeFooter = sanitized
 		}
-		data["footer_html"] = safeFooter
 	}
-	data["server_address"] = "https://" + snap.Prefix + "." + agent_setting.RootDomain()
+	subdomainURL := "https://" + snap.Prefix + "." + agent_setting.RootDomain()
+	data["server_address"] = subdomainURL
 	regEnabled, _ := data["register_enabled"].(bool)
 	data["register_enabled"] = regEnabled && snap.AllowSelfRegister
-	// Disable third-party OAuth and Passkey on agent subdomains to prevent cross-domain bypass.
+	// Disable third-party OAuth, Passkey, and companion primary metadata on agent subdomains.
 	data["github_oauth"] = false
+	data["github_client_id"] = ""
 	data["discord_oauth"] = false
+	data["discord_client_id"] = ""
 	data["linuxdo_oauth"] = false
+	data["linuxdo_client_id"] = ""
 	data["telegram_oauth"] = false
+	data["telegram_oauth_configured"] = false
+	data["telegram_bot_name"] = ""
 	data["wechat_login"] = false
 	data["oidc_enabled"] = false
+	data["oidc_client_id"] = ""
+	data["oidc_authorization_endpoint"] = ""
+	data["oidc_display_name"] = ""
 	data["passkey_login"] = false
+	data["passkey_display_name"] = ""
+	data["passkey_rp_id"] = ""
+	data["passkey_rp_ids"] = []string{}
 	data["checkin_enabled"] = false
+	data["demo_site_enabled"] = false
 	delete(data, "custom_oauth_providers")
-	data["agent_site"] = gin.H{
-		"prefix":                     snap.Prefix,
-		"brand_name":                 snap.BrandName,
-		"logo_url":                   snap.LogoURL,
-		"footer_html":                safeFooter,
-		"contact_info":               snap.ContactInfo,
-		"allow_self_register":        snap.AllowSelfRegister,
-		"enforce_api_host_isolation": snap.EnforceAPIHostIsolation,
-	}
+	applyAgentPortalStatusOverrides(c, data, snap, subdomainURL, safeFooter)
 }
 
 // ResolveEmailBrandAndBaseURL resolves the display brand name and base URL for

@@ -35,6 +35,89 @@ export interface SelfAgentInfo {
   enforce_api_host_isolation?: boolean
 }
 
+export type AgentPortalColorMode = 'system' | 'light' | 'dark'
+export type AgentPortalHomeMode =
+  | 'default_branded'
+  | 'structured'
+  | 'redirect_login'
+export type AgentPortalSidebarPreset = 'standard' | 'image_focus' | 'minimal'
+export type AgentPortalOptionalSidebarModule =
+  | 'playground'
+  | 'chat'
+  | 'audit'
+  | 'midjourney'
+  | 'task'
+export type AgentPortalScenario = 'general' | 'image' | 'chat'
+
+export interface AgentPortalThemeConfig {
+  preset: string
+  primary_color: string
+  default_color_mode: AgentPortalColorMode
+  radius: string
+}
+
+export interface AgentPortalBrandingConfig {
+  favicon_url: string
+  site_title_suffix: string
+  login_headline: string
+  login_subtitle: string
+  docs_url: string
+}
+
+export interface AgentPortalHighlight {
+  title: string
+  description: string
+}
+
+export interface AgentPortalPublicContentConfig {
+  home_mode: AgentPortalHomeMode
+  hero_badge: string
+  hero_title: string
+  hero_subtitle: string
+  highlights: AgentPortalHighlight[]
+}
+
+export interface AgentPortalContentConfig
+  extends AgentPortalPublicContentConfig {
+  notice_markdown: string
+  about_text: string
+}
+
+export interface AgentPortalNavConfig {
+  show_home?: boolean
+  show_pricing?: boolean
+  show_rankings?: boolean
+  show_docs?: boolean
+  show_about?: boolean
+  sidebar_preset: AgentPortalSidebarPreset
+  hidden_sidebar_modules: AgentPortalOptionalSidebarModule[]
+}
+
+export interface AgentPortalAPIGuideConfig {
+  preferred_scenario: AgentPortalScenario
+  endpoint_label: string
+  endpoint_description: string
+  recommended_model: string
+}
+
+export interface AgentPublicPortalConfig {
+  version: number
+  theme: AgentPortalThemeConfig
+  branding: AgentPortalBrandingConfig
+  content: AgentPortalPublicContentConfig
+  navigation: AgentPortalNavConfig
+  api_guide: AgentPortalAPIGuideConfig
+}
+
+export interface AgentPortalConfig {
+  version: number
+  theme: AgentPortalThemeConfig
+  branding: AgentPortalBrandingConfig
+  content: AgentPortalContentConfig
+  navigation: AgentPortalNavConfig
+  api_guide: AgentPortalAPIGuideConfig
+}
+
 export interface AgentSiteInfo {
   prefix: string
   brand_name: string
@@ -43,6 +126,7 @@ export interface AgentSiteInfo {
   contact_info: string
   allow_self_register: boolean
   enforce_api_host_isolation: boolean
+  portal_config?: AgentPublicPortalConfig
 }
 
 export interface AgentPageResponse<T> {
@@ -63,6 +147,7 @@ export interface AgentRecord {
   logo_url: string
   footer_html: string
   contact_info: string
+  portal_config?: AgentPortalConfig
   default_wholesale_ratio: string
   allowed_models: string[] | null
   allowed_groups: string[] | null
@@ -108,6 +193,7 @@ export interface AdminCreateAgentPayload {
   register_welcome_quota?: number
   max_sub_users?: number
   remark?: string
+  reset_portal_config?: boolean
 }
 
 export interface AdminUpdateAgentPayload {
@@ -128,6 +214,7 @@ export interface AdminUpdateAgentPayload {
   register_welcome_quota?: number
   max_sub_users?: number
   remark?: string
+  reset_portal_config?: boolean
 }
 
 export interface AdminFundAgentPayload {
@@ -455,6 +542,7 @@ export interface AgentSiteConfig {
   default_template_id: number
   register_welcome_quota: number
   enforce_api_host_isolation: number
+  portal_config?: AgentPortalConfig
 }
 
 export interface AgentUpdateSiteConfigPayload {
@@ -466,6 +554,8 @@ export interface AgentUpdateSiteConfigPayload {
   default_template_id?: number
   register_welcome_quota?: number
   enforce_api_host_isolation?: number
+  portal_config?: AgentPortalConfig
+  reset_portal_config?: boolean
 }
 
 export interface PlatformPricingModelOption {

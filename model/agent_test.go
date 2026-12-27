@@ -1,10 +1,15 @@
 package model
 
 import (
+	"context"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/agent_setting"
@@ -12,7 +17,9 @@ import (
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 func setupAgentTestDB(t *testing.T) *gorm.DB {
@@ -301,4 +308,169 @@ func TestAgentCreationGuardsSubsetWhitelistAndDisableRevokesSessions(t *testing.
 	var activeSessions int64
 	require.NoError(t, db.Model(&UserSession{}).Where("user_id IN ? AND status = ?", []int{agentUser.Id, goodSub.Id}, UserSessionStatusActive).Count(&activeSessions).Error)
 	assert.Equal(t, int64(0), activeSessions, "disabling agent must revoke both agent and sub-user active sessions")
+}
+
+func TestPortalConfigJSONScanValueAndLegacyMigration(t *testing.T) {
+	// Value() must always return string (never []byte) for PostgreSQL simple protocol compatibility.
+	var empty PortalConfigJSON
+	val, err := empty.Value()
+	require.NoError(t, err)
+	valStr, ok := val.(string)
+	require.True(t, ok, "PortalConfigJSON.Value must return string, got %T", val)
+	assert.Contains(t, valStr, `"home_mode":"default_branded"`)
+
+	// Scan() handles nil, empty string, []byte, and string payloads.
+	scanCases := []struct {
+		name       string
+		input      any
+		wantPreset string
+		wantHome   string
+		wantShowRk bool
+	}{
+		{"nil", nil, "default", "default_branded", false},
+		{"empty_string", "", "default", "default_branded", false},
+		{"whitespace_bytes", []byte("   "), "default", "default_branded", false},
+		{
+			"partial_string",
+			`{"theme":{"preset":"rose-garden"},"navigation":{"show_rankings":true}}`,
+			"rose-garden",
+			"default_branded",
+			true,
+		},
+		{
+			"full_bytes",
+			[]byte(`{"version":1,"theme":{"preset":"lavender-dream","primary_color":"#7c3aed","default_color_mode":"dark","radius":"lg"},"content":{"home_mode":"structured"},"navigation":{"show_home":false,"show_rankings":false,"sidebar_preset":"image_focus","hidden_sidebar_modules":["chat"]}}`),
+			"lavender-dream",
+			"structured",
+			false,
+		},
+	}
+	for _, tc := range scanCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var p PortalConfigJSON
+			require.NoError(t, p.Scan(tc.input))
+			cfg := AgentPortalConfig(p)
+			assert.Equal(t, AgentPortalConfigVersion, cfg.Version)
+			assert.Equal(t, tc.wantPreset, cfg.Theme.Preset)
+			assert.Equal(t, tc.wantHome, cfg.Content.HomeMode)
+			assert.Equal(t, tc.wantShowRk, cfg.Navigation.EffectiveShowRankings())
+		})
+	}
+
+	// Simulate upgrading a legacy agents table created by the previous release (without portal_config),
+	// then run AutoMigrate twice and verify idempotency (alters_on_pass2 == 0) and existing row compatibility.
+	type legacyAgent struct {
+		ID                      int64          `gorm:"primaryKey"`
+		UserID                  int            `gorm:"not null;uniqueIndex:uk_agents_user_id"`
+		Code                    string         `gorm:"type:varchar(32);not null;uniqueIndex:uk_agents_code"`
+		Name                    string         `gorm:"type:varchar(64);not null"`
+		Status                  int            `gorm:"not null;default:1;index:idx_agents_status"`
+		SubdomainPrefix         string         `gorm:"type:varchar(32);not null;uniqueIndex:uk_agents_subdomain_prefix"`
+		BrandName               string         `gorm:"type:varchar(64);not null;default:''"`
+		LogoURL                 string         `gorm:"type:varchar(512);not null;default:''"`
+		FooterHTML              string         `gorm:"type:text"`
+		ContactInfo             string         `gorm:"type:varchar(255);not null;default:''"`
+		DefaultWholesaleRatio   DecimalString  `gorm:"type:decimal(18,6);not null;default:1.000000"`
+		AllowedModels           StringListJSON `gorm:"type:text"`
+		AllowedGroups           StringListJSON `gorm:"type:text"`
+		DefaultSubUserGroup     string         `gorm:"type:varchar(64);not null;default:'default'"`
+		DefaultTemplateID       int64          `gorm:"not null;default:0"`
+		AllowSelfRegister       int            `gorm:"not null;default:1"`
+		EnforceAPIHostIsolation int            `gorm:"not null;default:0"`
+		RegisterWelcomeQuota    int64          `gorm:"type:bigint;not null;default:0"`
+		MaxSubUsers             int            `gorm:"not null;default:500"`
+		InitialWalletQuota      int64          `gorm:"type:bigint;not null;default:0"`
+		InitialUsedQuota        int64          `gorm:"type:bigint;not null;default:0"`
+		Remark                  string         `gorm:"type:varchar(255);not null;default:''"`
+		CreatedAt               int64          `gorm:"type:bigint;not null;index"`
+		UpdatedAt               int64          `gorm:"type:bigint;not null"`
+	}
+
+	verifyUpgrade := func(t *testing.T, dialector gorm.Dialector) {
+		t.Helper()
+		var alterCount atomic.Int32
+		countingLogger := &alterCountingLogger{alters: &alterCount}
+		db, err := gorm.Open(dialector, &gorm.Config{Logger: countingLogger})
+		require.NoError(t, err)
+		sqlDB, err := db.DB()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = sqlDB.Close() })
+
+		require.NoError(t, db.Table("agents").AutoMigrate(&legacyAgent{}))
+		assert.False(t, db.Migrator().HasColumn(&Agent{}, "portal_config"))
+		require.NoError(t, db.Table("agents").Create(&legacyAgent{
+			UserID:                101,
+			Code:                  "AG-10001",
+			Name:                  "Legacy Agent",
+			Status:                AgentStatusActive,
+			SubdomainPrefix:       "legacy",
+			BrandName:             "Legacy Brand",
+			DefaultWholesaleRatio: "1.000000",
+			DefaultSubUserGroup:   "default",
+			AllowSelfRegister:     1,
+			MaxSubUsers:           500,
+			CreatedAt:             1700000000,
+			UpdatedAt:             1700000000,
+		}).Error)
+
+		// Pass 1: upgrades legacy table by adding portal_config.
+		require.NoError(t, db.AutoMigrate(&Agent{}))
+		assert.True(t, db.Migrator().HasColumn(&Agent{}, "portal_config"))
+
+		// Pass 2: must be completely idempotent (0 ALTER TABLE statements).
+		alterCount.Store(0)
+		require.NoError(t, db.AutoMigrate(&Agent{}))
+		assert.Equal(t, int32(0), alterCount.Load(), "second AutoMigrate pass must issue 0 ALTER TABLE statements")
+
+		// Legacy row with NULL portal_config scans cleanly to defaults.
+		var loaded Agent
+		require.NoError(t, db.Where("subdomain_prefix = ?", "legacy").First(&loaded).Error)
+		cfg := AgentPortalConfig(loaded.PortalConfig).WithDefaults()
+		assert.Equal(t, "default", cfg.Theme.Preset)
+		assert.Equal(t, "default_branded", cfg.Content.HomeMode)
+		assert.True(t, cfg.Navigation.EffectiveShowHome())
+		assert.False(t, cfg.Navigation.EffectiveShowRankings())
+
+		// Round-trip write and read back non-default portal_config.
+		updated := DefaultAgentPortalConfig()
+		updated.Theme.Preset = "rose-garden"
+		updated.Theme.PrimaryColor = "#e11d48"
+		updated.Content.HomeMode = "structured"
+		require.NoError(t, db.Model(&Agent{}).Where("id = ?", loaded.ID).Update("portal_config", PortalConfigJSON(updated)).Error)
+
+		var reloaded Agent
+		require.NoError(t, db.Where("id = ?", loaded.ID).First(&reloaded).Error)
+		assert.Equal(t, "rose-garden", AgentPortalConfig(reloaded.PortalConfig).Theme.Preset)
+		assert.Equal(t, "#e11d48", AgentPortalConfig(reloaded.PortalConfig).Theme.PrimaryColor)
+		assert.Equal(t, "structured", AgentPortalConfig(reloaded.PortalConfig).Content.HomeMode)
+	}
+
+	t.Run("sqlite_file_upgrade", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "agents_upgrade.db")
+		verifyUpgrade(t, sqlite.Open(dbPath))
+	})
+
+	if pgDSN := strings.TrimSpace(os.Getenv("TEST_POSTGRES_DSN")); pgDSN != "" {
+		t.Run("postgres_simple_protocol_upgrade", func(t *testing.T) {
+			verifyUpgrade(t, postgres.New(postgres.Config{
+				DSN:                  pgDSN,
+				PreferSimpleProtocol: true,
+			}))
+		})
+	}
+}
+
+type alterCountingLogger struct {
+	alters *atomic.Int32
+}
+
+func (l *alterCountingLogger) LogMode(logger.LogLevel) logger.Interface { return l }
+func (l *alterCountingLogger) Info(context.Context, string, ...any)     {}
+func (l *alterCountingLogger) Warn(context.Context, string, ...any)     {}
+func (l *alterCountingLogger) Error(context.Context, string, ...any)    {}
+func (l *alterCountingLogger) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
+	sql, _ := fc()
+	if strings.Contains(strings.ToUpper(sql), "ALTER TABLE") {
+		l.alters.Add(1)
+	}
 }

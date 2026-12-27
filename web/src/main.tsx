@@ -21,6 +21,11 @@ import { RouterProvider, createRouter } from '@tanstack/react-router'
 import { StrictMode } from 'react'
 import ReactDOM from 'react-dom/client'
 
+import {
+  resolvePortalDocumentTitle,
+  resolvePortalFavicon,
+} from '@/features/agent/lib/portal-theme' // FORK-MOUNT: agent
+import type { AgentSiteInfo } from '@/features/agent/types' // FORK-MOUNT: agent
 import { installBuildMetadata } from '@/lib/build-metadata'
 import { applyFaviconToDom } from '@/lib/dom-utils'
 import '@/lib/dayjs'
@@ -80,8 +85,22 @@ if (!rootElement) {
     }
     // Cache-first
     const cached = readCachedStatus()
-    if (cached?.system_name) apply(cached.system_name as string)
-    if (cached?.logo) applyFaviconToDom(cached.logo as string)
+    if (cached?.system_name || cached?.agent_site) {
+      apply(
+        resolvePortalDocumentTitle(
+          cached.system_name as string | undefined,
+          cached.agent_site as AgentSiteInfo | undefined
+        )
+      )
+    }
+    if (cached?.logo || cached?.agent_site) {
+      applyFaviconToDom(
+        resolvePortalFavicon(
+          cached.logo as string | undefined,
+          cached.agent_site as AgentSiteInfo | undefined
+        )
+      )
+    }
 
     // Background refresh through the shared cache. This primes ['status']
     // before React mounts, so the root guard and every status consumer reuse
@@ -90,8 +109,22 @@ if (!rootElement) {
     queryClient
       .ensureQueryData(statusQueryOptions)
       .then((s) => {
-        if (s?.system_name) apply(s.system_name as string)
-        if (s?.logo) applyFaviconToDom(s.logo as string)
+        if (s?.system_name || s?.agent_site) {
+          apply(
+            resolvePortalDocumentTitle(
+              s.system_name as string | undefined,
+              s.agent_site as AgentSiteInfo | undefined
+            )
+          )
+        }
+        if (s?.logo || s?.agent_site) {
+          applyFaviconToDom(
+            resolvePortalFavicon(
+              s.logo as string | undefined,
+              s.agent_site as AgentSiteInfo | undefined
+            )
+          )
+        }
       })
       .catch(() => {
         /* empty */

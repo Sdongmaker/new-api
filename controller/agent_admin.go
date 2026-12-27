@@ -3,7 +3,6 @@ package controller
 import (
 	"errors"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 
@@ -55,6 +54,7 @@ type adminUpdateAgentRequest struct {
 	RegisterWelcomeQuota    *int64    `json:"register_welcome_quota"`
 	MaxSubUsers             *int      `json:"max_sub_users"`
 	Remark                  *string   `json:"remark"`
+	ResetPortalConfig       *bool     `json:"reset_portal_config"`
 }
 
 type adminFundAgentRequest struct {
@@ -72,21 +72,6 @@ type adminAgentSummary struct {
 	PendingProfitQuota int64  `json:"pending_profit_quota"`
 	SettledProfitQuota int64  `json:"settled_profit_quota"`
 	SubdomainURL       string `json:"subdomain_url"`
-}
-
-func validateSafeLogoURL(raw string) error {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil
-	}
-	if len(raw) > 512 {
-		return errors.New("logo_url exceeds maximum length")
-	}
-	u, err := url.Parse(raw)
-	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
-		return errors.New("logo_url must be a valid https URL")
-	}
-	return nil
 }
 
 func buildAdminAgentSummary(agent *model.Agent) adminAgentSummary {
@@ -164,10 +149,12 @@ func AdminCreateAgent(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	if err := validateSafeLogoURL(req.LogoURL); err != nil {
-		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Logo URL must be a valid HTTPS URL"))
+	cleanLogo, err := service.ValidateAgentHTTPSURL(req.LogoURL, "Logo URL must be a valid HTTPS URL")
+	if err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, err)
 		return
 	}
+	req.LogoURL = cleanLogo
 	// P0-8: sanitize footer_html and validate brand_name / contact_info lengths & control chars.
 	sanitizedFooter, err := service.SanitizeAgentFooterHTML(req.FooterHTML)
 	if err != nil {
@@ -263,10 +250,12 @@ func AdminUpdateAgent(c *gin.Context) {
 		return
 	}
 	if req.LogoURL != nil {
-		if err := validateSafeLogoURL(*req.LogoURL); err != nil {
-			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Logo URL must be a valid HTTPS URL"))
+		cleanLogo, err := service.ValidateAgentHTTPSURL(*req.LogoURL, "Logo URL must be a valid HTTPS URL")
+		if err != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, err)
 			return
 		}
+		req.LogoURL = &cleanLogo
 	}
 	if req.FooterHTML != nil {
 		sanitizedFooter, err := service.SanitizeAgentFooterHTML(*req.FooterHTML)
@@ -301,6 +290,11 @@ func AdminUpdateAgent(c *gin.Context) {
 		}
 		ratioPtr = &parsed
 	}
+	var portalConfigPtr *model.AgentPortalConfig
+	if req.ResetPortalConfig != nil && *req.ResetPortalConfig {
+		def := model.DefaultAgentPortalConfig()
+		portalConfigPtr = &def
+	}
 	before, after, err := model.UpdateAgentTx(agentID, model.UpdateAgentParams{
 		Name:                    req.Name,
 		Status:                  req.Status,
@@ -309,6 +303,7 @@ func AdminUpdateAgent(c *gin.Context) {
 		LogoURL:                 req.LogoURL,
 		FooterHTML:              req.FooterHTML,
 		ContactInfo:             req.ContactInfo,
+		PortalConfig:            portalConfigPtr,
 		DefaultWholesaleRatio:   ratioPtr,
 		AllowedModels:           req.AllowedModels,
 		AllowedGroups:           req.AllowedGroups,

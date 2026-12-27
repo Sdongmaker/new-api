@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/service" // FORK-MOUNT: agent
 	"github.com/gin-gonic/gin"
 )
 
@@ -14,7 +15,7 @@ type headerNavAccess struct {
 	RequireAuth bool
 }
 
-func getHeaderNavAccess(module string) headerNavAccess {
+func getHeaderNavAccess(c *gin.Context, module string) headerNavAccess {
 	fallback := headerNavAccess{
 		Enabled:     true,
 		RequireAuth: false,
@@ -24,16 +25,19 @@ func getHeaderNavAccess(module string) headerNavAccess {
 	raw := common.OptionMap["HeaderNavModules"]
 	common.OptionMapRWMutex.RUnlock()
 
-	if strings.TrimSpace(raw) == "" {
-		return fallback
+	access := fallback
+	if strings.TrimSpace(raw) != "" {
+		var parsed map[string]any
+		if err := common.Unmarshal([]byte(raw), &parsed); err == nil {
+			access = parseHeaderNavAccess(parsed[module], fallback)
+		}
 	}
 
-	var parsed map[string]any
-	if err := common.Unmarshal([]byte(raw), &parsed); err != nil {
-		return fallback
+	// FORK-MOUNT: agent — enforce monotonic intersection on active agent subdomains
+	if access.Enabled && !service.IsAgentHeaderNavModuleEnabled(c, module) {
+		access.Enabled = false
 	}
-
-	return parseHeaderNavAccess(parsed[module], fallback)
+	return access
 }
 
 func parseHeaderNavAccess(raw any, fallback headerNavAccess) headerNavAccess {
@@ -103,7 +107,7 @@ func parseHeaderNavBool(value any, fallback bool) bool {
 
 func HeaderNavModuleAuth(module string) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		access := getHeaderNavAccess(module)
+		access := getHeaderNavAccess(c, module)
 		if !access.Enabled {
 			// Keep root pricing management available without reopening the public model square.
 			if module == "pricing" && c.GetHeader("Authorization") != "" {
@@ -129,7 +133,7 @@ func HeaderNavModuleAuth(module string) gin.HandlerFunc {
 
 func HeaderNavModulePublicOrUserAuth(module string) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		access := getHeaderNavAccess(module)
+		access := getHeaderNavAccess(c, module)
 		if !access.Enabled || access.RequireAuth {
 			UserAuth()(c)
 			return

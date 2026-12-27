@@ -182,6 +182,11 @@ func GetStatus(c *gin.Context) {
 }
 
 func GetNotice(c *gin.Context) {
+	// FORK-MOUNT: agent
+	if notice, ok := service.ResolveAgentNotice(c); ok {
+		serveAgentRevalidatedJSON(c, notice)
+		return
+	}
 	common.OptionMapRWMutex.RLock()
 	notice := common.OptionMap["Notice"]
 	common.OptionMapRWMutex.RUnlock()
@@ -189,6 +194,11 @@ func GetNotice(c *gin.Context) {
 }
 
 func GetAbout(c *gin.Context) {
+	// FORK-MOUNT: agent
+	if about, ok := service.ResolveAgentAbout(c); ok {
+		serveAgentRevalidatedJSON(c, about)
+		return
+	}
 	common.OptionMapRWMutex.RLock()
 	about := common.OptionMap["About"]
 	common.OptionMapRWMutex.RUnlock()
@@ -196,10 +206,20 @@ func GetAbout(c *gin.Context) {
 }
 
 func GetUserAgreement(c *gin.Context) {
+	// FORK-MOUNT: agent
+	if service.IsAgentSubdomainRequest(c) {
+		serveAgentRevalidatedJSON(c, "")
+		return
+	}
 	serveRevalidatedJSON(c, system_setting.GetLegalSettings().UserAgreement)
 }
 
 func GetPrivacyPolicy(c *gin.Context) {
+	// FORK-MOUNT: agent
+	if service.IsAgentSubdomainRequest(c) {
+		serveAgentRevalidatedJSON(c, "")
+		return
+	}
 	serveRevalidatedJSON(c, system_setting.GetLegalSettings().PrivacyPolicy)
 }
 
@@ -215,6 +235,11 @@ func GetMidjourney(c *gin.Context) {
 }
 
 func GetHomePageContent(c *gin.Context) {
+	// FORK-MOUNT: agent
+	if homePageContent, ok := service.ResolveAgentHomePageContent(c); ok {
+		serveAgentRevalidatedJSON(c, homePageContent)
+		return
+	}
 	common.OptionMapRWMutex.RLock()
 	homePageContent := common.OptionMap["HomePageContent"]
 	common.OptionMapRWMutex.RUnlock()
