@@ -36,16 +36,23 @@ func AgentAuth(allowSuspendedRead bool) gin.HandlerFunc {
 			abortWithWebMessage(c, http.StatusInternalServerError, "AGENT_LOOKUP_FAILED", common.NewMessage("Database error, please contact the administrator"))
 			return
 		}
-		if agent.Status == model.AgentStatusDisabled {
+		chain, chainErr := model.GetAgentAncestorChain(model.DB, agent.ID)
+		if chainErr != nil {
+			abortWithWebMessage(c, http.StatusInternalServerError, "AGENT_LOOKUP_FAILED", common.NewMessage("Database error, please contact the administrator"))
+			return
+		}
+		effStatus := service.ResolveEffectiveAgentStatus(chain)
+		if effStatus == model.AgentStatusDisabled {
 			abortWithWebMessage(c, http.StatusForbidden, "AGENT_DISABLED", common.NewMessage("Agent account has been disabled"))
 			return
 		}
-		if agent.Status == model.AgentStatusSuspended && !allowSuspendedRead {
+		if effStatus == model.AgentStatusSuspended && !allowSuspendedRead {
 			abortWithWebMessage(c, http.StatusForbidden, "AGENT_SUSPENDED", common.NewMessage("Agent account is suspended"))
 			return
 		}
 		c.Set(agentContextKey, agent)
 		c.Set("agent_id", agent.ID)
+		c.Set("agent_effective_status", effStatus)
 		c.Next()
 	}
 }
@@ -121,14 +128,29 @@ func AllowAgentOrSubUserOnlineTopUp() gin.HandlerFunc {
 			return
 		}
 		if agent != nil {
-			if agent.Status != model.AgentStatusActive {
+			chain, chainErr := model.GetAgentAncestorChain(model.DB, agent.ID)
+			if chainErr != nil {
+				abortWithWebMessage(c, http.StatusServiceUnavailable, "AGENT_LOOKUP_FAILED", common.NewMessage("Database error, please contact the administrator"))
+				return
+			}
+			effStatus := service.ResolveEffectiveAgentStatus(chain)
+			if effStatus != model.AgentStatusActive {
 				abortWithWebMessage(c, http.StatusForbidden, "AGENT_ONLINE_TOPUP_DISABLED", common.NewMessage("Online top-up is not available for inactive agent accounts."))
+				return
+			}
+			if !agent.AllowsSelfOnlineTopUp() {
+				abortWithWebMessage(c, http.StatusForbidden, "AGENT_ONLINE_TOPUP_DISABLED", common.NewMessage("Online self top-up is not enabled for this agent account."))
 				return
 			}
 			domainCtx := service.GetAgentDomainContext(c)
 			onPrimary := domainCtx != nil && domainCtx.Kind == service.DomainKindPrimary
 			onOwnSubdomain := domainCtx != nil && domainCtx.Kind == service.DomainKindAgent && domainCtx.AgentID == agent.ID
-			if !onPrimary && !onOwnSubdomain {
+			if agent.EffectiveLevel() == 1 {
+				if !onPrimary && !onOwnSubdomain {
+					abortWithWebMessage(c, http.StatusForbidden, "AGENT_ONLINE_TOPUP_DISABLED", common.NewMessage("Online top-up is not allowed on this domain."))
+					return
+				}
+			} else if !onOwnSubdomain {
 				abortWithWebMessage(c, http.StatusForbidden, "AGENT_ONLINE_TOPUP_DISABLED", common.NewMessage("Online top-up is not allowed on this domain."))
 				return
 			}
@@ -136,7 +158,7 @@ func AllowAgentOrSubUserOnlineTopUp() gin.HandlerFunc {
 			return
 		}
 
-		// 2. Agent sub-user online top-up
+		// 2. Agent sub-user online top-up (requires full ancestor chain Active AND AllowSubOnlineTopUp)
 		sub, err := model.GetAgentSubUserByUserID(userID)
 		if err != nil && !errors.Is(err, model.ErrAgentSubUserNotFound) {
 			abortWithWebMessage(c, http.StatusServiceUnavailable, "AGENT_LOOKUP_FAILED", common.NewMessage("Database error, please contact the administrator"))
@@ -152,18 +174,24 @@ func AllowAgentOrSubUserOnlineTopUp() gin.HandlerFunc {
 				abortWithWebMessage(c, http.StatusForbidden, "AGENT_ONLINE_TOPUP_DISABLED", common.NewMessage("Online top-up is not enabled for this account. Please contact your agent."))
 				return
 			}
-			ownerAgent, ownerErr := model.GetAgentByID(sub.AgentID)
-			if ownerErr != nil {
-				if errors.Is(ownerErr, model.ErrAgentNotFound) {
+			chain, chainErr := model.GetAgentAncestorChain(model.DB, sub.AgentID)
+			if chainErr != nil {
+				if errors.Is(chainErr, model.ErrAgentNotFound) {
 					abortWithWebMessage(c, http.StatusForbidden, "AGENT_ONLINE_TOPUP_DISABLED", common.NewMessage("Online top-up is not enabled for this account. Please contact your agent."))
 					return
 				}
 				abortWithWebMessage(c, http.StatusServiceUnavailable, "AGENT_LOOKUP_FAILED", common.NewMessage("Database error, please contact the administrator"))
 				return
 			}
-			if ownerAgent.Status != model.AgentStatusActive || !ownerAgent.AllowsSubOnlineTopUp() {
+			if service.ResolveEffectiveAgentStatus(chain) != model.AgentStatusActive {
 				abortWithWebMessage(c, http.StatusForbidden, "AGENT_ONLINE_TOPUP_DISABLED", common.NewMessage("Online top-up is not enabled for this account. Please contact your agent."))
 				return
+			}
+			for _, a := range chain {
+				if a == nil || !a.AllowsSubOnlineTopUp() {
+					abortWithWebMessage(c, http.StatusForbidden, "AGENT_ONLINE_TOPUP_DISABLED", common.NewMessage("Online top-up is not enabled for this account. Please contact your agent."))
+					return
+				}
 			}
 			c.Next()
 			return

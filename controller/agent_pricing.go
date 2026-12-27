@@ -111,30 +111,40 @@ func AdminUpdateAgentWholesaleRules(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
+	var ratioPtr *decimal.Decimal
 	if req.DefaultWholesaleRatio != nil {
 		parsed, err := decimal.NewFromString(strings.TrimSpace(*req.DefaultWholesaleRatio))
 		if err != nil {
 			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid wholesale ratio"))
 			return
 		}
-		if _, _, err := model.UpdateAgentTx(agentID, model.UpdateAgentParams{DefaultWholesaleRatio: &parsed}); err != nil {
+		minRatio := decimal.RequireFromString("0.000001")
+		maxRatio := decimal.NewFromInt(100)
+		if parsed.LessThan(minRatio) || parsed.GreaterThan(maxRatio) {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Wholesale ratio must be between 0.000001 and 100"))
+			return
+		}
+		ratioPtr = &parsed
+	}
+
+	normalized, _, err := service.ValidateAndNormalizePriceRules(model.AgentPriceScopeWholesale, agentID, 0, toModelPriceRules(req.Rules))
+	if err != nil {
+		writeAgentPricingError(c, err)
+		return
+	}
+	if ratioPtr != nil {
+		if _, _, err := model.UpdateAgentTx(agentID, model.UpdateAgentParams{DefaultWholesaleRatio: ratioPtr}); err != nil {
 			writeAgentModelError(c, err)
 			return
 		}
 		_ = service.InvalidateAgentDomainCache(c.Request.Context())
-		_ = service.InvalidateAgentPricingCache(c.Request.Context())
-	}
-
-	normalized, warnings, err := service.ValidateAndNormalizePriceRules(model.AgentPriceScopeWholesale, agentID, 0, toModelPriceRules(req.Rules))
-	if err != nil {
-		writeAgentPricingError(c, err)
-		return
 	}
 	if err := model.ReplaceAgentPriceRulesTx(model.AgentPriceScopeWholesale, agentID, 0, normalized, c.GetInt("id")); err != nil {
 		writeAgentModelError(c, err)
 		return
 	}
 	_ = service.InvalidateAgentPricingCache(c.Request.Context())
+	warnings, _ := service.DetectDownstreamInversions(agentID, nil, nil)
 	model.RecordAgentAuditLog(c, model.RecordAgentAuditParams{
 		AgentID:       agentID,
 		ActorUserID:   c.GetInt("id"),
@@ -157,7 +167,22 @@ func AgentGetPricingCatalog(c *gin.Context) {
 		common.ApiErrorT(c, "Unauthorized")
 		return
 	}
+	chain, err := model.GetAgentAncestorChain(model.DB, agent.ID)
+	if err != nil || len(chain) == 0 {
+		chain = []*model.Agent{agent}
+	}
+	effModels, modelRestricted, _, _ := model.ResolveEffectiveAgentWhitelist(chain)
+	effDefaultWholesale := model.ResolveEffectiveDefaultWholesaleRatio(chain)
+
+	invertedModels := make(map[string]bool)
+	if warnings, warnErr := service.DetectDownstreamInversions(agent.ID, nil, nil); warnErr == nil {
+		for _, w := range warnings {
+			invertedModels[w.ModelName] = true
+		}
+	}
+
 	pricing := model.GetPricing()
+	unitGroup := decimal.NewFromInt(1)
 	type catalogItem struct {
 		ModelName          string  `json:"model_name"`
 		QuotaType          int     `json:"quota_type"`
@@ -166,19 +191,24 @@ func AgentGetPricingCatalog(c *gin.Context) {
 		SupportsFixedPrice bool    `json:"supports_fixed_price"`
 		WholesaleEffRatio  string  `json:"wholesale_eff_ratio"`
 		WholesaleRuleType  string  `json:"wholesale_rule_type"`
+		CostFloorTriggered bool    `json:"cost_floor_triggered"`
 	}
 	items := make([]catalogItem, 0, len(pricing))
 	for _, p := range pricing {
-		if !service.IsModelAllowedByWhitelist(agent.AllowedModels, p.ModelName) {
+		if !service.IsModelAllowedByPolicy(effModels, modelRestricted, p.ModelName) {
 			continue
 		}
 		_, supportsFixed := service.GetPlatformFixedBasePrice(p.ModelName)
-		snap, err := service.ComputeAgentModelPricing(agent.ID, agent.DefaultTemplateID, 0, p.ModelName, 1.0)
-		wEff := string(agent.DefaultWholesaleRatio)
+		wEff := effDefaultWholesale.StringFixed(6)
 		wType := "default_wholesale_ratio"
-		if err == nil && snap != nil {
-			wEff = snap.WholesaleEffRatio.StringFixed(6)
-			wType = snap.WholesaleRuleType
+		costFloorTriggered := invertedModels[p.ModelName] || invertedModels["*"]
+		if chainSnap, snapErr := service.ResolveAgentPricingChain(chain, agent.DefaultTemplateID, 0, p.ModelName, unitGroup, false); snapErr == nil && chainSnap != nil && len(chainSnap.Hops) > 0 {
+			leafHop := chainSnap.Hops[len(chainSnap.Hops)-1]
+			wEff = leafHop.WholesaleEffRatio.StringFixed(6)
+			wType = leafHop.WholesaleRuleType
+			if leafHop.FloorApplied {
+				costFloorTriggered = true
+			}
 		}
 		items = append(items, catalogItem{
 			ModelName:          p.ModelName,
@@ -188,11 +218,13 @@ func AgentGetPricingCatalog(c *gin.Context) {
 			SupportsFixedPrice: supportsFixed,
 			WholesaleEffRatio:  wEff,
 			WholesaleRuleType:  wType,
+			CostFloorTriggered: costFloorTriggered,
 		})
 	}
 	common.ApiSuccess(c, gin.H{
-		"default_wholesale_ratio": agent.DefaultWholesaleRatio,
-		"items":                   items,
+		"default_wholesale_ratio":           agent.DefaultWholesaleRatio,
+		"effective_default_wholesale_ratio": model.FormatDecimalString(effDefaultWholesale),
+		"items":                             items,
 	})
 }
 

@@ -61,6 +61,8 @@ var (
 	ErrAgentNotDirectParent                 = errors.New("target agent is not a direct child of this agent")
 	ErrAgentWhitelistExceedsParent          = errors.New("child agent allowed models or groups must be a subset of parent whitelist")
 	ErrAgentWholesaleBelowParent            = errors.New("child wholesale ratio cannot be lower than parent wholesale ratio")
+	ErrAgentPrefixRootOnly                  = errors.New("only root administrator can modify an agent's subdomain prefix")
+	ErrAgentPlatformFundL1Only              = errors.New("platform funding is only allowed for level-1 agents")
 )
 
 // AgentValidationError represents a client input validation failure from model
@@ -711,14 +713,26 @@ func GetAgentByPrefix(prefix string) (*Agent, error) {
 }
 
 type AgentListFilter struct {
-	Status  int
-	Keyword string
+	Status        int
+	Keyword       string
+	Level         int
+	ParentAgentID int64
+	RootAgentID   int64
 }
 
 func ListAgents(filter AgentListFilter, startIdx, num int) ([]*Agent, int64, error) {
 	tx := DB.Model(&Agent{})
 	if filter.Status > 0 {
 		tx = tx.Where("status = ?", filter.Status)
+	}
+	if filter.Level > 0 {
+		tx = tx.Where("level = ?", filter.Level)
+	}
+	if filter.ParentAgentID > 0 {
+		tx = tx.Where("parent_agent_id = ?", filter.ParentAgentID)
+	}
+	if filter.RootAgentID > 0 {
+		tx = tx.Where("root_agent_id = ?", filter.RootAgentID)
 	}
 	if kw := strings.TrimSpace(filter.Keyword); kw != "" {
 		like := "%" + kw + "%"
@@ -737,11 +751,24 @@ func ListAgents(filter AgentListFilter, startIdx, num int) ([]*Agent, int64, err
 
 // AgentBatchStat aggregates per-agent dashboard stats in bulk (eliminating N+1).
 type AgentBatchStat struct {
-	Username           string
-	WalletQuota        int64
-	SubUserCount       int64
-	PendingProfitQuota int64
-	SettledProfitQuota int64
+	Username            string
+	WalletQuota         int64
+	SubUserCount        int64
+	DirectSubAgentCount int64
+	PendingProfitQuota  int64
+	SettledProfitQuota  int64
+	ParentCode          string
+	ParentName          string
+	EffectiveStatus     int
+}
+
+// AgentChildParentMetric aggregates parent-scoped metrics for each direct child
+// agent in bulk (net transferred quota for anti-cashout recall cap, plus override
+// profits earned by parentAgentID from each child subtree).
+type AgentChildParentMetric struct {
+	NetTransferredQuota   int64
+	SettledOverrideProfit int64
+	PendingOverrideProfit int64
 }
 
 func BatchGetAgentStats(agents []*Agent) map[int64]AgentBatchStat {
@@ -752,6 +779,7 @@ func BatchGetAgentStats(agents []*Agent) map[int64]AgentBatchStat {
 	agentIDs := make([]int64, 0, len(agents))
 	userIDs := make([]int, 0, len(agents))
 	agentByUserID := make(map[int]int64, len(agents))
+	ancestorIDSet := make(map[int64]struct{}, len(agents)*2)
 	for _, a := range agents {
 		if a == nil {
 			continue
@@ -759,7 +787,13 @@ func BatchGetAgentStats(agents []*Agent) map[int64]AgentBatchStat {
 		agentIDs = append(agentIDs, a.ID)
 		userIDs = append(userIDs, a.UserID)
 		agentByUserID[a.UserID] = a.ID
-		stats[a.ID] = AgentBatchStat{}
+		stats[a.ID] = AgentBatchStat{EffectiveStatus: a.Status}
+		if a.ParentAgentID > 0 {
+			ancestorIDSet[a.ParentAgentID] = struct{}{}
+		}
+		for _, ancID := range ParseAncestorPathIDs(a.AncestorPath) {
+			ancestorIDSet[ancID] = struct{}{}
+		}
 	}
 
 	var users []User
@@ -790,6 +824,78 @@ func BatchGetAgentStats(agents []*Agent) map[int64]AgentBatchStat {
 		}
 	}
 
+	var childAgentRows []struct {
+		ParentAgentID int64
+		Cnt           int64
+	}
+	if err := DB.Model(&Agent{}).
+		Select("parent_agent_id, COUNT(*) AS cnt").
+		Where("parent_agent_id IN ?", agentIDs).
+		Group("parent_agent_id").
+		Scan(&childAgentRows).Error; err == nil {
+		for _, r := range childAgentRows {
+			s := stats[r.ParentAgentID]
+			s.DirectSubAgentCount = r.Cnt
+			stats[r.ParentAgentID] = s
+		}
+	}
+
+	if len(ancestorIDSet) > 0 {
+		ancestorIDs := make([]int64, 0, len(ancestorIDSet))
+		for id := range ancestorIDSet {
+			ancestorIDs = append(ancestorIDs, id)
+		}
+		var ancRows []struct {
+			ID     int64
+			Code   string
+			Name   string
+			Status int
+		}
+		if err := DB.Model(&Agent{}).
+			Select("id, code, name, status").
+			Where("id IN ?", ancestorIDs).
+			Scan(&ancRows).Error; err == nil {
+			ancByID := make(map[int64]struct {
+				Code   string
+				Name   string
+				Status int
+			}, len(ancRows))
+			for _, r := range ancRows {
+				ancByID[r.ID] = struct {
+					Code   string
+					Name   string
+					Status int
+				}{Code: r.Code, Name: r.Name, Status: r.Status}
+			}
+			for _, a := range agents {
+				if a == nil {
+					continue
+				}
+				s := stats[a.ID]
+				if a.ParentAgentID > 0 {
+					if p, ok := ancByID[a.ParentAgentID]; ok {
+						s.ParentCode = p.Code
+						s.ParentName = p.Name
+					}
+				}
+				effStatus := a.Status
+				for _, ancID := range ParseAncestorPathIDs(a.AncestorPath) {
+					if anc, ok := ancByID[ancID]; ok {
+						if anc.Status == AgentStatusDisabled {
+							effStatus = AgentStatusDisabled
+							break
+						}
+						if anc.Status == AgentStatusSuspended && effStatus < AgentStatusSuspended {
+							effStatus = AgentStatusSuspended
+						}
+					}
+				}
+				s.EffectiveStatus = effStatus
+				stats[a.ID] = s
+			}
+		}
+	}
+
 	var profitRows []struct {
 		AgentID   int64
 		Status    string
@@ -812,6 +918,66 @@ func BatchGetAgentStats(agents []*Agent) map[int64]AgentBatchStat {
 		}
 	}
 	return stats
+}
+
+func BatchGetChildAgentParentMetrics(parentAgentID int64, children []*Agent) map[int64]AgentChildParentMetric {
+	metrics := make(map[int64]AgentChildParentMetric, len(children))
+	if parentAgentID <= 0 || len(children) == 0 || DB == nil {
+		return metrics
+	}
+	childIDs := make([]int64, 0, len(children))
+	for _, c := range children {
+		if c != nil {
+			childIDs = append(childIDs, c.ID)
+			metrics[c.ID] = AgentChildParentMetric{}
+		}
+	}
+	if len(childIDs) == 0 {
+		return metrics
+	}
+
+	var netRows []struct {
+		RelatedAgentID int64
+		NetAmount      int64
+	}
+	if err := DB.Model(&AgentLedger{}).
+		Select(
+			"related_agent_id, COALESCE(SUM(CASE WHEN type = ? THEN amount ELSE 0 END), 0) - COALESCE(SUM(CASE WHEN type = ? THEN amount ELSE 0 END), 0) AS net_amount",
+			AgentLedgerTypeTransferToSubAgent, AgentLedgerTypeRecallFromSubAgent,
+		).
+		Where("agent_id = ? AND related_agent_id IN ?", parentAgentID, childIDs).
+		Group("related_agent_id").
+		Scan(&netRows).Error; err == nil {
+		for _, r := range netRows {
+			m := metrics[r.RelatedAgentID]
+			m.NetTransferredQuota = r.NetAmount
+			metrics[r.RelatedAgentID] = m
+		}
+	}
+
+	var profitRows []struct {
+		ChildAgentID int64
+		Status       string
+		ProfitSum    int64
+	}
+	if err := DB.Model(&AgentProfitRecord{}).
+		Select("child_agent_id, status, COALESCE(SUM(profit_quota), 0) AS profit_sum").
+		Where("agent_id = ? AND is_leaf_hop = 0 AND child_agent_id IN ? AND status IN ?",
+			parentAgentID, childIDs, []string{AgentProfitStatusPending, AgentProfitStatusSettled}).
+		Group("child_agent_id, status").
+		Scan(&profitRows).Error; err == nil {
+		for _, r := range profitRows {
+			m := metrics[r.ChildAgentID]
+			switch r.Status {
+			case AgentProfitStatusSettled:
+				m.SettledOverrideProfit = r.ProfitSum
+			case AgentProfitStatusPending:
+				m.PendingOverrideProfit = r.ProfitSum
+			}
+			metrics[r.ChildAgentID] = m
+		}
+	}
+	return metrics
 }
 
 type CreateAgentParams struct {
@@ -963,7 +1129,7 @@ func createAgentEntityForUserTx(tx *gorm.DB, targetUser *User, params CreateAgen
 	if level < AgentMaxLevel {
 		if params.AllowCreateSubAgent != nil && *params.AllowCreateSubAgent != 0 {
 			allowCreateSubAgent = 1
-			if params.MaxSubAgents != nil {
+			if params.MaxSubAgents != nil && *params.MaxSubAgents > 0 {
 				maxSubAgents = *params.MaxSubAgents
 			} else {
 				maxSubAgents = DefaultMaxSubAgents
@@ -1477,6 +1643,7 @@ func UpdateAgentTxWithAffected(agentID int64, params UpdateAgentParams) (*Agent,
 			after.DisableSelfOnlineTopUp = disabled
 			updates["disable_self_online_topup"] = disabled
 		}
+		defaultedMaxSubAgents := false
 		if params.AllowCreateSubAgent != nil {
 			v := boolInt(*params.AllowCreateSubAgent != 0)
 			if before.EffectiveLevel() >= AgentMaxLevel {
@@ -1490,9 +1657,10 @@ func UpdateAgentTxWithAffected(agentID int64, params UpdateAgentParams) (*Agent,
 			} else {
 				after.AllowCreateSubAgent = v
 				updates["allow_create_sub_agent"] = v
-				if v != 0 && params.MaxSubAgents == nil && after.MaxSubAgents <= 0 {
+				if v != 0 && (params.MaxSubAgents == nil || *params.MaxSubAgents == 0) && after.MaxSubAgents <= 0 {
 					after.MaxSubAgents = DefaultMaxSubAgents
 					updates["max_sub_agents"] = DefaultMaxSubAgents
+					defaultedMaxSubAgents = true
 				}
 			}
 		}
@@ -1503,7 +1671,7 @@ func UpdateAgentTxWithAffected(agentID int64, params UpdateAgentParams) (*Agent,
 			if before.EffectiveLevel() >= AgentMaxLevel {
 				after.MaxSubAgents = 0
 				updates["max_sub_agents"] = 0
-			} else {
+			} else if !defaultedMaxSubAgents || *params.MaxSubAgents > 0 {
 				after.MaxSubAgents = *params.MaxSubAgents
 				updates["max_sub_agents"] = *params.MaxSubAgents
 			}

@@ -46,6 +46,7 @@ type AgentReconcileReport struct {
 	SettledProfitQuota     int64 `json:"settled_profit_quota"`    // total settled profit (direct + override)
 	ReversedProfitQuota    int64 `json:"reversed_profit_quota"`
 	SubUsersRetailConsumed int64 `json:"sub_users_retail_consumed"`
+	DirectSubAgentCount    int64 `json:"direct_sub_agent_count"`
 	BatchUpdateWarning     bool  `json:"batch_update_warning"`
 	ComputedAt             int64 `json:"computed_at"`
 }
@@ -190,6 +191,11 @@ func ReconcileAgent(agentID int64) (*AgentReconcileReport, error) {
 		return nil, err
 	}
 
+	var directSubAgentCount int64
+	if err := model.DB.Model(&model.Agent{}).Where("parent_agent_id = ?", agentID).Count(&directSubAgentCount).Error; err != nil {
+		return nil, err
+	}
+
 	rhsTotal := rhs1 + rhs2 + rhs3 + rhs4 + rhs5 + rhs6
 	diff := lhsTotal - rhsTotal
 
@@ -216,6 +222,7 @@ func ReconcileAgent(agentID int64) (*AgentReconcileReport, error) {
 		SettledProfitQuota:        settledProfit,
 		ReversedProfitQuota:       reversedProfit,
 		SubUsersRetailConsumed:    leafActiveAgg.RetailSum,
+		DirectSubAgentCount:       directSubAgentCount,
 		BatchUpdateWarning:        common.BatchUpdateEnabled,
 		ComputedAt:                common.GetTimestamp(),
 	}, nil
@@ -356,17 +363,22 @@ func ReconcileAgentTree(rootAgentID int64) (*AgentTreeReconcileReport, error) {
 }
 
 type AgentOverviewStats struct {
-	AgentWalletQuota    int64                 `json:"agent_wallet_quota"`
-	SubUsersWalletQuota int64                 `json:"sub_users_wallet_quota"`
-	ActiveSubUsers      int64                 `json:"active_sub_users"`
-	TotalSubUsers       int64                 `json:"total_sub_users"`
-	TodayRetailQuota    int64                 `json:"today_retail_quota"`
-	TodayProfitQuota    int64                 `json:"today_profit_quota"`
-	MonthRetailQuota    int64                 `json:"month_retail_quota"`
-	MonthProfitQuota    int64                 `json:"month_profit_quota"`
-	PendingProfitQuota  int64                 `json:"pending_profit_quota"`
-	SettledProfitQuota  int64                 `json:"settled_profit_quota"`
-	Reconcile           *AgentReconcileReport `json:"reconcile"`
+	AgentWalletQuota          int64                 `json:"agent_wallet_quota"`
+	SubUsersWalletQuota       int64                 `json:"sub_users_wallet_quota"`
+	ActiveSubUsers            int64                 `json:"active_sub_users"`
+	TotalSubUsers             int64                 `json:"total_sub_users"`
+	DirectSubAgentCount       int64                 `json:"direct_sub_agent_count"`
+	ParentNetFunded           int64                 `json:"parent_net_funded"`
+	OverrideSettledProfit     int64                 `json:"override_settled_profit"`
+	PendingOverrideProfit     int64                 `json:"pending_override_profit"`
+	NetTransferredToSubAgents int64                 `json:"net_transferred_to_sub_agents"`
+	TodayRetailQuota          int64                 `json:"today_retail_quota"`
+	TodayProfitQuota          int64                 `json:"today_profit_quota"`
+	MonthRetailQuota          int64                 `json:"month_retail_quota"`
+	MonthProfitQuota          int64                 `json:"month_profit_quota"`
+	PendingProfitQuota        int64                 `json:"pending_profit_quota"`
+	SettledProfitQuota        int64                 `json:"settled_profit_quota"`
+	Reconcile                 *AgentReconcileReport `json:"reconcile"`
 }
 
 func GetAgentOverview(agentID int64) (*AgentOverviewStats, error) {
@@ -399,16 +411,21 @@ func GetAgentOverview(agentID int64) (*AgentOverviewStats, error) {
 		Scan(&monthAgg).Error
 
 	return &AgentOverviewStats{
-		AgentWalletQuota:    reconcile.AgentWalletQuota,
-		SubUsersWalletQuota: reconcile.SubUsersWalletQuota,
-		ActiveSubUsers:      activeSubs,
-		TotalSubUsers:       totalSubs,
-		TodayRetailQuota:    todayAgg.RetailSum,
-		TodayProfitQuota:    todayAgg.ProfitSum,
-		MonthRetailQuota:    monthAgg.RetailSum,
-		MonthProfitQuota:    monthAgg.ProfitSum,
-		PendingProfitQuota:  reconcile.PendingProfitQuota + reconcile.PendingOverrideProfit,
-		SettledProfitQuota:  reconcile.SettledProfitQuota,
-		Reconcile:           reconcile,
+		AgentWalletQuota:          reconcile.AgentWalletQuota,
+		SubUsersWalletQuota:       reconcile.SubUsersWalletQuota,
+		ActiveSubUsers:            activeSubs,
+		TotalSubUsers:             totalSubs,
+		DirectSubAgentCount:       reconcile.DirectSubAgentCount,
+		ParentNetFunded:           reconcile.ParentNetFunded,
+		OverrideSettledProfit:     reconcile.OverrideSettledProfit,
+		PendingOverrideProfit:     reconcile.PendingOverrideProfit,
+		NetTransferredToSubAgents: reconcile.NetTransferredToSubAgents,
+		TodayRetailQuota:          todayAgg.RetailSum,
+		TodayProfitQuota:          todayAgg.ProfitSum,
+		MonthRetailQuota:          monthAgg.RetailSum,
+		MonthProfitQuota:          monthAgg.ProfitSum,
+		PendingProfitQuota:        reconcile.PendingProfitQuota + reconcile.PendingOverrideProfit,
+		SettledProfitQuota:        reconcile.SettledProfitQuota,
+		Reconcile:                 reconcile,
 	}, nil
 }

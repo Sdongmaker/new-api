@@ -17,6 +17,7 @@ var agentAccessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/admin/agents/:id/wholesale-rules":    accessTokenSessionRule,
 	"PUT /api/admin/agents/:id/wholesale-rules":    accessTokenSessionRule,
 	"GET /api/admin/agents/:id/reconcile":          accessTokenSessionRule,
+	"GET /api/admin/agents/:id/reconcile-tree":     accessTokenSessionRule,
 	"POST /api/admin/agents/:id/profit/settle-now": accessTokenSessionRule,
 
 	// Phase 2 & 3: agent console routes
@@ -29,6 +30,14 @@ var agentAccessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/agent/sub-users/:user_id/transfer":       accessTokenSessionRule,
 	"POST /api/agent/sub-users/:user_id/recall":         accessTokenSessionRule,
 	"GET /api/agent/sub-users/:user_id/logs":            accessTokenSessionRule,
+	"GET /api/agent/sub-agents":                         accessTokenSessionRule,
+	"POST /api/agent/sub-agents":                        accessTokenSessionRule,
+	"PUT /api/agent/sub-agents/:id":                     accessTokenSessionRule,
+	"GET /api/agent/sub-agents/:id/wholesale-rules":     accessTokenSessionRule,
+	"PUT /api/agent/sub-agents/:id/wholesale-rules":     accessTokenSessionRule,
+	"POST /api/agent/sub-agents/:id/transfer":           accessTokenSessionRule,
+	"POST /api/agent/sub-agents/:id/recall":             accessTokenSessionRule,
+	"GET /api/agent/sub-agents/:id/reconcile":           accessTokenSessionRule,
 	"GET /api/agent/pricing/catalog":                    accessTokenSessionRule,
 	"GET /api/agent/pricing/templates":                  accessTokenSessionRule,
 	"POST /api/agent/pricing/templates":                 accessTokenSessionRule,

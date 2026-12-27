@@ -734,12 +734,26 @@ func DetectDownstreamInversions(agentID int64, overrideDefaultWholesale *decimal
 			})
 		}
 
-		checkedModels := make(map[string]struct{}, len(childBundle.wholesaleRules)+len(overrideRuleMap))
+		activeParentRules := overrideRuleMap
+		if activeParentRules == nil {
+			activeParentRules = bundle.wholesaleRules
+		}
+		checkedModels := make(map[string]struct{}, len(childBundle.wholesaleRules)+len(activeParentRules))
 		for m := range childBundle.wholesaleRules {
 			checkedModels[m] = struct{}{}
 		}
-		for m := range overrideRuleMap {
+		for m := range activeParentRules {
 			checkedModels[m] = struct{}{}
+		}
+		for _, anc := range chain {
+			if anc == nil || anc.ID == agentID {
+				continue
+			}
+			if ancBundle, ancErr := loadAgentPricingBundle(anc.ID); ancErr == nil && ancBundle != nil {
+				for m := range ancBundle.wholesaleRules {
+					checkedModels[m] = struct{}{}
+				}
+			}
 		}
 		for modelName := range checkedModels {
 			parentModelWEff, err := resolveChainEffectiveWholesaleForModel(chain, modelName, agentID, overrideDefaultWholesale, overrideRuleMap)

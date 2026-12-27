@@ -149,7 +149,7 @@ func ListAgentProfitRecords(agentID int64, filter AgentProfitFilter, startIdx, n
 		tx = tx.Where("status = ?", filter.Status)
 	}
 	if filter.SubUserID > 0 {
-		tx = tx.Where("sub_user_id = ?", filter.SubUserID)
+		tx = tx.Where("is_leaf_hop = 1 AND sub_user_id = ?", filter.SubUserID)
 	}
 	if filter.ModelName != "" {
 		tx = tx.Where("model_name = ?", filter.ModelName)

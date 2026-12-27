@@ -60,15 +60,34 @@ func ValidateAgentDomainForContext(domainCtx *AgentDomainContext, userID int, us
 
 	// Check if user is an agent owner.
 	if agent, err := model.GetAgentByUserID(userID); err == nil && agent != nil {
-		if agent.Status == model.AgentStatusDisabled {
+		chain, chainErr := model.GetAgentAncestorChain(model.DB, agent.ID)
+		if chainErr != nil {
+			return chainErr
+		}
+		effStatus := ResolveEffectiveAgentStatus(chain)
+		if effStatus == model.AgentStatusDisabled {
 			return ErrAgentDomainLoginDenied
 		}
-		if domainCtx.Kind == DomainKindPrimary {
-			// Spec #4: agent owner can log in on primary site (even if suspended, for read-only reconciliation).
+		if agent.EffectiveLevel() == 1 {
+			if domainCtx.Kind == DomainKindPrimary {
+				// L1 owner can log in on primary site (even if suspended, for read-only reconciliation).
+				return nil
+			}
+			if domainCtx.Kind == DomainKindAgent && domainCtx.AgentID == agent.ID && effStatus == model.AgentStatusActive {
+				// L1 owner can log in on their own active subdomain, never on another agent's subdomain.
+				return nil
+			}
+			return ErrAgentDomainLoginDenied
+		}
+		// L2 / L3 owner: forbidden on primary domain; allowed ONLY on own active subdomain
+		// OR direct parent's active subdomain (supports read-only console when self is suspended).
+		if domainCtx.Kind != DomainKindAgent {
+			return ErrAgentDomainLoginDenied
+		}
+		if domainCtx.AgentID == agent.ID && effStatus == model.AgentStatusActive {
 			return nil
 		}
-		if domainCtx.Kind == DomainKindAgent && domainCtx.AgentID == agent.ID && agent.Status == model.AgentStatusActive {
-			// Spec #4: agent owner can log in on their own active subdomain, never on another agent's subdomain.
+		if agent.ParentAgentID > 0 && domainCtx.AgentID == agent.ParentAgentID {
 			return nil
 		}
 		return ErrAgentDomainLoginDenied
@@ -78,11 +97,18 @@ func ValidateAgentDomainForContext(domainCtx *AgentDomainContext, userID int, us
 
 	// Check if user is an agent sub-user.
 	if sub, err := model.GetAgentSubUserByUserID(userID); err == nil && sub != nil {
-		// Spec #3: sub-users are strictly forbidden on primary domain and other agents' subdomains.
+		// Sub-users are strictly forbidden on primary domain and other agents' subdomains.
 		if domainCtx.Kind != DomainKindAgent {
 			return ErrAgentDomainLoginDenied
 		}
 		if sub.AgentID != domainCtx.AgentID || sub.Status != model.AgentSubUserStatusActive || domainCtx.Status != model.AgentStatusActive {
+			return ErrAgentDomainLoginDenied
+		}
+		chain, chainErr := model.GetAgentAncestorChain(model.DB, sub.AgentID)
+		if chainErr != nil {
+			return chainErr
+		}
+		if ResolveEffectiveAgentStatus(chain) != model.AgentStatusActive {
 			return ErrAgentDomainLoginDenied
 		}
 		return nil
@@ -108,13 +134,25 @@ func BuildSelfAgentInfo(userID int) map[string]any {
 		return info
 	}
 	if agent, err := model.GetAgentByUserID(userID); err == nil && agent != nil {
+		chain, _ := model.GetAgentAncestorChain(model.DB, agent.ID)
+		snap := agentToDomainSnapshot(agent, chain)
 		info["is_agent"] = true
 		info["agent_id"] = agent.ID
 		info["agent_code"] = agent.Code
 		info["agent_status"] = agent.Status
+		info["level"] = agent.EffectiveLevel()
+		info["parent_agent_id"] = agent.ParentAgentID
+		info["root_agent_id"] = agent.EffectiveRootAgentID()
+		info["parent_prefix"] = snap.ParentPrefix
 		info["subdomain_prefix"] = agent.SubdomainPrefix
 		info["subdomain_url"] = "https://" + agent.SubdomainPrefix + "." + agent_setting.RootDomain()
+		info["allow_create_sub_agent"] = agent.AllowCreateSubAgent != 0 && agent.EffectiveLevel() < model.AgentMaxLevel
+		info["max_sub_agents"] = agent.MaxSubAgents
 		info["allow_sub_online_topup"] = agent.AllowsSubOnlineTopUp()
+		info["allow_self_online_topup"] = agent.AllowsSelfOnlineTopUp()
+		info["effective_status"] = snap.EffectiveStatus
+		info["effective_allow_sub_online_topup"] = snap.EffectiveAllowSubOnlineTopUp
+		info["effective_allow_self_online_topup"] = snap.EffectiveAllowSelfOnlineTopUp
 		return info
 	}
 	if sub, err := model.GetAgentSubUserByUserID(userID); err == nil && sub != nil {
@@ -123,13 +161,16 @@ func BuildSelfAgentInfo(userID int) map[string]any {
 		info["sub_user_status"] = sub.Status
 		info["daily_quota_limit"] = sub.DailyQuotaLimit
 		info["total_quota_limit"] = sub.TotalQuotaLimit
-		if agent, err := model.GetAgentByID(sub.AgentID); err == nil && agent != nil {
+		if chain, err := model.GetAgentAncestorChain(model.DB, sub.AgentID); err == nil && len(chain) > 0 {
+			agent := chain[len(chain)-1]
+			snap := agentToDomainSnapshot(agent, chain)
 			info["agent_brand_name"] = agent.BrandName
 			info["agent_contact_info"] = agent.ContactInfo
 			info["agent_subdomain_prefix"] = agent.SubdomainPrefix
 			info["agent_subdomain_url"] = "https://" + agent.SubdomainPrefix + "." + agent_setting.RootDomain()
-			info["enforce_api_host_isolation"] = agent.EnforceAPIHostIsolation != 0
-			info["allow_sub_online_topup"] = agent.AllowsSubOnlineTopUp()
+			info["enforce_api_host_isolation"] = snap.EffectiveEnforceAPIHostIsolation
+			info["allow_sub_online_topup"] = snap.EffectiveAllowSubOnlineTopUp
+			info["effective_allow_sub_online_topup"] = snap.EffectiveAllowSubOnlineTopUp
 		}
 	}
 	return info

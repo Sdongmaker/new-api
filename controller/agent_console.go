@@ -391,24 +391,38 @@ func AgentGetSiteConfig(c *gin.Context) {
 		common.ApiErrorT(c, "Unauthorized")
 		return
 	}
+	chain, _ := model.GetAgentAncestorChain(model.DB, agent.ID)
+	effStatus := service.ResolveEffectiveAgentStatus(chain)
+	effAllowSubOnlineTopUp := true
+	for _, a := range chain {
+		if a != nil && !a.AllowsSubOnlineTopUp() {
+			effAllowSubOnlineTopUp = false
+			break
+		}
+	}
 	subdomainURL := "https://" + agent.SubdomainPrefix + "." + agent_setting.RootDomain()
 	common.ApiSuccess(c, gin.H{
-		"agent_id":                   agent.ID,
-		"code":                       agent.Code,
-		"status":                     agent.Status,
-		"subdomain_prefix":           agent.SubdomainPrefix,
-		"subdomain_url":              subdomainURL,
-		"api_base_url":               subdomainURL + "/v1",
-		"brand_name":                 agent.BrandName,
-		"logo_url":                   agent.LogoURL,
-		"footer_html":                agent.FooterHTML,
-		"contact_info":               agent.ContactInfo,
-		"allow_self_register":        agent.AllowSelfRegister,
-		"allow_sub_online_topup":     agent.AllowsSubOnlineTopUp(),
-		"default_template_id":        agent.DefaultTemplateID,
-		"register_welcome_quota":     agent.RegisterWelcomeQuota,
-		"enforce_api_host_isolation": agent.EnforceAPIHostIsolation,
-		"portal_config":              model.AgentPortalConfig(agent.PortalConfig).WithDefaults(),
+		"agent_id":                         agent.ID,
+		"code":                             agent.Code,
+		"level":                            agent.EffectiveLevel(),
+		"parent_agent_id":                  agent.ParentAgentID,
+		"status":                           agent.Status,
+		"effective_status":                 effStatus,
+		"subdomain_prefix":                 agent.SubdomainPrefix,
+		"subdomain_url":                    subdomainURL,
+		"api_base_url":                     subdomainURL + "/v1",
+		"brand_name":                       agent.BrandName,
+		"logo_url":                         agent.LogoURL,
+		"footer_html":                      agent.FooterHTML,
+		"contact_info":                     agent.ContactInfo,
+		"allow_self_register":              agent.AllowSelfRegister,
+		"allow_sub_online_topup":           agent.AllowsSubOnlineTopUp(),
+		"allow_self_online_topup":          agent.AllowsSelfOnlineTopUp(),
+		"effective_allow_sub_online_topup": effAllowSubOnlineTopUp,
+		"default_template_id":              agent.DefaultTemplateID,
+		"register_welcome_quota":           agent.RegisterWelcomeQuota,
+		"enforce_api_host_isolation":       agent.EnforceAPIHostIsolation,
+		"portal_config":                    model.AgentPortalConfig(agent.PortalConfig).WithDefaults(),
 	})
 }
 
