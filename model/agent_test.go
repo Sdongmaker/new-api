@@ -1186,3 +1186,106 @@ func TestAgent3LevelHierarchyCreateTransferAndCascade(t *testing.T) {
 	require.NoError(t, db.Model(&UserSession{}).Where("user_id IN ? AND status = ?", allTreeUIDs, UserSessionStatusActive).Count(&remainingActive).Error)
 	assert.Equal(t, int64(0), remainingActive, "disabling L1 must cascade-revoke sessions for L1, L2, L3, and all their sub-users")
 }
+
+func TestAgent3LevelReviewRegressionGuardrails(t *testing.T) {
+	db := setupAgentTestDB(t)
+	prev := agent_setting.GetConfig()
+	t.Cleanup(func() { agent_setting.SetConfig(prev) })
+	agent_setting.SetConfig(agent_setting.Config{Enabled: true, RootDomain: "28.al", PrimaryDomain: "new.28.al"})
+
+	// P2-3: negative MaxSubAgents must be rejected even when AllowCreateSubAgent is nil/0.
+	negOne := -1
+	_, _, err := CreateAgentTx(CreateAgentParams{
+		Username: "neg_max_sub", Password: "StrongPass123!", Name: "Neg Max", SubdomainPrefix: "negmax",
+		MaxSubAgents: &negOne,
+	})
+	var valErr *AgentValidationError
+	require.ErrorAs(t, err, &valErr, "negative MaxSubAgents must return AgentValidationError even when AllowCreateSubAgent is nil")
+
+	// P1-1: Fail-Close empty group intersection on DefaultSubUserGroup for BOTH CreateChildAgentTx and UpdateAgentTxWithAffected.
+	one := 1
+	l1, l1User, err := CreateAgentTx(CreateAgentParams{
+		Username: "fc_l1", Password: "StrongPass123!", Name: "FC L1", SubdomainPrefix: "fcl1ag",
+		DefaultWholesaleRatio: decimal.RequireFromString("0.8"),
+		AllowedGroups:         []string{"default", "vip"},
+		DefaultSubUserGroup:   "default",
+		AllowCreateSubAgent:   &one,
+	})
+	require.NoError(t, err)
+	_, _, err = PlatformFundAgentTx(l1.ID, "fund", 1_000_000, "fc-l1-fund-0001", 1, "root", "seed")
+	require.NoError(t, err)
+
+	l2, l2User, _, err := CreateChildAgentTx(CreateChildAgentParams{
+		ParentAgentID:         l1.ID,
+		Username:              "fc_l2",
+		Password:              "StrongPass123!",
+		Name:                  "FC L2",
+		SubdomainPrefix:       "fcl2ag",
+		DefaultWholesaleRatio: decimal.RequireFromString("1.0"),
+		AllowedGroups:         []string{"default"},
+		DefaultSubUserGroup:   "default",
+		AllowCreateSubAgent:   &one,
+		OperatorUserID:        l1User.Id,
+		OperatorRole:          "agent",
+	})
+	require.NoError(t, err)
+
+	// Narrow L1 to ["vip"] so L1 ∩ L2 = ∅ (restricted=true, allowed=[]).
+	vipOnly := []string{"vip"}
+	vipGroup := "vip"
+	_, _, err = UpdateAgentTx(l1.ID, UpdateAgentParams{
+		AllowedGroups:       &vipOnly,
+		DefaultSubUserGroup: &vipGroup,
+	})
+	require.NoError(t, err)
+
+	// CreateChildAgentTx under L2 with inherited AllowedGroups: nil and DefaultSubUserGroup: "default" MUST fail with AgentValidationError!
+	_, _, _, err = CreateChildAgentTx(CreateChildAgentParams{
+		ParentAgentID:         l2.ID,
+		Username:              "fc_l3_blocked",
+		Password:              "StrongPass123!",
+		Name:                  "FC L3",
+		SubdomainPrefix:       "fcl3ag",
+		DefaultWholesaleRatio: decimal.RequireFromString("1.2"),
+		AllowedGroups:         nil,
+		DefaultSubUserGroup:   "default",
+		OperatorUserID:        l2User.Id,
+		OperatorRole:          "agent",
+	})
+	require.ErrorAs(t, err, &valErr, "CreateChildAgentTx must reject DefaultSubUserGroup under empty ancestor group intersection")
+
+	// UpdateAgentTxWithAffected on L2 updating DefaultSubUserGroup (both with existing AllowedGroups and with cleared AllowedGroups) MUST fail!
+	defGroup := "default"
+	_, _, _, err = UpdateAgentTxWithAffected(l2.ID, UpdateAgentParams{DefaultSubUserGroup: &defGroup})
+	require.ErrorAs(t, err, &valErr, "UpdateAgentTxWithAffected must reject DefaultSubUserGroup under empty ancestor group intersection")
+
+	emptyGroups := []string{}
+	_, _, _, err = UpdateAgentTxWithAffected(l2.ID, UpdateAgentParams{
+		AllowedGroups:       &emptyGroups,
+		DefaultSubUserGroup: &defGroup,
+	})
+	require.ErrorAs(t, err, &valErr, "UpdateAgentTxWithAffected must reject DefaultSubUserGroup when child clears AllowedGroups under restricted parent")
+
+	// P2-3: TransferParentChildAgentQuotaTx collision on peerIdemKey cleanly rolls back and returns ErrAgentIdempotencyConflict.
+	collideClientKey := "peer-collide-test-0001"
+	require.NoError(t, db.Create(&AgentLedger{
+		IdempotencyKey:   BuildPeerIdemKey(collideClientKey),
+		AgentID:          l2.ID,
+		RelatedAgentID:   l1.ID,
+		Type:             AgentLedgerTypeParentFund,
+		Amount:           100,
+		AgentQuotaBefore: 0,
+		AgentQuotaAfter:  100,
+		CreatedAt:        common.GetTimestamp(),
+	}).Error)
+
+	_, _, err = TransferParentChildAgentQuotaTx(l1.ID, l2.ID, "transfer", 200_000, collideClientKey, l1User.Id, "peer collide")
+	assert.ErrorIs(t, err, ErrAgentIdempotencyConflict, "peerIdemKey collision must return ErrAgentIdempotencyConflict")
+
+	// Verify wallet balances were rolled back cleanly (L1 still 1,000,000, L2 still 0).
+	var l1After, l2After User
+	require.NoError(t, db.Where("id = ?", l1User.Id).First(&l1After).Error)
+	require.NoError(t, db.Where("id = ?", l2User.Id).First(&l2After).Error)
+	assert.Equal(t, 1_000_000, l1After.Quota)
+	assert.Equal(t, 0, l2After.Quota)
+}

@@ -946,7 +946,7 @@ func ApplyAgentPricingDisplay(c *gin.Context, pricing []model.Pricing, groupRati
 		if groupRestricted {
 			keptGroups := make([]string, 0, len(item.EnableGroup))
 			for _, g := range item.EnableGroup {
-				if g == "all" || IsGroupAllowedByPolicy(allowedGroups, groupRestricted, g) {
+				if (g == "all" && (!groupRestricted || len(allowedGroups) > 0)) || IsGroupAllowedByPolicy(allowedGroups, groupRestricted, g) {
 					keptGroups = append(keptGroups, g)
 				}
 			}

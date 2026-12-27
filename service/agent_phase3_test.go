@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -906,6 +907,26 @@ func TestAgent3LevelTelescopingWaterfallEdgeCases(t *testing.T) {
 			wRatios: []decimal.Decimal{dec("0.8"), dec("1.1")},
 			billedR: dec("1.4"),
 		},
+		{
+			name:    "large_1e15_multiply_before_divide_exact",
+			billed:  1_000_000_000_000_000,
+			wRatios: []decimal.Decimal{dec("1"), dec("2"), dec("3")},
+			billedR: dec("6"),
+		},
+		{
+			name:     "zero_billed_ratio_preserves_conservation_zero_profit",
+			billed:   12345,
+			wRatios:  []decimal.Decimal{dec("0.8"), dec("1.1"), dec("1.4")},
+			billedR:  dec("0"),
+			zeroHops: []int{0, 1, 2},
+		},
+		{
+			name:     "max_int64_overflow_fallback_preserves_conservation",
+			billed:   math.MaxInt64,
+			wRatios:  []decimal.Decimal{dec("0.8"), dec("1.1"), dec("1.4")},
+			billedR:  dec("2.0"),
+			zeroHops: []int{0, 1, 2},
+		},
 	}
 
 	for _, tc := range cases {
@@ -1370,6 +1391,25 @@ func TestAgent3LevelWhitelistCascadeAndStatusIsolation(t *testing.T) {
 		assert.Equal(t, "AGENT_MODEL_FORBIDDEN", errCheck.Code)
 	}
 
+	// P2-2: Fail-Close empty group intersection must hide models even when EnableGroup contains "all".
+	vipOnly := []string{"vip"}
+	vipGrp := "vip"
+	_, _, err = model.UpdateAgentTx(l1.ID, model.UpdateAgentParams{
+		AllowedGroups:       &vipOnly,
+		DefaultSubUserGroup: &vipGrp,
+	})
+	require.NoError(t, err)
+	cAnonAllGrp, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cAnonAllGrp.Request = httptest.NewRequest(http.MethodGet, "/api/pricing", nil)
+	cAnonAllGrp.Request.Host = "wll2.28.al"
+	anonAllGrpPricing, _, _ := ApplyAgentPricingDisplay(
+		cAnonAllGrp,
+		[]model.Pricing{{ModelName: "o3", ModelRatio: 2.0, EnableGroup: []string{"all"}}},
+		map[string]float64{"default": 1.0, "vip": 1.0},
+		map[string]string{"default": "Default", "vip": "VIP"},
+	)
+	assert.Empty(t, anonAllGrpPricing, "empty ancestor group intersection must fail-close even for EnableGroup=['all']")
+
 	// 4. Ancestor Suspended status cascade: suspending L1 makes L2 & L3 subdomains unavailable and blocks relay with 403!
 	suspended := model.AgentStatusSuspended
 	_, _, err = model.UpdateAgentTx(l1.ID, model.UpdateAgentParams{Status: &suspended})
@@ -1387,6 +1427,29 @@ func TestAgent3LevelWhitelistCascadeAndStatusIsolation(t *testing.T) {
 	errSusp := CheckAgentTokenPolicy(cSubSusp, sub3.Id, false)
 	require.NotNil(t, errSusp)
 	assert.Equal(t, "AGENT_SUSPENDED", errSusp.Code)
+
+	// P1-2: Incomplete/missing ancestor chain for an L2/L3 agent MUST Fail-Close and MUST NOT poison agentDomainCache.
+	_ = InvalidateAgentDomainCache(context.Background())
+	// Corrupt L2's ancestor_path to reference a non-existent ancestor ID 999999 so GetAgentAncestorChain returns incomplete chain.
+	origPath := l2.AncestorPath
+	require.NoError(t, model.DB.Model(&model.Agent{}).Where("id = ?", l2.ID).Update("ancestor_path", fmt.Sprintf("/999999/%d/", l2.ID)).Error)
+	incompleteCtx := ResolveAgentHost("wll2.28.al")
+	assert.Equal(t, DomainKindUnavailable, incompleteCtx.Kind, "incomplete ancestor chain must fail-close as DomainKindUnavailable")
+	assert.Nil(t, incompleteCtx.Snapshot)
+	agentDomainCacheMu.RLock()
+	_, poisoned := agentDomainCache["wll2"]
+	agentDomainCacheMu.RUnlock()
+	assert.False(t, poisoned, "incomplete/errored ancestor lookup must NOT populate agentDomainCache")
+
+	// Restore valid ancestor path and re-activate L1 -> next ResolveAgentHost immediately succeeds without waiting 30s TTL!
+	require.NoError(t, model.DB.Model(&model.Agent{}).Where("id = ?", l2.ID).Update("ancestor_path", origPath).Error)
+	active := model.AgentStatusActive
+	_, _, err = model.UpdateAgentTx(l1.ID, model.UpdateAgentParams{Status: &active})
+	require.NoError(t, err)
+	recoveredCtx := ResolveAgentHost("wll2.28.al")
+	assert.Equal(t, DomainKindAgent, recoveredCtx.Kind)
+	require.NotNil(t, recoveredCtx.Snapshot)
+	assert.Equal(t, "wll1", recoveredCtx.Snapshot.ParentPrefix)
 }
 
 func TestAgent3LevelPostgresHighConcurrencyZeroDeadlock(t *testing.T) {

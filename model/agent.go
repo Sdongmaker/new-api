@@ -297,8 +297,11 @@ func migrateAgentTables() error {
 
 	// Safely and idempotently drop legacy single-column unique index uk_apr_source_event_key
 	// (replaced by composite uniqueIndex uk_apr_event_agent(source_event_key, agent_id)).
-	// Check HasConstraint first for PostgreSQL installations where it may exist as a UNIQUE CONSTRAINT.
-	if DB.Migrator().HasConstraint(&AgentProfitRecord{}, "uk_apr_source_event_key") {
+	// Gate HasConstraint/DropConstraint strictly to PostgreSQL: on MySQL 8.0+/8.4,
+	// UNIQUE KEYs appear in TABLE_CONSTRAINTS so DropConstraint issues ALTER TABLE ... DROP CONSTRAINT
+	// which crashes startup with ERROR 3940. MySQL (all versions) and SQLite go straight through DropIndex.
+	isPostgres := DB.Dialector != nil && DB.Dialector.Name() == "postgres"
+	if isPostgres && DB.Migrator().HasConstraint(&AgentProfitRecord{}, "uk_apr_source_event_key") {
 		if err := DB.Migrator().DropConstraint(&AgentProfitRecord{}, "uk_apr_source_event_key"); err != nil {
 			return fmt.Errorf("drop legacy uk_apr_source_event_key constraint: %w", err)
 		}
@@ -952,15 +955,15 @@ func createAgentEntityForUserTx(tx *gorm.DB, targetUser *User, params CreateAgen
 		rootAgentID = params.ParentAgent.EffectiveRootAgentID()
 	}
 
+	if params.MaxSubAgents != nil && *params.MaxSubAgents < 0 {
+		return nil, newAgentValidationError("Max sub-agents cannot be negative")
+	}
 	allowCreateSubAgent := 0
 	maxSubAgents := 0
 	if level < AgentMaxLevel {
 		if params.AllowCreateSubAgent != nil && *params.AllowCreateSubAgent != 0 {
 			allowCreateSubAgent = 1
 			if params.MaxSubAgents != nil {
-				if *params.MaxSubAgents < 0 {
-					return nil, newAgentValidationError("Max sub-agents cannot be negative")
-				}
 				maxSubAgents = *params.MaxSubAgents
 			} else {
 				maxSubAgents = DefaultMaxSubAgents
@@ -1427,22 +1430,20 @@ func UpdateAgentTxWithAffected(agentID int64, params UpdateAgentParams) (*Agent,
 			updates["default_sub_user_group"] = g
 		}
 		if params.AllowedGroups != nil || params.DefaultSubUserGroup != nil {
-			var effGroups []string
-			var groupsRestricted bool
+			groupLayers := make([][]string, 0, AgentMaxLevel)
 			if before.EffectiveLevel() > 1 && before.ParentAgentID > 0 {
 				parentChain, chainErr := GetAgentAncestorChain(tx, before.ParentAgentID)
 				if chainErr != nil {
 					return chainErr
 				}
-				_, _, pGroups, pRestricted := ResolveEffectiveAgentWhitelist(parentChain)
-				if pRestricted {
-					effGroups, groupsRestricted = IntersectAllowedPolicy(pGroups, after.AllowedGroups)
-				} else {
-					effGroups, groupsRestricted = IntersectAllowedPolicy(after.AllowedGroups)
+				for _, a := range parentChain {
+					if a != nil {
+						groupLayers = append(groupLayers, a.AllowedGroups)
+					}
 				}
-			} else {
-				effGroups, groupsRestricted = IntersectAllowedPolicy(after.AllowedGroups)
 			}
+			groupLayers = append(groupLayers, after.AllowedGroups)
+			effGroups, groupsRestricted := IntersectAllowedPolicy(groupLayers...)
 			if groupsRestricted && !slices.Contains(effGroups, after.DefaultSubUserGroup) {
 				return newAgentValidationError("Default sub-user group must be included in allowed groups")
 			}

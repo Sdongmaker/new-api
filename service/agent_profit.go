@@ -62,7 +62,17 @@ func SplitMultiHopQuota(billedQuota int64, wholesaleRatios []decimal.Decimal, bi
 		return nil
 	}
 	allocs := make([]model.MultiHopQuotaAllocation, k)
-	if billedQuota <= 0 || billedRatio.LessThanOrEqual(decimal.Zero) {
+	if billedQuota <= 0 {
+		return allocs
+	}
+	if billedRatio.LessThanOrEqual(decimal.Zero) {
+		for i := range k {
+			allocs[i] = model.MultiHopQuotaAllocation{
+				WholesaleQuota: billedQuota,
+				RetailQuota:    billedQuota,
+				ProfitQuota:    0,
+			}
+		}
 		return allocs
 	}
 
@@ -83,8 +93,7 @@ func SplitMultiHopQuota(billedQuota int64, wholesaleRatios []decimal.Decimal, bi
 		case bi.LessThanOrEqual(decimal.Zero):
 			boundaries[i] = prev
 		default:
-			ratio := bi.DivRound(billedRatio, 12)
-			raw := decimal.NewFromInt(billedQuota).Mul(ratio)
+			raw := decimal.NewFromInt(billedQuota).Mul(bi).DivRound(billedRatio, 6)
 			w, err := common.WalletQuotaFromDecimalStrict(raw)
 			if err != nil {
 				common.SysError(common.LogText("agent multi-hop profit split overflow fallback: billed=%d hop=%d err=%v", billedQuota, i, err))

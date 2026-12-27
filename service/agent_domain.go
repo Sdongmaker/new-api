@@ -245,8 +245,33 @@ func lookupAgentDomainSnapshot(prefix string) (*AgentDomainSnapshot, bool) {
 	}
 
 	chain, err := model.GetAgentAncestorChain(model.DB, agent.ID)
-	if err != nil || len(chain) == 0 {
+	if err != nil {
+		// Fail-Close without caching on transient DB errors so suspended/disabled
+		// or restricted ancestors can never be bypassed via a 30s degraded snapshot.
+		return nil, false
+	}
+	if len(chain) == 0 {
+		if agent.ParentAgentID > 0 {
+			return nil, false
+		}
 		chain = []*model.Agent{agent}
+	}
+	if agent.ParentAgentID > 0 {
+		expectedIDs := model.ParseAncestorPathIDs(agent.AncestorPath)
+		if len(expectedIDs) < 2 {
+			expectedIDs = []int64{agent.ParentAgentID, agent.ID}
+		}
+		present := make(map[int64]struct{}, len(chain))
+		for _, a := range chain {
+			if a != nil {
+				present[a.ID] = struct{}{}
+			}
+		}
+		for _, id := range expectedIDs {
+			if _, ok := present[id]; !ok {
+				return nil, false
+			}
+		}
 	}
 	snap := agentToDomainSnapshot(agent, chain)
 	ttl := agentDomainPositiveTTL

@@ -564,7 +564,14 @@ func CreateChildAgentTx(params CreateChildAgentParams) (*Agent, *User, *AgentLed
 				defaultGroup = "default"
 			}
 		}
-		childEffGroups, childGroupsRestricted := IntersectAllowedPolicy(effGroups, normGroups)
+		groupLayers := make([][]string, 0, len(chain)+1)
+		for _, a := range chain {
+			if a != nil {
+				groupLayers = append(groupLayers, a.AllowedGroups)
+			}
+		}
+		groupLayers = append(groupLayers, normGroups)
+		childEffGroups, childGroupsRestricted := IntersectAllowedPolicy(groupLayers...)
 		if childGroupsRestricted && !slices.Contains(childEffGroups, defaultGroup) {
 			return newAgentValidationError("Default sub-user group must be included in effective allowed groups")
 		}
@@ -977,8 +984,8 @@ func TransferParentChildAgentQuotaTx(parentAgentID, childAgentID int64, action s
 		var createErr errAgentLedgerCreateFailed
 		if errors.As(err, &createErr) {
 			var existing AgentLedger
-			if lookupErr := DB.Where("idempotency_key = ?", idemKey).First(&existing).Error; lookupErr == nil {
-				if existing.AgentID == parentAgentID && existing.RelatedAgentID == childAgentID && existing.Type == parentLedgerType && existing.Amount == amount {
+			if lookupErr := DB.Where("idempotency_key IN ?", []string{idemKey, peerIdemKey}).First(&existing).Error; lookupErr == nil {
+				if existing.IdempotencyKey == idemKey && existing.AgentID == parentAgentID && existing.RelatedAgentID == childAgentID && existing.Type == parentLedgerType && existing.Amount == amount {
 					return &existing, true, nil
 				}
 				return nil, false, ErrAgentIdempotencyConflict
