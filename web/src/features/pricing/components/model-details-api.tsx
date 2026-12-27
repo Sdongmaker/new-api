@@ -38,7 +38,9 @@ import {
 } from '@/components/data-table'
 import { Badge } from '@/components/ui/badge'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { resolvePreferredAgentOrigin } from '@/features/agent/lib/helpers' // FORK-MOUNT: agent
 import { useStatus } from '@/hooks/use-status'
+import { useAuthStore } from '@/stores/auth-store' // FORK-MOUNT: agent
 
 import {
   buildRateLimits,
@@ -446,8 +448,12 @@ function CodeSamplesSection(props: {
 }) {
   const { t } = useTranslation()
   const { status } = useStatus()
+  // FORK-MOUNT: agent
+  const agentInfo = useAuthStore((s) => s.auth.user?.agent_info)
 
   const baseUrl = useMemo(() => {
+    const agentOrigin = resolvePreferredAgentOrigin(agentInfo)
+    if (agentOrigin) return agentOrigin
     const candidate =
       (status as Record<string, unknown> | null)?.server_address ??
       (status as Record<string, unknown> | null)?.serverAddress ??
@@ -458,7 +464,7 @@ function CodeSamplesSection(props: {
     }
     if (typeof window !== 'undefined') return window.location.origin
     return 'https://api.example.com'
-  }, [status])
+  }, [agentInfo, status])
 
   const endpoints = useMemo(() => {
     const types = props.model.supported_endpoint_types || []

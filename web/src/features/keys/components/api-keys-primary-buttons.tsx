@@ -36,8 +36,10 @@ import {
   PopoverTitle,
   PopoverTrigger,
 } from '@/components/ui/popover'
+import { resolvePreferredAgentApiBaseUrl } from '@/features/agent/lib/helpers' // FORK-MOUNT: agent
 import { useApiInfo } from '@/features/dashboard/hooks/use-status-data'
 import { useStatus } from '@/hooks/use-status'
+import { useAuthStore } from '@/stores/auth-store' // FORK-MOUNT: agent
 
 import { useApiKeys } from './api-keys-provider'
 
@@ -46,11 +48,14 @@ export function ApiKeysPrimaryButtons() {
   const { setOpen } = useApiKeys()
   const { status, loading } = useStatus()
   const { items } = useApiInfo()
+  // FORK-MOUNT: agent — prioritize dedicated agent subdomain API base URL
+  const agentInfo = useAuthStore((s) => s.auth.user?.agent_info)
+  const agentApiBaseUrl = resolvePreferredAgentApiBaseUrl(agentInfo)
   const serverAddress =
     (typeof status?.server_address === 'string' &&
       status.server_address.trim()) ||
     ''
-  const addresses = items.length
+  const baseAddresses = items.length
     ? items
     : [
         {
@@ -59,6 +64,16 @@ export function ApiKeysPrimaryButtons() {
           description: '',
         },
       ]
+  const addresses = agentApiBaseUrl
+    ? [
+        {
+          url: agentApiBaseUrl,
+          route: t('Dedicated Agent API Base URL'),
+          description: t('Recommended endpoint for your account'),
+        },
+        ...baseAddresses.filter((item) => item.url !== agentApiBaseUrl),
+      ]
+    : baseAddresses
 
   return (
     <div className='flex flex-wrap gap-2'>

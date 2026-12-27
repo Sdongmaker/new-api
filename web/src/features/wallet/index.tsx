@@ -20,9 +20,13 @@ import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { SectionPageLayout } from '@/components/layout'
+import { AgentContactRechargeCard } from '@/features/agent/components/agent-contact-recharge-card' // FORK-MOUNT: agent
+import { isPlatformFundingHidden } from '@/features/agent/lib/helpers' // FORK-MOUNT: agent
+import type { SelfAgentInfo } from '@/features/agent/types' // FORK-MOUNT: agent
 import { useStatus } from '@/hooks/use-status'
 import { useSystemConfig } from '@/hooks/use-system-config'
 import { getSelf } from '@/lib/api'
+import { useAuthStore } from '@/stores/auth-store' // FORK-MOUNT: agent
 
 import { AffiliateRewardsCard } from './components/affiliate-rewards-card'
 import { BillingHistoryDialog } from './components/dialogs/billing-history-dialog'
@@ -59,7 +63,51 @@ interface WalletProps {
   initialShowHistory?: boolean
 }
 
+// FORK-MOUNT: agent — agent & sub-user accounts have platform funding blocked
+function AgentRestrictedWallet(props: { agentInfo: SelfAgentInfo }) {
+  const { t } = useTranslation()
+  const [user, setUser] = useState<UserWalletData | null>(null)
+  const [userLoading, setUserLoading] = useState(true)
+
+  useEffect(() => {
+    let active = true
+    void getSelf()
+      .then((response) => {
+        if (active && response.success && response.data) {
+          setUser(response.data as UserWalletData)
+        }
+      })
+      .finally(() => {
+        if (active) setUserLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  return (
+    <SectionPageLayout>
+      <SectionPageLayout.Title>{t('Wallet')}</SectionPageLayout.Title>
+      <SectionPageLayout.Content>
+        <div className='mx-auto flex w-full max-w-7xl flex-col gap-4 sm:gap-5'>
+          <WalletStatsCard user={user} loading={userLoading} />
+          <AgentContactRechargeCard agentInfo={props.agentInfo} />
+        </div>
+      </SectionPageLayout.Content>
+    </SectionPageLayout>
+  )
+}
+
 export function Wallet(props: WalletProps) {
+  // FORK-MOUNT: agent
+  const agentInfo = useAuthStore((s) => s.auth.user?.agent_info)
+  if (agentInfo && isPlatformFundingHidden(agentInfo)) {
+    return <AgentRestrictedWallet agentInfo={agentInfo} />
+  }
+  return <StandardWallet {...props} />
+}
+
+function StandardWallet(props: WalletProps) {
   const { t } = useTranslation()
   const [user, setUser] = useState<UserWalletData | null>(null)
   const [userLoading, setUserLoading] = useState(true)

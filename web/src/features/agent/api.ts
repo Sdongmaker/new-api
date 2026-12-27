@@ -1,0 +1,441 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+import { api } from '@/lib/api'
+import { requireServerSuccess } from '@/lib/server-error-message'
+
+import type {
+  AdminAgentReconcileResponse,
+  AdminAgentSummary,
+  AdminCreateAgentPayload,
+  AdminFundAgentPayload,
+  AdminSaveWholesaleRulesPayload,
+  AdminSaveWholesaleRulesResponse,
+  AdminUpdateAgentPayload,
+  AdminWholesaleRulesResponse,
+  AgentAuditLog,
+  AgentCreateSubUserPayload,
+  AgentFundResponse,
+  AgentLedger,
+  AgentOverviewStats,
+  AgentPageResponse,
+  AgentPriceRule,
+  AgentPriceRuleInput,
+  AgentPricingCatalogResponse,
+  AgentPricingTemplate,
+  AgentPricingTemplateItem,
+  AgentPricingTemplatePayload,
+  AgentProfitRecord,
+  AgentProfitSettleResult,
+  AgentReconcileReport,
+  AgentSiteConfig,
+  AgentSubUser,
+  AgentSubUserLogEntry,
+  AgentSubUserRow,
+  AgentTransferQuotaPayload,
+  AgentUpdateSiteConfigPayload,
+  AgentUpdateSubUserPayload,
+  PlatformPricingModelOption,
+  ReservedPrefixesResponse,
+} from './types'
+
+function unwrapData<T>(payload: {
+  success?: boolean
+  message?: string
+  data?: T
+}): T {
+  const checked = requireServerSuccess(payload)
+  return checked.data as T
+}
+
+function normalizePage<T>(
+  raw: Partial<AgentPageResponse<T>> | null | undefined
+): AgentPageResponse<T> {
+  return {
+    page: raw?.page ?? 1,
+    page_size: raw?.page_size ?? 20,
+    total: raw?.total ?? 0,
+    items: Array.isArray(raw?.items) ? raw.items : [],
+  }
+}
+
+// ============================================================================
+// Platform Admin Agent APIs (/api/admin/agents/*)
+// ============================================================================
+
+export async function listAdminAgents(params: {
+  p?: number
+  page_size?: number
+  status?: number
+  keyword?: string
+}): Promise<AgentPageResponse<AdminAgentSummary>> {
+  const res = await api.get('/api/admin/agents', { params })
+  return normalizePage(unwrapData<AgentPageResponse<AdminAgentSummary>>(res.data))
+}
+
+export async function getAdminAgent(id: number): Promise<AdminAgentSummary> {
+  const res = await api.get(`/api/admin/agents/${id}`)
+  return unwrapData<AdminAgentSummary>(res.data)
+}
+
+export async function createAdminAgent(
+  payload: AdminCreateAgentPayload
+): Promise<AdminAgentSummary> {
+  const res = await api.post('/api/admin/agents', payload)
+  return unwrapData<AdminAgentSummary>(res.data)
+}
+
+export async function updateAdminAgent(
+  id: number,
+  payload: AdminUpdateAgentPayload
+): Promise<AdminAgentSummary> {
+  const res = await api.put(`/api/admin/agents/${id}`, payload)
+  return unwrapData<AdminAgentSummary>(res.data)
+}
+
+export async function fundAdminAgent(
+  id: number,
+  payload: AdminFundAgentPayload
+): Promise<AgentFundResponse> {
+  const res = await api.post(`/api/admin/agents/${id}/fund`, payload)
+  return unwrapData<AgentFundResponse>(res.data)
+}
+
+export async function getAdminWholesaleRules(
+  id: number
+): Promise<AdminWholesaleRulesResponse> {
+  const res = await api.get(`/api/admin/agents/${id}/wholesale-rules`)
+  const data = unwrapData<AdminWholesaleRulesResponse>(res.data)
+  return {
+    agent_id: data.agent_id,
+    default_wholesale_ratio: data.default_wholesale_ratio,
+    rules: Array.isArray(data.rules) ? data.rules : [],
+  }
+}
+
+export async function updateAdminWholesaleRules(
+  id: number,
+  payload: AdminSaveWholesaleRulesPayload
+): Promise<AdminSaveWholesaleRulesResponse> {
+  const res = await api.put(`/api/admin/agents/${id}/wholesale-rules`, payload)
+  const data = unwrapData<AdminSaveWholesaleRulesResponse>(res.data)
+  return {
+    rules: Array.isArray(data.rules) ? data.rules : [],
+    inversion_warnings: Array.isArray(data.inversion_warnings)
+      ? data.inversion_warnings
+      : [],
+  }
+}
+
+export async function getAdminAgentReconcile(
+  id: number
+): Promise<AdminAgentReconcileResponse> {
+  const res = await api.get(`/api/admin/agents/${id}/reconcile`)
+  const data = unwrapData<AdminAgentReconcileResponse>(res.data)
+  return {
+    reconcile: data.reconcile,
+    recent_ledgers: Array.isArray(data.recent_ledgers)
+      ? data.recent_ledgers
+      : [],
+  }
+}
+
+export async function settleAdminAgentProfitNow(
+  id: number
+): Promise<AgentProfitSettleResult> {
+  const res = await api.post(`/api/admin/agents/${id}/profit/settle-now`)
+  return unwrapData<AgentProfitSettleResult>(res.data)
+}
+
+export async function getAdminReservedPrefixes(): Promise<ReservedPrefixesResponse> {
+  const res = await api.get('/api/admin/agents/reserved-prefixes')
+  const data = unwrapData<ReservedPrefixesResponse>(res.data)
+  return {
+    root_domain: data.root_domain ?? '',
+    primary_domain: data.primary_domain ?? '',
+    builtin: Array.isArray(data.builtin) ? data.builtin : [],
+    env_configured: Array.isArray(data.env_configured)
+      ? data.env_configured
+      : [],
+    merged: Array.isArray(data.merged) ? data.merged : [],
+  }
+}
+
+export async function listAdminAgentAuditLogs(params: {
+  p?: number
+  page_size?: number
+  agent_id?: number
+  action?: string
+  start_timestamp?: number
+  end_timestamp?: number
+}): Promise<AgentPageResponse<AgentAuditLog>> {
+  const res = await api.get('/api/admin/agents/audit-logs', { params })
+  return normalizePage(unwrapData<AgentPageResponse<AgentAuditLog>>(res.data))
+}
+
+export async function listPlatformPricingModels(): Promise<
+  PlatformPricingModelOption[]
+> {
+  const res = await api.get('/api/pricing')
+  const items = res.data?.data
+  if (!Array.isArray(items)) return []
+  return items
+    .filter((item): item is Record<string, unknown> => Boolean(item))
+    .map((item) => ({
+      model_name: String(item.model_name ?? ''),
+      quota_type: Number(item.quota_type ?? 0),
+      model_price: Number(item.model_price ?? 0),
+      model_ratio: Number(item.model_ratio ?? 0),
+    }))
+    .filter((item) => item.model_name.length > 0)
+}
+
+export async function listPlatformGroups(): Promise<string[]> {
+  try {
+    const res = await api.get('/api/group')
+    const data = res.data?.data
+    if (Array.isArray(data)) {
+      return data.map((g) => String(g)).filter(Boolean)
+    }
+  } catch {
+    // Fallback to user self groups if admin group endpoint is unavailable
+  }
+  try {
+    const res = await api.get('/api/user/self/groups')
+    const data = res.data?.data
+    if (data && typeof data === 'object') {
+      return Object.keys(data as Record<string, unknown>)
+    }
+  } catch {
+    /* ignore */
+  }
+  return ['default']
+}
+
+// ============================================================================
+// Agent Console APIs (/api/agent/*)
+// ============================================================================
+
+export async function getAgentOverview(): Promise<AgentOverviewStats> {
+  const res = await api.get('/api/agent/overview')
+  return unwrapData<AgentOverviewStats>(res.data)
+}
+
+export async function getAgentReconcile(): Promise<AgentReconcileReport> {
+  const res = await api.get('/api/agent/reconcile')
+  return unwrapData<AgentReconcileReport>(res.data)
+}
+
+export async function listAgentSubUsers(params: {
+  p?: number
+  page_size?: number
+  status?: number
+  pricing_template_id?: number
+  keyword?: string
+}): Promise<AgentPageResponse<AgentSubUserRow>> {
+  const res = await api.get('/api/agent/sub-users', { params })
+  return normalizePage(unwrapData<AgentPageResponse<AgentSubUserRow>>(res.data))
+}
+
+export async function createAgentSubUser(
+  payload: AgentCreateSubUserPayload
+): Promise<{
+  user_id: number
+  username: string
+  sub_user: AgentSubUser
+  ledger?: AgentLedger | null
+}> {
+  const res = await api.post('/api/agent/sub-users', payload)
+  return unwrapData(res.data)
+}
+
+export async function updateAgentSubUser(
+  userId: number,
+  payload: AgentUpdateSubUserPayload
+): Promise<AgentSubUser> {
+  const res = await api.put(`/api/agent/sub-users/${userId}`, payload)
+  return unwrapData<AgentSubUser>(res.data)
+}
+
+export async function resetAgentSubUserPassword(
+  userId: number,
+  password: string
+): Promise<void> {
+  const res = await api.post(`/api/agent/sub-users/${userId}/reset-password`, {
+    password,
+  })
+  requireServerSuccess(res.data)
+}
+
+export async function transferToAgentSubUser(
+  userId: number,
+  payload: AgentTransferQuotaPayload
+): Promise<AgentFundResponse> {
+  const res = await api.post(`/api/agent/sub-users/${userId}/transfer`, payload)
+  return unwrapData<AgentFundResponse>(res.data)
+}
+
+export async function recallFromAgentSubUser(
+  userId: number,
+  payload: AgentTransferQuotaPayload
+): Promise<AgentFundResponse> {
+  const res = await api.post(`/api/agent/sub-users/${userId}/recall`, payload)
+  return unwrapData<AgentFundResponse>(res.data)
+}
+
+export async function listAgentSubUserLogs(
+  userId: number,
+  params: {
+    p?: number
+    page_size?: number
+    type?: number
+    model_name?: string
+    start_timestamp?: number
+    end_timestamp?: number
+  }
+): Promise<AgentPageResponse<AgentSubUserLogEntry>> {
+  const res = await api.get(`/api/agent/sub-users/${userId}/logs`, { params })
+  return normalizePage(
+    unwrapData<AgentPageResponse<AgentSubUserLogEntry>>(res.data)
+  )
+}
+
+export async function getAgentPricingCatalog(): Promise<AgentPricingCatalogResponse> {
+  const res = await api.get('/api/agent/pricing/catalog')
+  const data = unwrapData<AgentPricingCatalogResponse>(res.data)
+  return {
+    default_wholesale_ratio: data.default_wholesale_ratio ?? '1.000000',
+    items: Array.isArray(data.items) ? data.items : [],
+  }
+}
+
+export async function listAgentPricingTemplates(): Promise<
+  AgentPricingTemplateItem[]
+> {
+  const res = await api.get('/api/agent/pricing/templates')
+  const data = unwrapData<AgentPricingTemplateItem[]>(res.data)
+  return Array.isArray(data) ? data : []
+}
+
+export async function createAgentPricingTemplate(
+  payload: AgentPricingTemplatePayload
+): Promise<AgentPricingTemplate> {
+  const res = await api.post('/api/agent/pricing/templates', payload)
+  return unwrapData<AgentPricingTemplate>(res.data)
+}
+
+export async function updateAgentPricingTemplate(
+  id: number,
+  payload: AgentPricingTemplatePayload
+): Promise<AgentPricingTemplate> {
+  const res = await api.put(`/api/agent/pricing/templates/${id}`, payload)
+  return unwrapData<AgentPricingTemplate>(res.data)
+}
+
+export async function deleteAgentPricingTemplate(id: number): Promise<void> {
+  const res = await api.delete(`/api/agent/pricing/templates/${id}`)
+  requireServerSuccess(res.data)
+}
+
+export async function getAgentPricingTemplateRules(id: number): Promise<{
+  template: AgentPricingTemplate
+  rules: AgentPriceRule[]
+}> {
+  const res = await api.get(`/api/agent/pricing/templates/${id}/rules`)
+  const data = unwrapData<{
+    template: AgentPricingTemplate
+    rules: AgentPriceRule[]
+  }>(res.data)
+  return {
+    template: data.template,
+    rules: Array.isArray(data.rules) ? data.rules : [],
+  }
+}
+
+export async function updateAgentPricingTemplateRules(
+  id: number,
+  rules: AgentPriceRuleInput[]
+): Promise<{ rules: AgentPriceRule[] }> {
+  const res = await api.put(`/api/agent/pricing/templates/${id}/rules`, {
+    rules,
+  })
+  const data = unwrapData<{ rules: AgentPriceRule[] }>(res.data)
+  return {
+    rules: Array.isArray(data.rules) ? data.rules : [],
+  }
+}
+
+export async function batchBindAgentPricingTemplate(
+  id: number,
+  subUserIds: number[]
+): Promise<{ affected: number }> {
+  const res = await api.post(`/api/agent/pricing/templates/${id}/batch-bind`, {
+    sub_user_ids: subUserIds,
+  })
+  return unwrapData<{ affected: number }>(res.data)
+}
+
+export async function listAgentLedger(params: {
+  p?: number
+  page_size?: number
+  type?: string
+  sub_user_id?: number
+  start_timestamp?: number
+  end_timestamp?: number
+}): Promise<AgentPageResponse<AgentLedger>> {
+  const res = await api.get('/api/agent/ledger', { params })
+  return normalizePage(unwrapData<AgentPageResponse<AgentLedger>>(res.data))
+}
+
+export async function listAgentProfits(params: {
+  p?: number
+  page_size?: number
+  status?: string
+  sub_user_id?: number
+  model_name?: string
+  start_timestamp?: number
+  end_timestamp?: number
+}): Promise<AgentPageResponse<AgentProfitRecord>> {
+  const res = await api.get('/api/agent/profits', { params })
+  return normalizePage(
+    unwrapData<AgentPageResponse<AgentProfitRecord>>(res.data)
+  )
+}
+
+export async function getAgentSiteConfig(): Promise<AgentSiteConfig> {
+  const res = await api.get('/api/agent/site-config')
+  return unwrapData<AgentSiteConfig>(res.data)
+}
+
+export async function updateAgentSiteConfig(
+  payload: AgentUpdateSiteConfigPayload
+): Promise<AgentSiteConfig> {
+  const res = await api.put('/api/agent/site-config', payload)
+  return unwrapData<AgentSiteConfig>(res.data)
+}
+
+export async function listAgentAuditLogs(params: {
+  p?: number
+  page_size?: number
+  action?: string
+  start_timestamp?: number
+  end_timestamp?: number
+}): Promise<AgentPageResponse<AgentAuditLog>> {
+  const res = await api.get('/api/agent/audit-logs', { params })
+  return normalizePage(unwrapData<AgentPageResponse<AgentAuditLog>>(res.data))
+}

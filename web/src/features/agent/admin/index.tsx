@@ -1,0 +1,452 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+import { useQuery } from '@tanstack/react-query'
+import {
+  ClipboardList,
+  Edit3,
+  Plus,
+  RefreshCw,
+  Scale,
+  Search,
+  ShieldBan,
+  Tag,
+  Wallet,
+} from 'lucide-react'
+import { useMemo, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+
+import { CopyButton } from '@/components/copy-button'
+import {
+  StaticDataTable,
+  type StaticDataTableColumn,
+} from '@/components/data-table'
+import { ErrorState } from '@/components/error-state'
+import { SectionPageLayout } from '@/components/layout'
+import { LoadingState } from '@/components/loading-state'
+import { StatusBadge } from '@/components/status-badge'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
+import { useDebounce } from '@/hooks/use-debounce'
+import { toIntlLocale } from '@/i18n/languages'
+import { formatQuotaWithCurrency } from '@/lib/currency'
+import { formatNumber } from '@/lib/format'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
+
+import { listAdminAgents } from '../api'
+import { ServerPagination } from '../components/server-pagination'
+import {
+  AGENT_QUERY_KEYS,
+  AGENT_STATUS,
+  AGENT_STATUS_META,
+} from '../constants'
+import { formatRatioNumber } from '../lib/pricing'
+import type { AdminAgentSummary } from '../types'
+import { AgentFormDialog } from './agent-form-dialog'
+import { AgentFundDialog } from './agent-fund-dialog'
+import {
+  AdminAuditLogsDrawer,
+  ReservedPrefixesDialog,
+} from './audit-logs-drawer'
+import { AdminReconcileDrawer } from './reconcile-drawer'
+import { WholesaleRulesDrawer } from './wholesale-rules-drawer'
+
+export function AdminAgentsPage() {
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const userRole = useAuthStore((s) => s.auth.user?.role ?? ROLE.GUEST)
+  const isRoot = userRole >= ROLE.SUPER_ADMIN
+
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(20)
+  const [keyword, setKeyword] = useState('')
+  const [statusFilter, setStatusFilter] = useState<string>('all')
+  const debouncedKeyword = useDebounce(keyword, 300)
+
+  const [formOpen, setFormOpen] = useState(false)
+  const [editingAgent, setEditingAgent] = useState<AdminAgentSummary | null>(
+    null
+  )
+  const [fundingAgent, setFundingAgent] = useState<AdminAgentSummary | null>(
+    null
+  )
+  const [wholesaleAgent, setWholesaleAgent] =
+    useState<AdminAgentSummary | null>(null)
+  const [reconcileAgent, setReconcileAgent] =
+    useState<AdminAgentSummary | null>(null)
+  const [auditOpen, setAuditOpen] = useState(false)
+  const [reservedOpen, setReservedOpen] = useState(false)
+
+  const queryParams = {
+    p: page,
+    page_size: pageSize,
+    status: statusFilter !== 'all' ? Number(statusFilter) : undefined,
+    keyword: debouncedKeyword.trim() || undefined,
+  }
+
+  const listQuery = useQuery({
+    queryKey: AGENT_QUERY_KEYS.adminList(queryParams),
+    queryFn: () => listAdminAgents(queryParams),
+  })
+
+  const columns = useMemo<StaticDataTableColumn<AdminAgentSummary>[]>(
+    () => [
+      {
+        id: 'code',
+        header: t('Code / Agent'),
+        cell: (row) => (
+          <div className='min-w-0'>
+            <div className='flex items-center gap-1.5'>
+              <span className='font-mono text-xs font-semibold'>
+                {row.code}
+              </span>
+              <span className='truncate font-medium'>{row.name}</span>
+            </div>
+            <div className='text-muted-foreground text-xs'>
+              @{row.username || `#${row.user_id}`}
+            </div>
+          </div>
+        ),
+      },
+      {
+        id: 'subdomain',
+        header: t('Dedicated Domain'),
+        cell: (row) => (
+          <div className='flex items-center gap-1'>
+            <code className='bg-muted rounded px-1.5 py-0.5 text-xs'>
+              {row.subdomain_url}
+            </code>
+            <CopyButton
+              value={row.subdomain_url}
+              size='sm'
+              tooltip={t('Copy domain')}
+            />
+          </div>
+        ),
+      },
+      {
+        id: 'status',
+        header: t('Status'),
+        cell: (row) => {
+          const meta = AGENT_STATUS_META[row.status]
+          return (
+            <StatusBadge
+              variant={meta?.variant ?? 'neutral'}
+              label={t(meta?.labelKey ?? 'Unknown')}
+              copyable={false}
+            />
+          )
+        },
+      },
+      {
+        id: 'wallet',
+        header: t('Wallet Balance'),
+        className: 'text-right',
+        cellClassName: 'text-right tabular-nums',
+        cell: (row) => (
+          <div>
+            <div className='font-medium'>
+              {formatQuotaWithCurrency(row.wallet_quota, { locale })}
+            </div>
+            <div className='text-muted-foreground font-mono text-[11px]'>
+              {formatNumber(row.wallet_quota, locale)}
+            </div>
+          </div>
+        ),
+      },
+      {
+        id: 'sub_users',
+        header: t('Sub-Users'),
+        className: 'text-right',
+        cellClassName: 'text-right tabular-nums',
+        cell: (row) =>
+          `${formatNumber(row.sub_user_count, locale)} / ${formatNumber(row.max_sub_users, locale)}`,
+      },
+      {
+        id: 'profits',
+        header: t('Pending / Settled Profit'),
+        className: 'text-right',
+        cellClassName: 'text-right tabular-nums text-xs',
+        cell: (row) => (
+          <div>
+            <div className='text-warning'>
+              {formatQuotaWithCurrency(row.pending_profit_quota, { locale })}
+            </div>
+            <div className='text-success'>
+              {formatQuotaWithCurrency(row.settled_profit_quota, { locale })}
+            </div>
+          </div>
+        ),
+      },
+      {
+        id: 'wholesale_ratio',
+        header: t('Wholesale Ratio'),
+        className: 'text-right',
+        cellClassName: 'text-right font-mono text-xs tabular-nums',
+        cell: (row) => `${formatRatioNumber(row.default_wholesale_ratio)}x`,
+      },
+      {
+        id: 'actions',
+        header: t('Actions'),
+        className: 'text-right',
+        cellClassName: 'text-right',
+        cell: (row) => (
+          <div className='flex items-center justify-end gap-1'>
+            <Button
+              type='button'
+              size='sm'
+              variant='ghost'
+              disabled={!isRoot}
+              title={
+                isRoot
+                  ? t('Edit Agent')
+                  : t('Requires Root Administrator permission')
+              }
+              onClick={() => {
+                setEditingAgent(row)
+                setFormOpen(true)
+              }}
+            >
+              <Edit3 className='size-3.5' aria-hidden='true' />
+              {t('Edit')}
+            </Button>
+            <Button
+              type='button'
+              size='sm'
+              variant='ghost'
+              disabled={!isRoot}
+              title={
+                isRoot
+                  ? t('Fund / Deduct')
+                  : t('Requires Root Administrator permission')
+              }
+              onClick={() => setFundingAgent(row)}
+            >
+              <Wallet className='size-3.5' aria-hidden='true' />
+              {t('Fund')}
+            </Button>
+            <Button
+              type='button'
+              size='sm'
+              variant='ghost'
+              onClick={() => setWholesaleAgent(row)}
+            >
+              <Tag className='size-3.5' aria-hidden='true' />
+              {t('Wholesale')}
+            </Button>
+            <Button
+              type='button'
+              size='sm'
+              variant='ghost'
+              onClick={() => setReconcileAgent(row)}
+            >
+              <Scale className='size-3.5' aria-hidden='true' />
+              {t('Reconcile')}
+            </Button>
+          </div>
+        ),
+      },
+    ],
+    [isRoot, locale, t]
+  )
+
+  return (
+    <>
+      <SectionPageLayout>
+        <SectionPageLayout.Title>
+          <span className='flex items-center gap-2'>
+            {t('Agent Management')}
+            {!isRoot && (
+              <Badge variant='secondary' className='text-xs font-normal'>
+                {t('Read-Only')}
+              </Badge>
+            )}
+          </span>
+        </SectionPageLayout.Title>
+        <SectionPageLayout.Actions>
+          <Button
+            type='button'
+            variant='outline'
+            size='sm'
+            onClick={() => setReservedOpen(true)}
+          >
+            <ShieldBan className='size-4' aria-hidden='true' />
+            {t('Reserved Prefixes')}
+          </Button>
+          <Button
+            type='button'
+            variant='outline'
+            size='sm'
+            onClick={() => setAuditOpen(true)}
+          >
+            <ClipboardList className='size-4' aria-hidden='true' />
+            {t('Audit Logs')}
+          </Button>
+          {isRoot && (
+            <Button
+              type='button'
+              size='sm'
+              onClick={() => {
+                setEditingAgent(null)
+                setFormOpen(true)
+              }}
+            >
+              <Plus className='size-4' aria-hidden='true' />
+              {t('Create Agent')}
+            </Button>
+          )}
+        </SectionPageLayout.Actions>
+
+        <SectionPageLayout.Content>
+          <div className='space-y-4'>
+            <div className='flex flex-wrap items-center gap-2'>
+              <div className='relative w-full max-w-xs'>
+                <Search
+                  className='text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2'
+                  aria-hidden='true'
+                />
+                <Input
+                  className='pl-8'
+                  value={keyword}
+                  onChange={(e) => {
+                    setKeyword(e.target.value)
+                    setPage(1)
+                  }}
+                  placeholder={t('Search name, code, or prefix...')}
+                />
+              </div>
+
+              <Select
+                value={statusFilter}
+                onValueChange={(v) => {
+                  if (!v) return
+                  setStatusFilter(v)
+                  setPage(1)
+                }}
+              >
+                <SelectTrigger className='w-40'>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value='all'>{t('All Statuses')}</SelectItem>
+                  <SelectItem value={String(AGENT_STATUS.ACTIVE)}>
+                    {t('Active')}
+                  </SelectItem>
+                  <SelectItem value={String(AGENT_STATUS.SUSPENDED)}>
+                    {t('Suspended')}
+                  </SelectItem>
+                  <SelectItem value={String(AGENT_STATUS.DISABLED)}>
+                    {t('Disabled')}
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+
+              <Button
+                type='button'
+                variant='outline'
+                size='sm'
+                onClick={() => void listQuery.refetch()}
+                disabled={listQuery.isFetching}
+              >
+                <RefreshCw
+                  className={
+                    listQuery.isFetching
+                      ? 'size-3.5 animate-spin'
+                      : 'size-3.5'
+                  }
+                  aria-hidden='true'
+                />
+                {t('Refresh')}
+              </Button>
+            </div>
+
+            {listQuery.isLoading && <LoadingState />}
+            {!listQuery.isLoading && listQuery.isError && (
+              <ErrorState onRetry={() => void listQuery.refetch()} />
+            )}
+            {!listQuery.isLoading && !listQuery.isError && (
+              <>
+                <StaticDataTable
+                  columns={columns}
+                  data={listQuery.data?.items ?? []}
+                  getRowKey={(row) => row.id}
+                  emptyContent={t('No agents found')}
+                />
+                <ServerPagination
+                  page={page}
+                  pageSize={pageSize}
+                  total={listQuery.data?.total ?? 0}
+                  onPageChange={setPage}
+                  onPageSizeChange={setPageSize}
+                />
+              </>
+            )}
+          </div>
+        </SectionPageLayout.Content>
+      </SectionPageLayout>
+
+      <AgentFormDialog
+        open={formOpen}
+        onOpenChange={setFormOpen}
+        agent={editingAgent}
+      />
+
+      <AgentFundDialog
+        open={Boolean(fundingAgent)}
+        onOpenChange={(open) => {
+          if (!open) setFundingAgent(null)
+        }}
+        agent={fundingAgent}
+      />
+
+      <WholesaleRulesDrawer
+        open={Boolean(wholesaleAgent)}
+        onOpenChange={(open) => {
+          if (!open) setWholesaleAgent(null)
+        }}
+        agent={wholesaleAgent}
+        canEdit={isRoot}
+      />
+
+      <AdminReconcileDrawer
+        open={Boolean(reconcileAgent)}
+        onOpenChange={(open) => {
+          if (!open) setReconcileAgent(null)
+        }}
+        agent={reconcileAgent}
+        canSettle={isRoot}
+      />
+
+      <AdminAuditLogsDrawer open={auditOpen} onOpenChange={setAuditOpen} />
+
+      <ReservedPrefixesDialog
+        open={reservedOpen}
+        onOpenChange={setReservedOpen}
+      />
+    </>
+  )
+}

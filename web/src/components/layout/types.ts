@@ -34,6 +34,8 @@ type BaseNavItem = {
    * `useSidebarView`). Route-level guards still enforce access independently.
    */
   requiredRole?: number
+  // FORK-MOUNT: agent
+  requiresAgent?: boolean
 }
 
 /**

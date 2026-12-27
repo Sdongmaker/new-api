@@ -105,8 +105,11 @@ export function SignUpForm({
   })
 
   const emailValue = form.watch('email')
+  // FORK-MOUNT: agent — enforce subdomain self-register flag and disable OAuth
+  const agentSite = status?.agent_site ?? status?.data?.agent_site
   const registrationEnabled =
-    status?.register_enabled ?? status?.data?.register_enabled ?? true
+    (status?.register_enabled ?? status?.data?.register_enabled ?? true) &&
+    (agentSite ? agentSite.allow_self_register : true)
   const passwordRegisterEnabled =
     status?.password_register_enabled ??
     status?.data?.password_register_enabled ??
@@ -117,10 +120,11 @@ export function SignUpForm({
   const hasPrivacyPolicy = Boolean(status?.privacy_policy_enabled)
   const requiresLegalConsent = hasUserAgreement || hasPrivacyPolicy
   const oauthRegisterEnabled =
-    status?.oauth_register_enabled ??
-    status?.data?.oauth_register_enabled ??
-    true
-  const hasWeChatLogin = Boolean(status?.wechat_login)
+    !agentSite &&
+    (status?.oauth_register_enabled ??
+      status?.data?.oauth_register_enabled ??
+      true)
+  const hasWeChatLogin = !agentSite && Boolean(status?.wechat_login)
 
   const wechatQrCodeUrl = useMemo(() => {
     return (

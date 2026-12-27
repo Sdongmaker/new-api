@@ -20,6 +20,7 @@ import { Link } from '@tanstack/react-router'
 import { useTranslation } from 'react-i18next'
 
 import { Skeleton } from '@/components/ui/skeleton'
+import { AgentSafeFooter } from '@/features/agent/components/agent-safe-footer' // FORK-MOUNT: agent
 import { useSystemConfig } from '@/hooks/use-system-config'
 
 type AuthLayoutProps = {
@@ -28,7 +29,7 @@ type AuthLayoutProps = {
 
 export function AuthLayout({ children }: AuthLayoutProps) {
   const { t } = useTranslation()
-  const { systemName, logo, loading } = useSystemConfig()
+  const { systemName, logo, loading, agentSite } = useSystemConfig() // FORK-MOUNT: agent
 
   return (
     <div className='relative grid h-svh max-w-none'>
@@ -56,6 +57,13 @@ export function AuthLayout({ children }: AuthLayoutProps) {
       <div className='container flex items-center pt-16 sm:pt-0'>
         <div className='mx-auto flex w-full flex-col justify-center space-y-2 px-4 py-8 sm:w-[480px] sm:p-8'>
           {children}
+          {/* FORK-MOUNT: agent */}
+          {agentSite?.footer_html && (
+            <AgentSafeFooter
+              html={agentSite.footer_html}
+              className='pt-4 text-center text-xs'
+            />
+          )}
         </div>
       </div>
     </div>

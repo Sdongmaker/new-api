@@ -21,6 +21,7 @@ import {
   CardStaggerContainer,
   CardStaggerItem,
 } from '@/components/page-transition'
+import { isPlatformFundingHidden } from '@/features/agent/lib/helpers' // FORK-MOUNT: agent
 import { useStatus } from '@/hooks/use-status'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -35,8 +36,11 @@ export function Profile() {
   const { profile, loading, refreshProfile } = useProfile()
   const { status } = useStatus()
   const permissions = useAuthStore((s) => s.auth.user?.permissions)
+  // FORK-MOUNT: agent
+  const agentInfo = useAuthStore((s) => s.auth.user?.agent_info)
 
-  const checkinEnabled = status?.checkin_enabled === true
+  const checkinEnabled =
+    status?.checkin_enabled === true && !isPlatformFundingHidden(agentInfo)
   const turnstileEnabled = !!(
     status?.turnstile_check && status?.turnstile_site_key
   )

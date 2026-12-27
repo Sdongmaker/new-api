@@ -1,0 +1,476 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+export interface SelfAgentInfo {
+  is_agent: boolean
+  is_sub_user: boolean
+  agent_id?: number
+  agent_code?: string
+  agent_status?: number
+  subdomain_prefix?: string
+  subdomain_url?: string
+  sub_user_agent_id?: number
+  sub_user_status?: number
+  daily_quota_limit?: number
+  total_quota_limit?: number
+  agent_brand_name?: string
+  agent_contact_info?: string
+  agent_subdomain_prefix?: string
+  agent_subdomain_url?: string
+  enforce_api_host_isolation?: boolean
+}
+
+export interface AgentSiteInfo {
+  prefix: string
+  brand_name: string
+  logo_url: string
+  footer_html: string
+  contact_info: string
+  allow_self_register: boolean
+  enforce_api_host_isolation: boolean
+}
+
+export interface AgentPageResponse<T> {
+  page: number
+  page_size: number
+  total: number
+  items: T[]
+}
+
+export interface AgentRecord {
+  id: number
+  user_id: number
+  code: string
+  name: string
+  status: number
+  subdomain_prefix: string
+  brand_name: string
+  logo_url: string
+  footer_html: string
+  contact_info: string
+  default_wholesale_ratio: string
+  allowed_models: string[] | null
+  allowed_groups: string[] | null
+  default_sub_user_group: string
+  default_template_id: number
+  allow_self_register: number
+  enforce_api_host_isolation: number
+  register_welcome_quota: number
+  max_sub_users: number
+  initial_wallet_quota: number
+  initial_used_quota: number
+  remark: string
+  created_at: number
+  updated_at: number
+}
+
+export interface AdminAgentSummary extends AgentRecord {
+  username: string
+  wallet_quota: number
+  sub_user_count: number
+  pending_profit_quota: number
+  settled_profit_quota: number
+  subdomain_url: string
+}
+
+export interface AdminCreateAgentPayload {
+  user_id?: number
+  username?: string
+  password?: string
+  email?: string
+  name: string
+  subdomain_prefix: string
+  brand_name?: string
+  logo_url?: string
+  footer_html?: string
+  contact_info?: string
+  default_wholesale_ratio?: string
+  allowed_models?: string[]
+  allowed_groups?: string[]
+  default_sub_user_group?: string
+  allow_self_register?: number
+  enforce_api_host_isolation?: number
+  register_welcome_quota?: number
+  max_sub_users?: number
+  remark?: string
+}
+
+export interface AdminUpdateAgentPayload {
+  name?: string
+  status?: number
+  subdomain_prefix?: string
+  brand_name?: string
+  logo_url?: string
+  footer_html?: string
+  contact_info?: string
+  default_wholesale_ratio?: string
+  allowed_models?: string[]
+  allowed_groups?: string[]
+  default_sub_user_group?: string
+  default_template_id?: number
+  allow_self_register?: number
+  enforce_api_host_isolation?: number
+  register_welcome_quota?: number
+  max_sub_users?: number
+  remark?: string
+}
+
+export interface AdminFundAgentPayload {
+  action: 'fund' | 'deduct'
+  amount: number
+  idempotency_key: string
+  remark: string
+}
+
+export interface AgentLedger {
+  id: number
+  idempotency_key: string
+  agent_id: number
+  sub_user_id: number
+  type: string
+  amount: number
+  agent_quota_before: number
+  agent_quota_after: number
+  sub_quota_before: number
+  sub_quota_after: number
+  operator_user_id: number
+  operator_role: string
+  ref_id: string
+  remark: string
+  created_at: number
+}
+
+export interface AgentFundResponse {
+  ledger: AgentLedger
+  replayed: boolean
+}
+
+export type AgentPriceRuleType = 'ratio' | 'fixed_price'
+
+export interface AgentPriceRule {
+  id: number
+  scope: 'wholesale' | 'retail'
+  agent_id: number
+  template_id: number
+  model_name: string
+  rule_type: AgentPriceRuleType
+  rule_value: string
+  enabled: number
+  updated_by: number
+  created_at: number
+  updated_at: number
+}
+
+export interface AgentPriceRuleInput {
+  model_name: string
+  rule_type: AgentPriceRuleType
+  rule_value: string
+  enabled?: number
+}
+
+export interface AgentPriceInversionWarning {
+  template_id: number
+  template_name: string
+  model_name: string
+  wholesale_eff: string
+  retail_eff: string
+}
+
+export interface AdminWholesaleRulesResponse {
+  agent_id: number
+  default_wholesale_ratio: string
+  rules: AgentPriceRule[]
+}
+
+export interface AdminSaveWholesaleRulesPayload {
+  default_wholesale_ratio?: string
+  rules: AgentPriceRuleInput[]
+}
+
+export interface AdminSaveWholesaleRulesResponse {
+  rules: AgentPriceRule[]
+  inversion_warnings: AgentPriceInversionWarning[]
+}
+
+export interface AgentReconcileReport {
+  agent_id: number
+  agent_user_id: number
+  platform_net_funded: number
+  agent_wallet_quota: number
+  sub_users_wallet_quota: number
+  agent_self_net_consumed: number
+  sub_users_wholesale_consumed: number
+  pending_profit_quota: number
+  rhs_total: number
+  diff: number
+  balanced: boolean
+  settled_profit_quota: number
+  reversed_profit_quota: number
+  sub_users_retail_consumed: number
+  batch_update_warning: boolean
+  computed_at: number
+}
+
+export interface AdminAgentReconcileResponse {
+  reconcile: AgentReconcileReport
+  recent_ledgers: AgentLedger[]
+}
+
+export interface AgentProfitSettleResult {
+  settled_records: number
+  settled_profit: number
+  agents_settled: number
+}
+
+export interface ReservedPrefixesResponse {
+  root_domain: string
+  primary_domain: string
+  builtin: string[]
+  env_configured: string[]
+  merged: string[]
+}
+
+export interface AgentAuditLog {
+  id: number
+  agent_id: number
+  actor_user_id: number
+  actor_username: string
+  actor_role: string
+  action: string
+  target_type: string
+  target_id: string
+  ip: string
+  user_agent: string
+  request_id: string
+  before_json: string
+  after_json: string
+  created_at: number
+}
+
+export interface AgentOverviewStats {
+  agent_wallet_quota: number
+  sub_users_wallet_quota: number
+  active_sub_users: number
+  total_sub_users: number
+  today_retail_quota: number
+  today_profit_quota: number
+  month_retail_quota: number
+  month_profit_quota: number
+  pending_profit_quota: number
+  settled_profit_quota: number
+  reconcile: AgentReconcileReport
+}
+
+export interface AgentSubUser {
+  id: number
+  agent_id: number
+  user_id: number
+  status: number
+  source: string
+  pricing_template_id: number
+  allowed_models: string[] | null
+  allowed_groups: string[] | null
+  daily_quota_limit: number
+  total_quota_limit: number
+  remark: string
+  created_at: number
+  updated_at: number
+}
+
+export interface AgentSubUserRow extends AgentSubUser {
+  username: string
+  display_name: string
+  email: string
+  user_status: number
+  group: string
+  quota: number
+  used_quota: number
+  request_count: number
+}
+
+export interface AgentCreateSubUserPayload {
+  username: string
+  display_name?: string
+  password: string
+  email?: string
+  pricing_template_id?: number
+  allowed_models?: string[]
+  allowed_groups?: string[]
+  daily_quota_limit?: number
+  total_quota_limit?: number
+  remark?: string
+  initial_transfer_quota?: number
+  idempotency_key?: string
+}
+
+export interface AgentUpdateSubUserPayload {
+  status?: number
+  pricing_template_id?: number
+  allowed_models?: string[]
+  allowed_groups?: string[]
+  daily_quota_limit?: number
+  total_quota_limit?: number
+  remark?: string
+}
+
+export interface AgentTransferQuotaPayload {
+  amount: number
+  idempotency_key: string
+  remark: string
+}
+
+export interface AgentSubUserLogEntry {
+  id: number
+  user_id: number
+  created_at: number
+  type: number
+  content: string
+  username: string
+  token_name: string
+  model_name: string
+  quota: number
+  prompt_tokens: number
+  completion_tokens: number
+  use_time: number
+  is_stream: boolean
+  group: string
+  other?: string
+}
+
+export interface AgentPricingCatalogItem {
+  model_name: string
+  quota_type: number
+  platform_model_price: number
+  platform_model_ratio: number
+  supports_fixed_price: boolean
+  wholesale_eff_ratio: string
+  wholesale_rule_type: string
+}
+
+export interface AgentPricingCatalogResponse {
+  default_wholesale_ratio: string
+  items: AgentPricingCatalogItem[]
+}
+
+export interface AgentPricingTemplate {
+  id: number
+  agent_id: number
+  name: string
+  description: string
+  default_markup_ratio: string
+  is_default: number
+  version: number
+  created_at: number
+  updated_at: number
+}
+
+export interface AgentPricingTemplateItem extends AgentPricingTemplate {
+  bound_sub_users: number
+  rule_count: number
+}
+
+export interface AgentPricingTemplatePayload {
+  name: string
+  description?: string
+  default_markup_ratio: string
+  is_default?: boolean
+  version?: number
+}
+
+export interface AgentPricingSnapshot {
+  agent_id?: number
+  sub_user_id?: number
+  model_name?: string
+  template_id?: number
+  template_version?: number
+  upstream_group_ratio?: string | number
+  wholesale_eff_ratio?: string | number
+  retail_eff_ratio?: string | number
+  wholesale_final_ratio?: string | number
+  retail_final_ratio?: string | number
+  wholesale_rule_id?: number
+  wholesale_rule_type?: string
+  retail_rule_id?: number
+  retail_rule_type?: string
+  floor_applied?: boolean
+}
+
+export interface AgentProfitRecord {
+  id: number
+  source_event_key: string
+  source_log_id: number
+  source_request_id: string
+  source_task_id: string
+  agent_id: number
+  sub_user_id: number
+  model_name: string
+  is_async_task: number
+  upstream_group_ratio: string
+  wholesale_ratio: string
+  retail_ratio: string
+  pricing_snapshot: string
+  retail_quota: number
+  wholesale_quota: number
+  profit_quota: number
+  status: 'pending' | 'settled' | 'reversed'
+  settle_eligible: number
+  settle_after: number
+  settled_at: number
+  settlement_batch_id: string
+  ledger_id: number
+  reversed_at: number
+  reverse_reason: string
+  reverse_ledger_id: number
+  created_at: number
+  updated_at: number
+}
+
+export interface AgentSiteConfig {
+  agent_id: number
+  code?: string
+  status?: number
+  subdomain_prefix: string
+  subdomain_url: string
+  api_base_url: string
+  brand_name: string
+  logo_url: string
+  footer_html: string
+  contact_info: string
+  allow_self_register: number
+  default_template_id: number
+  register_welcome_quota: number
+  enforce_api_host_isolation: number
+}
+
+export interface AgentUpdateSiteConfigPayload {
+  brand_name?: string
+  logo_url?: string
+  footer_html?: string
+  contact_info?: string
+  allow_self_register?: number
+  default_template_id?: number
+  register_welcome_quota?: number
+  enforce_api_host_isolation?: number
+}
+
+export interface PlatformPricingModelOption {
+  model_name: string
+  quota_type: number
+  model_price: number
+  model_ratio: number
+}

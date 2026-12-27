@@ -27,8 +27,10 @@ import { Combobox } from '@/components/ui/combobox'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
+import { resolvePreferredAgentOrigin } from '@/features/agent/lib/helpers' // FORK-MOUNT: agent
 import { getUserModels } from '@/lib/api'
 import { requireServerSuccess } from '@/lib/server-error-message'
+import { useAuthStore } from '@/stores/auth-store' // FORK-MOUNT: agent
 
 const APP_CONFIGS = {
   claude: {
@@ -56,6 +58,11 @@ const APP_CONFIGS = {
 type AppType = keyof typeof APP_CONFIGS
 
 function getServerAddress(): string {
+  // FORK-MOUNT: agent
+  const agentOrigin = resolvePreferredAgentOrigin(
+    useAuthStore.getState().auth.user?.agent_info
+  )
+  if (agentOrigin) return agentOrigin
   try {
     const raw = localStorage.getItem('status')
     if (raw) {

@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { queryOptions, type QueryClient } from '@tanstack/react-query'
 
+import type { AgentSiteInfo } from '@/features/agent/types' // FORK-MOUNT: agent
 import { getStatus } from '@/lib/api'
 import { DEFAULT_SYSTEM_NAME, DEFAULT_LOGO } from '@/lib/constants'
 import {
@@ -100,6 +101,8 @@ export function mapStatusDataToConfig(
       | boolean
       | undefined,
     currency,
+    // FORK-MOUNT: agent
+    agentSite: data.agent_site as AgentSiteInfo | undefined,
   }
 }
 

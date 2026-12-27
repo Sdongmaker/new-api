@@ -47,6 +47,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { resolvePreferredAgentOrigin } from '@/features/agent/lib/helpers' // FORK-MOUNT: agent
 import { useChatPresets } from '@/features/chat/hooks/use-chat-presets'
 import { resolveChatUrl, type ChatPreset } from '@/features/chat/lib/chat-links'
 import { sendToFluent } from '@/features/chat/lib/send-to-fluent'
@@ -64,6 +65,11 @@ import { apiKeySchema } from '../types'
 import { useApiKeys } from './api-keys-provider'
 
 function getServerAddress(): string {
+  // FORK-MOUNT: agent
+  const agentOrigin = resolvePreferredAgentOrigin(
+    useAuthStore.getState().auth.user?.agent_info
+  )
+  if (agentOrigin) return agentOrigin
   try {
     const raw = localStorage.getItem('status')
     if (raw) {
