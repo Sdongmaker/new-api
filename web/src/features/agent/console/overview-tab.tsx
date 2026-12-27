@@ -22,6 +22,7 @@ import {
   ArrowRight,
   Clock,
   HelpCircle,
+  Network,
   Palette,
   RefreshCw,
   Rocket,
@@ -54,7 +55,7 @@ import { useAuthStore } from '@/stores/auth-store'
 
 import { getAgentOverview } from '../api'
 import { ReconcilePanel } from '../components/reconcile-panel'
-import { AGENT_QUERY_KEYS } from '../constants'
+import { AGENT_LEVEL, AGENT_QUERY_KEYS } from '../constants'
 
 const QUICK_START_DISMISS_KEY = 'agent_console_quick_start_dismissed'
 
@@ -62,7 +63,9 @@ export function AgentOverviewTab() {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const navigate = useNavigate()
-  const subdomainUrl = useAuthStore((s) => s.auth.user?.agent_info?.subdomain_url)
+  const agentInfo = useAuthStore((s) => s.auth.user?.agent_info)
+  const subdomainUrl = agentInfo?.subdomain_url
+  const agentLevel = agentInfo?.level ?? AGENT_LEVEL.L1
   const [quickStartDismissed, setQuickStartDismissed] = useState(() => {
     try {
       return localStorage.getItem(QUICK_START_DISMISS_KEY) === '1'
@@ -86,6 +89,10 @@ export function AgentOverviewTab() {
 
   const data = overviewQuery.data
   const showQuickStart = data.total_sub_users === 0 && !quickStartDismissed
+  const directSubAgentCount = data.direct_sub_agent_count ?? 0
+  const showSubAgentsCard =
+    agentLevel < AGENT_LEVEL.L3 &&
+    (Boolean(agentInfo?.allow_create_sub_agent) || directSubAgentCount > 0)
 
   const handleDismissQuickStart = () => {
     setQuickStartDismissed(true)
@@ -235,7 +242,13 @@ export function AgentOverviewTab() {
           </Card>
         )}
 
-        <div className='grid gap-4 sm:grid-cols-2 lg:grid-cols-5'>
+        <div
+          className={
+            showSubAgentsCard
+              ? 'grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6'
+              : 'grid gap-4 sm:grid-cols-2 lg:grid-cols-5'
+          }
+        >
           <Card>
             <CardHeader className='flex flex-row items-center justify-between pb-2'>
               <CardTitle className='text-muted-foreground text-xs font-medium'>
@@ -360,6 +373,39 @@ export function AgentOverviewTab() {
               </p>
             </CardContent>
           </Card>
+
+          {showSubAgentsCard && (
+            <Card>
+              <CardHeader className='flex flex-row items-center justify-between pb-2'>
+                <CardTitle className='text-muted-foreground text-xs font-medium'>
+                  {t('Direct Sub-Agents')}
+                </CardTitle>
+                <Network
+                  className='text-muted-foreground size-4'
+                  aria-hidden='true'
+                />
+              </CardHeader>
+              <CardContent>
+                <div className='text-xl font-bold tabular-nums'>
+                  {formatNumber(directSubAgentCount, locale)}
+                  {agentInfo?.allow_create_sub_agent &&
+                    (agentInfo.max_sub_agents ?? 0) > 0 && (
+                      <span className='text-muted-foreground text-sm font-normal'>
+                        {' '}
+                        / {formatNumber(agentInfo.max_sub_agents ?? 0, locale)}
+                      </span>
+                    )}
+                </div>
+                <p className='text-muted-foreground mt-1 text-xs tabular-nums'>
+                  {t('Net transferred')}:{' '}
+                  {formatQuotaWithCurrency(
+                    data.net_transferred_to_sub_agents ?? 0,
+                    { locale }
+                  )}
+                </p>
+              </CardContent>
+            </Card>
+          )}
         </div>
 
         <ReconcilePanel

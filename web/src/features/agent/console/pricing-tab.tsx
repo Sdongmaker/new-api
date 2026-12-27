@@ -383,6 +383,11 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
     [evaluatedRows]
   )
 
+  const costFloorCount = useMemo(
+    () => catalogItems.filter((item) => item.cost_floor_triggered).length,
+    [catalogItems]
+  )
+
   const filteredRows = useMemo(() => {
     const q = modelSearch.trim().toLowerCase()
     if (!q) return evaluatedRows
@@ -610,7 +615,11 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
               <p className='text-muted-foreground mt-0.5 text-xs'>
                 {t('Default Wholesale Ratio')}:{' '}
                 <strong className='font-mono'>
-                  {formatRatioNumber(catalogQuery.data?.default_wholesale_ratio)}x
+                  {formatRatioNumber(
+                    catalogQuery.data?.effective_default_wholesale_ratio ??
+                      catalogQuery.data?.default_wholesale_ratio
+                  )}
+                  x
                 </strong>
                 {selectedTemplate && (
                   <>
@@ -656,6 +665,23 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
                 )}
               </AlertDescription>
             </Alert>
+
+            {costFloorCount > 0 && (
+              <Alert variant='destructive'>
+                <AlertTriangle className='size-4' aria-hidden='true' />
+                <AlertTitle>
+                  {t(
+                    'Cost Floor Active on {{count}} model(s) (0% Margin)',
+                    { count: costFloorCount }
+                  )}
+                </AlertTitle>
+                <AlertDescription>
+                  {t(
+                    'Your upstream wholesale cost increased above one or more retail prices. Runtime protection floors billing at wholesale cost (0% profit) until you raise your retail prices above wholesale cost.'
+                  )}
+                </AlertDescription>
+              </Alert>
+            )}
 
             {invalidCount > 0 && (
               <Alert variant='destructive'>
@@ -749,14 +775,24 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
                             <TableRow
                               key={item.model_name}
                               className={
-                                !evaluation.valid
+                                !evaluation.valid || item.cost_floor_triggered
                                   ? 'bg-destructive/5'
                                   : undefined
                               }
                             >
                               <TableCell>
-                                <div className='font-mono text-xs font-medium'>
-                                  {item.model_name}
+                                <div className='flex flex-wrap items-center gap-1.5'>
+                                  <span className='font-mono text-xs font-medium'>
+                                    {item.model_name}
+                                  </span>
+                                  {item.cost_floor_triggered && (
+                                    <Badge
+                                      variant='destructive'
+                                      className='text-[10px]'
+                                    >
+                                      {t('Cost Floor Active (0% Margin)')}
+                                    </Badge>
+                                  )}
                                 </div>
                                 <div className='text-muted-foreground text-[11px]'>
                                   {item.supports_fixed_price

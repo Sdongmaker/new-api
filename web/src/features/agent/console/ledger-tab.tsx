@@ -137,9 +137,33 @@ export function AgentLedgerTab() {
       },
       {
         id: 'sub_user',
-        header: t('Customer'),
+        header: t('Customer / Agent'),
         cellClassName: 'text-xs',
         cell: (row) => {
+          if (row.related_agent_id && row.related_agent_id > 0) {
+            if (row.related_agent_name || row.related_agent_code) {
+              return (
+                <span>
+                  <span className='font-medium'>
+                    {row.related_agent_name || `#${row.related_agent_id}`}
+                  </span>
+                  {row.related_agent_code && (
+                    <>
+                      {' '}
+                      <span className='text-muted-foreground font-mono'>
+                        ({row.related_agent_code})
+                      </span>
+                    </>
+                  )}
+                </span>
+              )
+            }
+            return (
+              <span className='font-mono'>
+                {t('Agent')} #{row.related_agent_id}
+              </span>
+            )
+          }
           if (row.sub_user_id <= 0) return '-'
           if (row.sub_username) {
             return (
@@ -181,12 +205,21 @@ export function AgentLedgerTab() {
       },
       {
         id: 'sub_balance',
-        header: t('Customer Before -> After'),
+        header: t('Counterparty Before -> After'),
         cellClassName: 'text-xs tabular-nums whitespace-nowrap',
-        cell: (row) =>
-          row.sub_user_id > 0
-            ? `${formatQuotaWithCurrency(row.sub_quota_before, { locale })} -> ${formatQuotaWithCurrency(row.sub_quota_after, { locale })}`
-            : '-',
+        cell: (row) => {
+          if (row.type === 'parent_fund' || row.type === 'parent_recall') {
+            return '-'
+          }
+          if (
+            row.sub_user_id > 0 ||
+            row.type === 'transfer_to_sub_agent' ||
+            row.type === 'recall_from_sub_agent'
+          ) {
+            return `${formatQuotaWithCurrency(row.sub_quota_before, { locale })} -> ${formatQuotaWithCurrency(row.sub_quota_after, { locale })}`
+          }
+          return '-'
+        },
       },
       {
         id: 'idempotency_key',

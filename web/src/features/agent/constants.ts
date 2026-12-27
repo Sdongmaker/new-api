@@ -24,6 +24,21 @@ export const AGENT_STATUS = {
   DISABLED: 3,
 } as const
 
+export const AGENT_LEVEL = {
+  L1: 1,
+  L2: 2,
+  L3: 3,
+} as const
+
+export const AGENT_LEVEL_META: Record<
+  number,
+  { labelKey: string; variant: StatusVariant }
+> = {
+  [AGENT_LEVEL.L1]: { labelKey: 'L1', variant: 'info' },
+  [AGENT_LEVEL.L2]: { labelKey: 'L2', variant: 'purple' },
+  [AGENT_LEVEL.L3]: { labelKey: 'L3', variant: 'teal' },
+}
+
 export const AGENT_STATUS_META: Record<
   number,
   { labelKey: string; variant: StatusVariant }
@@ -126,11 +141,32 @@ export const LEDGER_TYPE_META: Record<
     variant: 'success',
     sign: '+',
   },
+  transfer_to_sub_agent: {
+    labelKey: 'Transfer to Sub-Agent',
+    variant: 'blue',
+    sign: '-',
+  },
+  recall_from_sub_agent: {
+    labelKey: 'Recall from Sub-Agent',
+    variant: 'teal',
+    sign: '+',
+  },
+  parent_fund: {
+    labelKey: 'Parent Agent Fund',
+    variant: 'success',
+    sign: '+',
+  },
+  parent_recall: {
+    labelKey: 'Parent Agent Recall',
+    variant: 'warning',
+    sign: '-',
+  },
 }
 
 export const AGENT_CONSOLE_TABS = [
   'overview',
   'sub-users',
+  'sub-agents',
   'pricing',
   'ledger',
   'profits',
@@ -146,6 +182,7 @@ export const AGENT_CONSOLE_TAB_META: Record<
 > = {
   overview: { labelKey: 'Overview & Reconciliation' },
   'sub-users': { labelKey: 'Customers' },
+  'sub-agents': { labelKey: 'Sub-Agents' },
   pricing: { labelKey: 'Pricing Templates' },
   ledger: { labelKey: 'Transfer Ledger' },
   profits: { labelKey: 'Profit Details' },
@@ -174,6 +211,11 @@ export const AUDIT_ACTION_LABEL_KEYS: Record<string, string> = {
   'sub_user.reset_password': 'Reset Customer Password',
   'sub_user.transfer': 'Allocate Quota',
   'sub_user.recall': 'Recall Quota',
+  'sub_agent.create': 'Create Sub-Agent',
+  'sub_agent.update': 'Update Sub-Agent',
+  'sub_agent.wholesale_update': 'Update Sub-Agent Wholesale Rules',
+  'sub_agent.transfer': 'Allocate Quota to Sub-Agent',
+  'sub_agent.recall': 'Recall Quota from Sub-Agent',
   'profit.settle_now': 'Settle Due Profit Now',
 }
 
@@ -199,6 +241,11 @@ export const ADMIN_AUDIT_ACTION_KEYS = [
   'sub_user.reset_password',
   'sub_user.transfer',
   'sub_user.recall',
+  'sub_agent.create',
+  'sub_agent.update',
+  'sub_agent.wholesale_update',
+  'sub_agent.transfer',
+  'sub_agent.recall',
 ] as const
 
 export const AGENT_AUDIT_ACTION_KEYS = [
@@ -207,6 +254,11 @@ export const AGENT_AUDIT_ACTION_KEYS = [
   'sub_user.reset_password',
   'sub_user.transfer',
   'sub_user.recall',
+  'sub_agent.create',
+  'sub_agent.update',
+  'sub_agent.wholesale_update',
+  'sub_agent.transfer',
+  'sub_agent.recall',
   'pricing.template_create',
   'pricing.template_update',
   'pricing.template_delete',
@@ -222,6 +274,7 @@ export const AUDIT_TARGET_TYPE_LABEL_KEYS: Record<string, string> = {
   agent: 'Agent',
   agent_application: 'Application',
   sub_user: 'Customer',
+  sub_agent: 'Sub-Agent',
   domain: 'Portal & Domain',
   pricing_template: 'Pricing Template',
   price_rule: 'Price Rule',
@@ -245,6 +298,8 @@ export const AGENT_QUERY_KEYS = {
   adminWholesaleRules: (id: number) =>
     ['agent', 'admin', 'wholesale-rules', id] as const,
   adminReconcile: (id: number) => ['agent', 'admin', 'reconcile', id] as const,
+  adminTreeReconcile: (id: number) =>
+    ['agent', 'admin', 'reconcile-tree', id] as const,
   adminReservedPrefixes: ['agent', 'admin', 'reserved-prefixes'] as const,
   adminAuditLogs: (params: Record<string, unknown>) =>
     ['agent', 'admin', 'audit-logs', params] as const,
@@ -257,6 +312,12 @@ export const AGENT_QUERY_KEYS = {
     ['agent', 'console', 'sub-users', params] as const,
   subUserLogs: (userId: number, params: Record<string, unknown>) =>
     ['agent', 'console', 'sub-user-logs', userId, params] as const,
+  subAgents: (params: Record<string, unknown>) =>
+    ['agent', 'console', 'sub-agents', params] as const,
+  subAgentWholesaleRules: (id: number) =>
+    ['agent', 'console', 'sub-agent-wholesale-rules', id] as const,
+  subAgentReconcile: (id: number) =>
+    ['agent', 'console', 'sub-agent-reconcile', id] as const,
   pricingCatalog: ['agent', 'console', 'pricing-catalog'] as const,
   pricingTemplates: ['agent', 'console', 'pricing-templates'] as const,
   pricingTemplateRules: (templateId: number) =>

@@ -50,6 +50,27 @@ export function generateIdempotencyKey(prefix = 'ag'): string {
 
 const NON_EPAY_PAYMENT_METHODS = new Set(['stripe', 'waffo', 'waffo_pancake'])
 
+export function extractRootDomainFromSubdomainUrl(
+  subdomainUrl?: string,
+  prefix?: string
+): string {
+  if (!subdomainUrl) return '28.al'
+  try {
+    const hostname = new URL(subdomainUrl).hostname.toLowerCase()
+    const cleanPrefix = (prefix ?? '').trim().toLowerCase()
+    if (cleanPrefix && hostname.startsWith(`${cleanPrefix}.`)) {
+      return hostname.slice(cleanPrefix.length + 1)
+    }
+    const dotIdx = hostname.indexOf('.')
+    if (dotIdx > 0 && dotIdx < hostname.length - 1) {
+      return hostname.slice(dotIdx + 1)
+    }
+  } catch {
+    // Fallback to default root domain when URL is unparseable.
+  }
+  return '28.al'
+}
+
 export function normalizeSubdomainPrefixInput(
   raw: string,
   rootDomain?: string
@@ -208,13 +229,21 @@ export function canUseAgentOnlineWallet(
 ): boolean {
   if (!agentInfo) return false
   if (agentInfo.is_agent) {
-    return (
-      agentInfo.agent_status === undefined ||
-      agentInfo.agent_status === AGENT_STATUS.ACTIVE
-    )
+    const effectiveStatus =
+      agentInfo.effective_status ?? agentInfo.agent_status ?? AGENT_STATUS.ACTIVE
+    if (effectiveStatus !== AGENT_STATUS.ACTIVE) {
+      return false
+    }
+    const effectiveSelfOnline =
+      agentInfo.effective_allow_self_online_topup ??
+      agentInfo.allow_self_online_topup
+    return effectiveSelfOnline !== false
   }
   if (agentInfo.is_sub_user) {
-    return agentInfo.allow_sub_online_topup === true
+    return (
+      (agentInfo.effective_allow_sub_online_topup ??
+        agentInfo.allow_sub_online_topup) === true
+    )
   }
   return false
 }
@@ -443,6 +472,21 @@ export function formatAgentLedgerRemark(
   }
   if (trimmed === 'Async task recalculation profit adjustment') {
     return t('Async task recalculation profit adjustment')
+  }
+  if (trimmed === 'Initial transfer on child agent creation') {
+    return t('Initial transfer on child agent creation')
+  }
+  if (trimmed === 'Transfer to sub-agent') {
+    return t('Transfer to sub-agent')
+  }
+  if (trimmed === 'Recall from sub-agent') {
+    return t('Recall from sub-agent')
+  }
+  if (trimmed === 'Parent fund') {
+    return t('Parent agent fund')
+  }
+  if (trimmed === 'Parent recall') {
+    return t('Parent agent recall')
   }
   const subMatch = SUB_TOPUP_REMARK_RE.exec(trimmed)
   if (subMatch) {

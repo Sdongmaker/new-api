@@ -259,9 +259,13 @@ export function WholesaleRulesDrawer(props: WholesaleRulesDrawerProps) {
                 </p>
                 <ul className='list-disc pl-4 text-xs'>
                   {warnings.map((w) => (
-                    <li key={`${w.template_id}-${w.model_name}`}>
-                      {w.template_name} · {w.model_name} ({t('Wholesale')}{' '}
-                      {w.wholesale_eff} &gt; {t('Retail')} {w.retail_eff})
+                    <li
+                      key={`${w.child_agent_id ?? 0}-${w.template_id ?? 0}-${w.model_name}-${w.wholesale_eff}-${w.retail_eff}`}
+                    >
+                      {w.child_agent_name ? `${w.child_agent_name} · ` : ''}
+                      {w.template_name ? `${w.template_name} · ` : ''}
+                      {w.model_name} ({t('Wholesale')} {w.wholesale_eff} &gt;{' '}
+                      {t('Retail')} {w.retail_eff})
                     </li>
                   ))}
                 </ul>

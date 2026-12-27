@@ -50,6 +50,23 @@ export function AgentContactRechargeCard(props: AgentContactRechargeCardProps) {
   const apiBaseUrl = resolvePreferredAgentApiBaseUrl(props.agentInfo)
 
   if (props.agentInfo.is_agent) {
+    const isSubLevelAgent = (props.agentInfo.level ?? 1) > 1
+    const isSelfTopUpDisabled =
+      props.agentInfo.effective_allow_self_online_topup === false ||
+      props.agentInfo.allow_self_online_topup === false
+    let description = t(
+      'Online self-funding is unavailable while your agent account is inactive or suspended. Platform administrators can still manage wallet funding for your account.'
+    )
+    if (isSelfTopUpDisabled) {
+      description = isSubLevelAgent
+        ? t(
+            'Online self-funding is disabled for your agent account. Please contact your parent agent for quota allocation.'
+          )
+        : t(
+            'Online self-funding is disabled for your agent account. Please contact the platform administrator to fund your wallet.'
+          )
+    }
+
     return (
       <Card>
         <CardHeader>
@@ -57,11 +74,7 @@ export function AgentContactRechargeCard(props: AgentContactRechargeCardProps) {
             <Building2 className='size-4' aria-hidden='true' />
             {t('Agent Prepaid Wallet Pool')}
           </CardTitle>
-          <CardDescription>
-            {t(
-              'Online self-funding is unavailable while your agent account is inactive or suspended. Platform administrators can still manage wallet funding for your account.'
-            )}
-          </CardDescription>
+          <CardDescription>{description}</CardDescription>
         </CardHeader>
         <CardContent className='flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between'>
           <div className='space-y-1 text-sm'>

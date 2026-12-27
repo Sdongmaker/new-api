@@ -53,6 +53,8 @@ import {
 import {
   AGENT_APPLICATION_STATUS,
   AGENT_APPLICATION_STATUS_META,
+  AGENT_LEVEL,
+  AGENT_LEVEL_META,
   AGENT_QUERY_KEYS,
   AGENT_STATUS,
   AGENT_STATUS_META,
@@ -150,9 +152,12 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
         (subdomainUrl.startsWith('https://') ||
           subdomainUrl.startsWith('http://'))
     )
-    const statusCode = agentInfo.agent_status ?? AGENT_STATUS.ACTIVE
+    const statusCode =
+      agentInfo.effective_status ?? agentInfo.agent_status ?? AGENT_STATUS.ACTIVE
     const statusMeta =
       AGENT_STATUS_META[statusCode] ?? AGENT_STATUS_META[AGENT_STATUS.ACTIVE]
+    const levelCode = agentInfo.level ?? AGENT_LEVEL.L1
+    const levelMeta = AGENT_LEVEL_META[levelCode] ?? AGENT_LEVEL_META[1]
     const isActive = statusCode === AGENT_STATUS.ACTIVE
     const isSuspended = statusCode === AGENT_STATUS.SUSPENDED
     const isDisabled = statusCode === AGENT_STATUS.DISABLED
@@ -192,6 +197,11 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
                   {agentInfo.agent_brand_name}
                 </span>
               )}
+              <StatusBadge
+                variant={levelMeta.variant}
+                label={t(levelMeta.labelKey)}
+                copyable={false}
+              />
               {agentInfo.agent_code && (
                 <StatusBadge
                   variant='neutral'

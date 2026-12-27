@@ -16,8 +16,10 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useQuery } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import { AlertTriangle, ExternalLink } from 'lucide-react'
+import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { CopyButton } from '@/components/copy-button'
@@ -28,9 +30,13 @@ import { Button } from '@/components/ui/button'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useAuthStore } from '@/stores/auth-store'
 
+import { getAgentOverview } from '../api'
 import {
   AGENT_CONSOLE_TABS,
   AGENT_CONSOLE_TAB_META,
+  AGENT_LEVEL,
+  AGENT_LEVEL_META,
+  AGENT_QUERY_KEYS,
   AGENT_STATUS,
   AGENT_STATUS_META,
   type AgentConsoleTab,
@@ -41,6 +47,7 @@ import { AgentOverviewTab } from './overview-tab'
 import { AgentPricingTab } from './pricing-tab'
 import { AgentProfitsTab } from './profits-tab'
 import { AgentSiteConfigTab } from './site-config-tab'
+import { AgentSubAgentsTab } from './sub-agents-tab'
 import { AgentSubUsersTab } from './sub-users-tab'
 
 interface AgentConsoleProps {
@@ -51,16 +58,52 @@ export function AgentConsole(props: AgentConsoleProps) {
   const { t } = useTranslation()
   const navigate = useNavigate()
   const agentInfo = useAuthStore((s) => s.auth.user?.agent_info)
-  const agentStatus = agentInfo?.agent_status ?? AGENT_STATUS.ACTIVE
-  const isSuspended = agentStatus === AGENT_STATUS.SUSPENDED
-  const statusMeta = AGENT_STATUS_META[agentStatus]
+  const agentLevel = agentInfo?.level ?? AGENT_LEVEL.L1
+  const levelMeta = AGENT_LEVEL_META[agentLevel] ?? AGENT_LEVEL_META[1]
+  const rawStatus = agentInfo?.agent_status ?? AGENT_STATUS.ACTIVE
+  const effectiveStatus = agentInfo?.effective_status ?? rawStatus
+  const isSuspended = effectiveStatus === AGENT_STATUS.SUSPENDED
+  const isParentCascaded = isSuspended && rawStatus !== AGENT_STATUS.SUSPENDED
+  const statusMeta = AGENT_STATUS_META[effectiveStatus]
+
+  const overviewQuery = useQuery({
+    queryKey: AGENT_QUERY_KEYS.overview,
+    queryFn: getAgentOverview,
+    enabled: Boolean(agentInfo?.is_agent) && agentLevel < AGENT_LEVEL.L3,
+    staleTime: 30 * 1000,
+  })
+  const directSubAgentCount = overviewQuery.data?.direct_sub_agent_count ?? 0
+
+  const showSubAgentsTab =
+    agentLevel < AGENT_LEVEL.L3 &&
+    (Boolean(agentInfo?.allow_create_sub_agent) || directSubAgentCount > 0)
+
+  const visibleTabs = useMemo(
+    () =>
+      AGENT_CONSOLE_TABS.filter((tabId) =>
+        tabId === 'sub-agents' ? showSubAgentsTab : true
+      ),
+    [showSubAgentsTab]
+  )
+
+  const resolvedTab: AgentConsoleTab =
+    props.activeTab === 'sub-agents' && !showSubAgentsTab
+      ? 'overview'
+      : props.activeTab
 
   const renderTabBody = () => {
-    switch (props.activeTab) {
+    switch (resolvedTab) {
       case 'overview':
         return <AgentOverviewTab />
       case 'sub-users':
         return <AgentSubUsersTab readOnly={isSuspended} />
+      case 'sub-agents':
+        return (
+          <AgentSubAgentsTab
+            readOnly={isSuspended}
+            directSubAgentCount={overviewQuery.data?.direct_sub_agent_count}
+          />
+        )
       case 'pricing':
         return <AgentPricingTab readOnly={isSuspended} />
       case 'ledger':
@@ -79,6 +122,11 @@ export function AgentConsole(props: AgentConsoleProps) {
       <SectionPageLayout.Title>
         <span className='flex flex-wrap items-center gap-2'>
           {t('Agent Console')}
+          <StatusBadge
+            variant={levelMeta.variant}
+            label={t(levelMeta.labelKey)}
+            copyable={false}
+          />
           {agentInfo?.agent_code && (
             <span className='text-muted-foreground font-mono text-xs font-normal'>
               {agentInfo.agent_code}
@@ -86,7 +134,11 @@ export function AgentConsole(props: AgentConsoleProps) {
           )}
           <StatusBadge
             variant={statusMeta?.variant ?? 'neutral'}
-            label={t(statusMeta?.labelKey ?? 'Active')}
+            label={
+              isParentCascaded
+                ? t('Suspended (via Parent)')
+                : t(statusMeta?.labelKey ?? 'Active')
+            }
             copyable={false}
           />
         </span>
@@ -124,7 +176,11 @@ export function AgentConsole(props: AgentConsoleProps) {
           {isSuspended && (
             <Alert variant='destructive'>
               <AlertTriangle className='size-4' aria-hidden='true' />
-              <AlertTitle>{t('Agent Account Suspended')}</AlertTitle>
+              <AlertTitle>
+                {isParentCascaded
+                  ? t('Agent Account Suspended (via Parent)')
+                  : t('Agent Account Suspended')}
+              </AlertTitle>
               <AlertDescription>
                 {t(
                   'Your agent account is currently suspended. Read-only overview, reconciliation, ledger, profit, and audit views remain accessible, while write operations are disabled.'
@@ -136,7 +192,7 @@ export function AgentConsole(props: AgentConsoleProps) {
           <div className='relative'>
             <div className='overflow-x-auto pb-1 pr-6 sm:pr-0'>
               <Tabs
-                value={props.activeTab}
+                value={resolvedTab}
                 onValueChange={(nextTab) => {
                   void navigate({
                     to: '/agent/$tab',
@@ -145,7 +201,7 @@ export function AgentConsole(props: AgentConsoleProps) {
                 }}
               >
                 <TabsList className='w-max min-w-full justify-start sm:min-w-0'>
-                  {AGENT_CONSOLE_TABS.map((tabId) => (
+                  {visibleTabs.map((tabId) => (
                     <TabsTrigger key={tabId} value={tabId} className='px-3'>
                       {t(AGENT_CONSOLE_TAB_META[tabId].labelKey)}
                     </TabsTrigger>

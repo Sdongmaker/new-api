@@ -78,6 +78,8 @@ import {
 import { ServerPagination } from '../components/server-pagination'
 import {
   AGENT_APPLICATION_STATUS,
+  AGENT_LEVEL,
+  AGENT_LEVEL_META,
   AGENT_QUERY_KEYS,
   AGENT_STATUS,
   AGENT_STATUS_META,
@@ -108,6 +110,7 @@ export function AdminAgentsPage() {
   const [pageSize, setPageSize] = useState(20)
   const [keyword, setKeyword] = useState('')
   const [statusFilter, setStatusFilter] = useState<string>('all')
+  const [levelFilter, setLevelFilter] = useState<string>('all')
   const debouncedKeyword = useDebounce(keyword, 300)
 
   const [formOpen, setFormOpen] = useState(false)
@@ -144,6 +147,7 @@ export function AdminAgentsPage() {
     p: page,
     page_size: pageSize,
     status: statusFilter !== 'all' ? Number(statusFilter) : undefined,
+    level: levelFilter !== 'all' ? Number(levelFilter) : undefined,
     keyword: debouncedKeyword.trim() || undefined,
   }
 
@@ -174,31 +178,79 @@ export function AdminAgentsPage() {
     [t]
   )
 
+  const levelFilterItems = useMemo<Record<string, string>>(
+    () => ({
+      all: t('All Levels'),
+      [String(AGENT_LEVEL.L1)]: t('L1'),
+      [String(AGENT_LEVEL.L2)]: t('L2'),
+      [String(AGENT_LEVEL.L3)]: t('L3'),
+    }),
+    [t]
+  )
+
   const columns = useMemo<StaticDataTableColumn<AdminAgentSummary>[]>(
     () => [
       {
         id: 'code',
         header: t('Code / Agent'),
-        cell: (row) => (
-          <div className='min-w-0'>
-            <div className='flex items-center gap-1.5'>
-              <span className='font-mono text-xs font-semibold'>
-                {row.code}
-              </span>
-              <span className='truncate font-medium'>{row.name}</span>
+        cell: (row) => {
+          const level = row.level ?? AGENT_LEVEL.L1
+          const levelMeta = AGENT_LEVEL_META[level] ?? AGENT_LEVEL_META[1]
+          return (
+            <div className='min-w-0'>
+              <div className='flex items-center gap-1.5'>
+                <StatusBadge
+                  variant={levelMeta.variant}
+                  label={t(levelMeta.labelKey)}
+                  copyable={false}
+                />
+                <span className='font-mono text-xs font-semibold'>
+                  {row.code}
+                </span>
+                <span className='max-w-36 truncate font-medium'>
+                  {row.name}
+                </span>
+              </div>
+              <div className='text-muted-foreground text-xs'>
+                @{row.username || `#${row.user_id}`}
+              </div>
             </div>
-            <div className='text-muted-foreground text-xs'>
-              @{row.username || `#${row.user_id}`}
+          )
+        },
+      },
+      {
+        id: 'parent',
+        header: t('Parent Agent'),
+        cellClassName: 'text-xs',
+        cell: (row) => {
+          const level = row.level ?? AGENT_LEVEL.L1
+          if (level <= 1 || !row.parent_agent_id) {
+            return (
+              <Badge variant='outline' className='text-[10px] font-normal'>
+                {t('Platform')}
+              </Badge>
+            )
+          }
+          return (
+            <div className='min-w-0'>
+              <div className='max-w-28 truncate font-medium'>
+                {row.parent_name || `#${row.parent_agent_id}`}
+              </div>
+              {row.parent_code && (
+                <div className='text-muted-foreground font-mono text-[11px]'>
+                  {row.parent_code}
+                </div>
+              )}
             </div>
-          </div>
-        ),
+          )
+        },
       },
       {
         id: 'subdomain',
         header: t('Dedicated Domain'),
         cell: (row) => (
           <div className='flex items-center gap-1'>
-            <code className='bg-muted rounded px-1.5 py-0.5 text-xs'>
+            <code className='bg-muted max-w-40 truncate rounded px-1.5 py-0.5 text-xs'>
               {row.subdomain_url}
             </code>
             <CopyButton
@@ -213,12 +265,21 @@ export function AdminAgentsPage() {
         id: 'status',
         header: t('Status'),
         cell: (row) => {
-          const meta = AGENT_STATUS_META[row.status]
+          const effStatus = row.effective_status ?? row.status
+          const isCascaded = effStatus !== row.status
+          const meta = AGENT_STATUS_META[effStatus]
+          let statusLabel = t(meta?.labelKey ?? 'Unknown')
+          if (isCascaded) {
+            statusLabel =
+              effStatus === AGENT_STATUS.DISABLED
+                ? t('Disabled (via Parent)')
+                : t('Suspended (via Parent)')
+          }
           return (
             <div className='flex flex-col items-start gap-1'>
               <StatusBadge
                 variant={meta?.variant ?? 'neutral'}
-                label={t(meta?.labelKey ?? 'Unknown')}
+                label={statusLabel}
                 copyable={false}
               />
               {row.allow_sub_online_topup === false && (
@@ -250,9 +311,27 @@ export function AdminAgentsPage() {
         id: 'sub_users',
         header: t('Sub-Users'),
         className: 'text-right',
-        cellClassName: 'text-right tabular-nums',
-        cell: (row) =>
-          `${formatNumber(row.sub_user_count, locale)} / ${formatNumber(row.max_sub_users, locale)}`,
+        cellClassName: 'text-right tabular-nums text-xs',
+        cell: (row) => {
+          const level = row.level ?? AGENT_LEVEL.L1
+          const directSubAgents = row.direct_sub_agent_count ?? 0
+          return (
+            <div className='flex flex-col items-end gap-1'>
+              <span>
+                {formatNumber(row.sub_user_count, locale)} /{' '}
+                {formatNumber(row.max_sub_users, locale)}
+              </span>
+              {level < AGENT_LEVEL.L3 &&
+                (directSubAgents > 0 || (row.allow_create_sub_agent ?? 0) !== 0) && (
+                  <Badge variant='outline' className='text-[10px] font-normal'>
+                    {t('Sub-Agents: {{count}}', {
+                      count: formatNumber(directSubAgents, locale),
+                    })}
+                  </Badge>
+                )}
+            </div>
+          )
+        },
       },
       {
         id: 'profits',
@@ -282,8 +361,9 @@ export function AdminAgentsPage() {
         header: t('Actions'),
         className: 'text-right',
         cellClassName: 'text-right',
-        cell: (row) =>
-          isRoot ? (
+        cell: (row) => {
+          const isLevel1 = (row.level ?? AGENT_LEVEL.L1) === AGENT_LEVEL.L1
+          return isRoot ? (
             <div className='flex items-center justify-end gap-1'>
               <Button
                 type='button'
@@ -298,16 +378,18 @@ export function AdminAgentsPage() {
                 <Edit3 className='size-3.5' aria-hidden='true' />
                 {t('Edit')}
               </Button>
-              <Button
-                type='button'
-                size='sm'
-                variant='ghost'
-                title={t('Fund / Deduct')}
-                onClick={() => setFundingAgent(row)}
-              >
-                <Wallet className='size-3.5' aria-hidden='true' />
-                {t('Fund')}
-              </Button>
+              {isLevel1 && (
+                <Button
+                  type='button'
+                  size='sm'
+                  variant='ghost'
+                  title={t('Fund / Deduct')}
+                  onClick={() => setFundingAgent(row)}
+                >
+                  <Wallet className='size-3.5' aria-hidden='true' />
+                  {t('Fund')}
+                </Button>
+              )}
               <DropdownMenu>
                 <DropdownMenuTrigger
                   render={
@@ -363,7 +445,8 @@ export function AdminAgentsPage() {
                 {t('Reconcile')}
               </Button>
             </div>
-          ),
+          )
+        },
       },
     ],
     [isRoot, locale, t]
@@ -489,6 +572,34 @@ export function AdminAgentsPage() {
                       </SelectItem>
                       <SelectItem value={String(AGENT_STATUS.DISABLED)}>
                         {t('Disabled')}
+                      </SelectItem>
+                    </SelectContent>
+                  </Select>
+
+                  <Select
+                    value={levelFilter}
+                    items={levelFilterItems}
+                    onValueChange={(v) => {
+                      if (!v) return
+                      setLevelFilter(v)
+                      setPage(1)
+                    }}
+                  >
+                    <SelectTrigger className='w-36'>
+                      <SelectValue>
+                        {levelFilterItems[levelFilter] ?? t('All Levels')}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value='all'>{t('All Levels')}</SelectItem>
+                      <SelectItem value={String(AGENT_LEVEL.L1)}>
+                        {t('L1')}
+                      </SelectItem>
+                      <SelectItem value={String(AGENT_LEVEL.L2)}>
+                        {t('L2')}
+                      </SelectItem>
+                      <SelectItem value={String(AGENT_LEVEL.L3)}>
+                        {t('L3')}
                       </SelectItem>
                     </SelectContent>
                   </Select>

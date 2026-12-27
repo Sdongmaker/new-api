@@ -116,6 +116,22 @@ export function AgentProfitsTab() {
     [selectedProfit]
   )
 
+  const selectedProfitDescription = useMemo(() => {
+    if (!selectedProfit) return ''
+    let sourceLabel = `#${selectedProfit.sub_user_id}`
+    if (selectedProfit.is_leaf_hop === 0) {
+      if (selectedProfit.child_agent_name && selectedProfit.child_agent_code) {
+        sourceLabel = `${selectedProfit.child_agent_name} (${selectedProfit.child_agent_code})`
+      } else {
+        sourceLabel =
+          selectedProfit.child_agent_name ||
+          selectedProfit.child_agent_code ||
+          t('Sub-Agent Override')
+      }
+    }
+    return `${selectedProfit.model_name} · ${sourceLabel} · ${formatTimestampToDate(selectedProfit.created_at)}`
+  }, [selectedProfit, t])
+
   const columns = useMemo<StaticDataTableColumn<AgentProfitRecord>[]>(
     () => [
       {
@@ -140,9 +156,43 @@ export function AgentProfitsTab() {
       },
       {
         id: 'sub_user',
-        header: t('Customer ID'),
-        cellClassName: 'font-mono text-xs',
-        cell: (row) => `#${row.sub_user_id}`,
+        header: t('Source'),
+        cellClassName: 'text-xs',
+        cell: (row) => {
+          const isOverride = row.is_leaf_hop === 0
+          const isAgentSelf = row.consume_source === 'agent_self'
+          if (isOverride) {
+            const childLabel =
+              row.child_agent_name && row.child_agent_code
+                ? `${row.child_agent_name} (${row.child_agent_code})`
+                : row.child_agent_name ||
+                  row.child_agent_code ||
+                  (row.child_agent_id ? `#${row.child_agent_id}` : '-')
+            return (
+              <div className='space-y-0.5'>
+                <div className='flex flex-wrap items-center gap-1'>
+                  <Badge variant='secondary' className='text-[10px]'>
+                    {t('Sub-Agent Override')}
+                  </Badge>
+                  {isAgentSelf && (
+                    <Badge variant='outline' className='text-[10px]'>
+                      {t('Sub-Agent Self-Use')}
+                    </Badge>
+                  )}
+                </div>
+                <div className='font-medium'>{childLabel}</div>
+              </div>
+            )
+          }
+          return (
+            <div className='space-y-0.5'>
+              <Badge variant='outline' className='text-[10px]'>
+                {t('Direct Customer')}
+              </Badge>
+              <div className='font-mono'>#{row.sub_user_id}</div>
+            </div>
+          )
+        },
       },
       {
         id: 'retail_quota',
@@ -351,11 +401,7 @@ export function AgentProfitsTab() {
         <SheetContent side='right' className='w-full sm:max-w-xl'>
           <SheetHeader>
             <SheetTitle>{t('Frozen Pricing Snapshot')}</SheetTitle>
-            <SheetDescription>
-              {selectedProfit
-                ? `${selectedProfit.model_name} · #${selectedProfit.sub_user_id} · ${formatTimestampToDate(selectedProfit.created_at)}`
-                : ''}
-            </SheetDescription>
+            <SheetDescription>{selectedProfitDescription}</SheetDescription>
           </SheetHeader>
 
           {selectedProfit && (
