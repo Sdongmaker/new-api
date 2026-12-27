@@ -201,3 +201,10 @@ func AllowAgentOrSubUserOnlineTopUp() gin.HandlerFunc {
 		c.Next()
 	}
 }
+
+// AgentApplicationCheckRateLimit throttles real-time availability checks to
+// 30 requests per minute per authenticated user to keep typing smooth while
+// deterring automated enumeration.
+func AgentApplicationCheckRateLimit() gin.HandlerFunc {
+	return userRateLimitFactory(30, 60, "AGENT_APP_CHECK")
+}

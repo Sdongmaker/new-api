@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -40,6 +41,8 @@ var (
 	ErrAgentNotFound                        = errors.New("agent not found")
 	ErrAgentAlreadyExists                   = errors.New("agent already exists for this user")
 	ErrAgentSubdomainTaken                  = errors.New("subdomain prefix is already in use")
+	ErrAgentNameTaken                       = errors.New("agent name is already in use")
+	ErrAgentBrandNameTaken                  = errors.New("brand name is already in use")
 	ErrAgentInvalidUser                     = errors.New("target user cannot become an agent")
 	ErrAgentUserNegativeQuota               = errors.New("target user has negative wallet balance")
 	ErrAgentUserHasActiveSubscription       = errors.New("target user has an active platform subscription")
@@ -1255,6 +1258,55 @@ func createAgentEntityForUserTx(tx *gorm.DB, targetUser *User, params CreateAgen
 	return &createdAgent, nil
 }
 
+func normalizeAgentUniqueText(raw string) string {
+	return strings.ToLower(strings.TrimSpace(raw))
+}
+
+func effectiveAgentBrandLower(brandName, name string) string {
+	if b := normalizeAgentUniqueText(brandName); b != "" {
+		return b
+	}
+	return normalizeAgentUniqueText(name)
+}
+
+func checkAgentNameConflictTx(tx *gorm.DB, name string, excludeAgentID int64) error {
+	norm := normalizeAgentUniqueText(name)
+	if norm == "" {
+		return nil
+	}
+	var count int64
+	q := tx.Model(&Agent{}).Where("LOWER(name) = ?", norm)
+	if excludeAgentID > 0 {
+		q = q.Where("id <> ?", excludeAgentID)
+	}
+	if err := q.Count(&count).Error; err != nil {
+		return err
+	}
+	if count > 0 {
+		return ErrAgentNameTaken
+	}
+	return nil
+}
+
+func checkAgentBrandNameConflictTx(tx *gorm.DB, effectiveBrand string, excludeAgentID int64) error {
+	norm := normalizeAgentUniqueText(effectiveBrand)
+	if norm == "" {
+		return nil
+	}
+	var count int64
+	q := tx.Model(&Agent{}).Where("LOWER(CASE WHEN brand_name <> '' THEN brand_name ELSE name END) = ?", norm)
+	if excludeAgentID > 0 {
+		q = q.Where("id <> ?", excludeAgentID)
+	}
+	if err := q.Count(&count).Error; err != nil {
+		return err
+	}
+	if count > 0 {
+		return ErrAgentBrandNameTaken
+	}
+	return nil
+}
+
 func CreateAgentTx(params CreateAgentParams) (*Agent, *User, error) {
 	prefix, err := agent_setting.ValidateSubdomainPrefix(params.SubdomainPrefix)
 	if err != nil {
@@ -1263,6 +1315,9 @@ func CreateAgentTx(params CreateAgentParams) (*Agent, *User, error) {
 	name := strings.TrimSpace(params.Name)
 	if name == "" {
 		return nil, nil, newAgentValidationError("Agent name is required")
+	}
+	if utf8.RuneCountInString(name) > 64 {
+		return nil, nil, newAgentValidationError("Brand name exceeds the maximum allowed length")
 	}
 	ratio := params.DefaultWholesaleRatio
 	if !params.DefaultWholesaleRatioExplicit && ratio.IsZero() {
@@ -1302,6 +1357,12 @@ func CreateAgentTx(params CreateAgentParams) (*Agent, *User, error) {
 		}
 		if prefixCount > 0 {
 			return ErrAgentSubdomainTaken
+		}
+		if err := checkAgentNameConflictTx(tx, name, 0); err != nil {
+			return err
+		}
+		if err := checkAgentBrandNameConflictTx(tx, brandName, 0); err != nil {
+			return err
 		}
 
 		if params.UserID > 0 {
@@ -1494,6 +1555,14 @@ func UpdateAgentTxWithAffected(agentID int64, params UpdateAgentParams) (*Agent,
 			if n == "" {
 				return newAgentValidationError("Agent name is required")
 			}
+			if utf8.RuneCountInString(n) > 64 {
+				return newAgentValidationError("Brand name exceeds the maximum allowed length")
+			}
+			if normalizeAgentUniqueText(n) != normalizeAgentUniqueText(before.Name) {
+				if err := checkAgentNameConflictTx(tx, n, agentID); err != nil {
+					return err
+				}
+			}
 			after.Name = n
 			updates["name"] = n
 		}
@@ -1576,7 +1645,18 @@ func UpdateAgentTxWithAffected(agentID int64, params UpdateAgentParams) (*Agent,
 			}
 		}
 		if params.BrandName != nil {
-			after.BrandName = strings.TrimSpace(*params.BrandName)
+			b := strings.TrimSpace(*params.BrandName)
+			if utf8.RuneCountInString(b) > 64 {
+				return newAgentValidationError("Brand name exceeds the maximum allowed length")
+			}
+			if b != "" &&
+				normalizeAgentUniqueText(b) != normalizeAgentUniqueText(before.BrandName) &&
+				!(before.BrandName == "" && normalizeAgentUniqueText(b) == normalizeAgentUniqueText(before.Name)) {
+				if err := checkAgentBrandNameConflictTx(tx, b, agentID); err != nil {
+					return err
+				}
+			}
+			after.BrandName = b
 			updates["brand_name"] = after.BrandName
 		}
 		if params.LogoURL != nil {

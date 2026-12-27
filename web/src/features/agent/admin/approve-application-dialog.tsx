@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { AlertTriangle } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -24,6 +25,7 @@ import { toast } from 'sonner'
 import { CopyButton } from '@/components/copy-button'
 import { Dialog } from '@/components/dialog'
 import { MultiSelect, type Option } from '@/components/multi-select'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -43,6 +45,7 @@ import {
 } from '../api'
 import { AGENT_QUERY_KEYS } from '../constants'
 import {
+  extractAgentServerConflict,
   generateIdempotencyKey,
   parseQuotaFromInput,
   validateHttpsLogoUrl,
@@ -82,7 +85,9 @@ function ApproveApplicationDialogContent(props: {
 
   const [name, setName] = useState(() => props.application.desired_name)
   const [brandName, setBrandName] = useState(
-    () => props.application.desired_name
+    () =>
+      props.application.desired_brand_name?.trim() ||
+      props.application.desired_name
   )
   const [subdomainPrefix, setSubdomainPrefix] = useState(
     () => props.application.desired_prefix
@@ -95,9 +100,14 @@ function ApproveApplicationDialogContent(props: {
   const [allowedGroups, setAllowedGroups] = useState<string[]>([])
   const [defaultSubUserGroup, setDefaultSubUserGroup] = useState('default')
   const [maxSubUsers, setMaxSubUsers] = useState('500')
-  const [logoUrl, setLogoUrl] = useState('')
+  const [logoUrl, setLogoUrl] = useState(
+    () => props.application.desired_logo_url || ''
+  )
   const [allowSelfRegister, setAllowSelfRegister] = useState(true)
   const [allowSubOnlineTopUp, setAllowSubOnlineTopUp] = useState(true)
+  const [allowSelfOnlineTopUp, setAllowSelfOnlineTopUp] = useState(true)
+  const [allowCreateSubAgent, setAllowCreateSubAgent] = useState(false)
+  const [maxSubAgents, setMaxSubAgents] = useState('0')
   const [enforceApiHostIsolation, setEnforceApiHostIsolation] = useState(false)
   const [reviewRemark, setReviewRemark] = useState('')
   const [fundUnit, setFundUnit] = useState<'usd' | 'quota'>('usd')
@@ -106,6 +116,11 @@ function ApproveApplicationDialogContent(props: {
     generateIdempotencyKey(`app-${props.application.id}`)
   )
   const [formError, setFormError] = useState<string | null>(null)
+  const [fieldErrors, setFieldErrors] = useState<{
+    name?: string
+    brandName?: string
+    subdomainPrefix?: string
+  }>({})
 
   const rotateIdempotencyKey = () => {
     setIdempotencyKey(generateIdempotencyKey(`app-${props.application.id}`))
@@ -226,6 +241,18 @@ function ApproveApplicationDialogContent(props: {
       if (!Number.isInteger(parsedMaxSub) || parsedMaxSub <= 0) {
         throw new Error(t('Max sub-users must be a positive integer'))
       }
+      let resolvedMaxSubAgents = 0
+      if (allowCreateSubAgent) {
+        const parsedMaxSubAgents = Number(maxSubAgents)
+        if (
+          !Number.isInteger(parsedMaxSubAgents) ||
+          parsedMaxSubAgents < 1 ||
+          parsedMaxSubAgents > 100
+        ) {
+          throw new Error(t('Max sub-agents must be between 1 and 100'))
+        }
+        resolvedMaxSubAgents = parsedMaxSubAgents
+      }
       if (parsedInitialFund === null || parsedInitialFund < 0) {
         throw new Error(t('Please enter a valid initial fund amount'))
       }
@@ -243,6 +270,9 @@ function ApproveApplicationDialogContent(props: {
         max_sub_users: parsedMaxSub,
         allow_self_register: allowSelfRegister ? 1 : 0,
         allow_sub_online_topup: allowSubOnlineTopUp,
+        allow_self_online_topup: allowSelfOnlineTopUp,
+        allow_create_sub_agent: allowCreateSubAgent ? 1 : 0,
+        max_sub_agents: resolvedMaxSubAgents,
         enforce_api_host_isolation: enforceApiHostIsolation ? 1 : 0,
         review_remark: reviewRemark.trim(),
         initial_fund_quota: parsedInitialFund > 0 ? parsedInitialFund : 0,
@@ -260,13 +290,50 @@ function ApproveApplicationDialogContent(props: {
       props.onOpenChange(false)
     },
     onError: (err) => {
-      setFormError(
-        getServerErrorMessage(err, t('Failed to approve application'))
+      const msg = getServerErrorMessage(
+        err,
+        t('Failed to approve application')
       )
+      setFormError(msg)
+      const conflict = extractAgentServerConflict(err, msg)
+      if (conflict?.field === 'subdomain_prefix') {
+        setFieldErrors((prev) => ({
+          ...prev,
+          subdomainPrefix: conflict.message,
+        }))
+      } else if (conflict?.field === 'name') {
+        setFieldErrors((prev) => ({ ...prev, name: conflict.message }))
+      } else if (conflict?.field === 'brand_name') {
+        setFieldErrors((prev) => ({ ...prev, brandName: conflict.message }))
+      }
     },
   })
 
   const locked = approveMutation.isPending
+  const submittedEffectiveBrand = (
+    props.application.desired_brand_name?.trim() ||
+    props.application.desired_name
+  )
+    .trim()
+    .toLowerCase()
+  const activeConflicts = {
+    prefix:
+      Boolean(props.application.conflicts?.prefix) &&
+      subdomainPrefix.trim().toLowerCase() ===
+        props.application.desired_prefix.trim().toLowerCase(),
+    name:
+      Boolean(props.application.conflicts?.name) &&
+      name.trim().toLowerCase() ===
+        props.application.desired_name.trim().toLowerCase(),
+    brandName:
+      Boolean(props.application.conflicts?.brand_name) &&
+      (brandName.trim() || name.trim()).toLowerCase() ===
+        submittedEffectiveBrand,
+  }
+  const conflictLabels: string[] = []
+  if (activeConflicts.prefix) conflictLabels.push(t('Subdomain Prefix'))
+  if (activeConflicts.name) conflictLabels.push(t('Agent Name'))
+  if (activeConflicts.brandName) conflictLabels.push(t('White-Label Brand Name'))
 
   return (
     <Dialog
@@ -293,6 +360,7 @@ function ApproveApplicationDialogContent(props: {
             type='button'
             onClick={() => {
               setFormError(null)
+              setFieldErrors({})
               approveMutation.mutate()
             }}
             disabled={locked || referenceLoading || referenceError}
@@ -318,6 +386,19 @@ function ApproveApplicationDialogContent(props: {
             {t('Retry')}
           </Button>
         </div>
+      )}
+
+      {conflictLabels.length > 0 && (
+        <Alert variant='destructive'>
+          <AlertTriangle className='size-4' aria-hidden='true' />
+          <AlertTitle>{t('Existing Agent Conflict Detected')}</AlertTitle>
+          <AlertDescription>
+            {t(
+              'The submitted {{fields}} already conflicts with an existing agent. Please adjust before approving.',
+              { fields: conflictLabels.join(' / ') }
+            )}
+          </AlertDescription>
+        </Alert>
       )}
 
       {formError && (
@@ -364,9 +445,18 @@ function ApproveApplicationDialogContent(props: {
             id='approve-agent-name'
             maxLength={64}
             disabled={locked}
+            aria-invalid={Boolean(fieldErrors.name || activeConflicts.name)}
             value={name}
-            onChange={(e) => setName(e.target.value)}
+            onChange={(e) => {
+              setName(e.target.value)
+              setFieldErrors((prev) =>
+                prev.name ? { ...prev, name: undefined } : prev
+              )
+            }}
           />
+          {fieldErrors.name && (
+            <p className='text-destructive text-xs'>{fieldErrors.name}</p>
+          )}
         </div>
 
         <div className='space-y-1.5'>
@@ -377,9 +467,20 @@ function ApproveApplicationDialogContent(props: {
             id='approve-brand-name'
             maxLength={64}
             disabled={locked}
+            aria-invalid={Boolean(
+              fieldErrors.brandName || activeConflicts.brandName
+            )}
             value={brandName}
-            onChange={(e) => setBrandName(e.target.value)}
+            onChange={(e) => {
+              setBrandName(e.target.value)
+              setFieldErrors((prev) =>
+                prev.brandName ? { ...prev, brandName: undefined } : prev
+              )
+            }}
           />
+          {fieldErrors.brandName && (
+            <p className='text-destructive text-xs'>{fieldErrors.brandName}</p>
+          )}
         </div>
 
         <div className='space-y-1.5 sm:col-span-2'>
@@ -389,8 +490,20 @@ function ApproveApplicationDialogContent(props: {
               id='approve-prefix'
               maxLength={32}
               disabled={locked}
+              aria-invalid={Boolean(
+                fieldErrors.subdomainPrefix ||
+                  activeConflicts.prefix ||
+                  (subdomainPrefix.trim() && !prefixCheck.valid)
+              )}
               value={subdomainPrefix}
-              onChange={(e) => setSubdomainPrefix(e.target.value.toLowerCase())}
+              onChange={(e) => {
+                setSubdomainPrefix(e.target.value.toLowerCase())
+                setFieldErrors((prev) =>
+                  prev.subdomainPrefix
+                    ? { ...prev, subdomainPrefix: undefined }
+                    : prev
+                )
+              }}
             />
             {rootDomain && (
               <span className='text-muted-foreground shrink-0 font-mono text-xs'>
@@ -398,11 +511,18 @@ function ApproveApplicationDialogContent(props: {
               </span>
             )}
           </div>
-          {subdomainPrefix.trim() && !prefixCheck.valid && (
+          {fieldErrors.subdomainPrefix && (
             <p className='text-destructive text-xs'>
-              {t(prefixCheck.errorKey ?? 'Invalid subdomain prefix')}
+              {fieldErrors.subdomainPrefix}
             </p>
           )}
+          {!fieldErrors.subdomainPrefix &&
+            subdomainPrefix.trim() &&
+            !prefixCheck.valid && (
+              <p className='text-destructive text-xs'>
+                {t(prefixCheck.errorKey ?? 'Invalid subdomain prefix')}
+              </p>
+            )}
           <p className='text-muted-foreground text-xs'>
             {t('Dedicated portal URL')}:{' '}
             <code className='font-mono'>
@@ -545,7 +665,7 @@ function ApproveApplicationDialogContent(props: {
           />
         </div>
 
-        <div className='flex items-center justify-between rounded-lg border px-3 py-2 sm:col-span-2'>
+        <div className='flex items-center justify-between rounded-lg border px-3 py-2'>
           <div>
             <Label htmlFor='approve-sub-online-topup'>
               {t('Allow Customer Online Top-Up')}
@@ -562,6 +682,68 @@ function ApproveApplicationDialogContent(props: {
             checked={allowSubOnlineTopUp}
             onCheckedChange={setAllowSubOnlineTopUp}
           />
+        </div>
+
+        <div className='flex items-center justify-between rounded-lg border px-3 py-2'>
+          <div>
+            <Label htmlFor='approve-self-online-topup'>
+              {t('Allow Agent Online Self-Funding')}
+            </Label>
+            <p className='text-muted-foreground text-xs'>
+              {t(
+                'Allow this agent to fund their own wallet online via platform payment channels.'
+              )}
+            </p>
+          </div>
+          <Switch
+            id='approve-self-online-topup'
+            disabled={locked}
+            checked={allowSelfOnlineTopUp}
+            onCheckedChange={setAllowSelfOnlineTopUp}
+          />
+        </div>
+
+        <div className='grid gap-3 rounded-lg border p-3 sm:col-span-2 sm:grid-cols-2 sm:items-center'>
+          <div className='flex items-center justify-between gap-2'>
+            <div>
+              <Label htmlFor='approve-allow-sub-agents'>
+                {t('Allow Creating Sub-Agents')}
+              </Label>
+              <p className='text-muted-foreground text-xs'>
+                {t('Permit this agent to create and manage direct sub-agents.')}
+              </p>
+            </div>
+            <Switch
+              id='approve-allow-sub-agents'
+              disabled={locked}
+              checked={allowCreateSubAgent}
+              onCheckedChange={(checked) => {
+                setAllowCreateSubAgent(checked)
+                if (checked && Number(maxSubAgents) <= 0) {
+                  setMaxSubAgents('10')
+                }
+              }}
+            />
+          </div>
+          {allowCreateSubAgent && (
+            <div className='space-y-1.5'>
+              <Label htmlFor='approve-max-sub-agents'>
+                {t('Max Direct Sub-Agents')}
+              </Label>
+              <Input
+                id='approve-max-sub-agents'
+                type='number'
+                min={1}
+                max={100}
+                disabled={locked}
+                value={maxSubAgents}
+                onChange={(e) => setMaxSubAgents(e.target.value)}
+              />
+              <p className='text-muted-foreground text-xs'>
+                {t('Allowed range: 1–{{max}}', { max: 100 })}
+              </p>
+            </div>
+          )}
         </div>
 
         <div className='space-y-2 rounded-lg border p-3 sm:col-span-2'>

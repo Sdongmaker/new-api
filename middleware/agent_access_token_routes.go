@@ -54,6 +54,7 @@ var agentAccessTokenRouteRules = map[string]accessTokenRouteRule{
 
 	// Self-service agent applications (Session-only)
 	"GET /api/agent/application/eligibility":         accessTokenSessionRule,
+	"GET /api/agent/application/check-availability":  accessTokenSessionRule,
 	"GET /api/agent/application/mine":                accessTokenSessionRule,
 	"POST /api/agent/application":                    accessTokenSessionRule,
 	"POST /api/agent/application/:id/withdraw":       accessTokenSessionRule,

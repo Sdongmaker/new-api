@@ -786,7 +786,9 @@ export interface AgentApplication {
   user_id: number
   status: AgentApplicationStatus
   desired_name: string
+  desired_brand_name?: string
   desired_prefix: string
+  desired_logo_url?: string
   contact_info: string
   apply_reason: string
   reviewer_user_id: number
@@ -795,6 +797,31 @@ export interface AgentApplication {
   reviewed_at: number
   created_at: number
   updated_at: number
+}
+
+export interface AgentApplicationConflicts {
+  prefix: boolean
+  name: boolean
+  brand_name: boolean
+}
+
+export type AgentApplicationAvailabilityReason =
+  | 'AVAILABLE'
+  | 'INVALID'
+  | 'RESERVED'
+  | 'TAKEN_BY_AGENT'
+  | 'TAKEN_BY_PENDING_APPLICATION'
+
+export interface FieldAvailabilityResult {
+  available: boolean
+  reason: AgentApplicationAvailabilityReason
+  message?: string
+}
+
+export interface AgentApplicationAvailability {
+  prefix?: FieldAvailabilityResult
+  name?: FieldAvailabilityResult
+  brand_name?: FieldAvailabilityResult
 }
 
 export interface AgentApplicationRow extends AgentApplication {
@@ -808,6 +835,7 @@ export interface AgentApplicationRow extends AgentApplication {
   approved_agent_code: string
   approved_subdomain_url: string
   cooldown_until?: number
+  conflicts?: AgentApplicationConflicts
 }
 
 export interface AgentApplicationEligibility {
@@ -827,7 +855,9 @@ export interface AgentApplicationEligibility {
 
 export interface SubmitAgentApplicationPayload {
   desired_name: string
+  desired_brand_name?: string
   desired_prefix: string
+  desired_logo_url?: string
   contact_info: string
   apply_reason?: string
 }
@@ -845,6 +875,9 @@ export interface AdminApproveAgentApplicationPayload {
   default_sub_user_group?: string
   allow_self_register?: number
   allow_sub_online_topup?: boolean
+  allow_self_online_topup?: boolean
+  allow_create_sub_agent?: number
+  max_sub_agents?: number
   enforce_api_host_isolation?: number
   register_welcome_quota?: number
   max_sub_users?: number

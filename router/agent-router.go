@@ -36,6 +36,7 @@ func registerAgentRoutes(apiRouter *gin.RouterGroup) {
 	agentAppRoute.Use(middleware.DisableCache(), middleware.UserAuth())
 	{
 		agentAppRoute.GET("/eligibility", controller.AgentGetApplicationEligibility)
+		agentAppRoute.GET("/check-availability", middleware.AgentApplicationCheckRateLimit(), controller.AgentCheckApplicationAvailability)
 		agentAppRoute.GET("/mine", controller.AgentListMyApplications)
 		agentAppRoute.POST("", middleware.UserCriticalRateLimit("agent_apply"), controller.AgentSubmitApplication)
 		agentAppRoute.POST("/:id/withdraw", middleware.UserCriticalRateLimit("agent_apply_withdraw"), controller.AgentWithdrawApplication)

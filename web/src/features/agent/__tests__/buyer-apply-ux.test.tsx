@@ -194,6 +194,11 @@ describe('PR #7 buyer & self-apply UX regressions', () => {
   test('ApplyAgentDialog strips https:// and .rootDomain suffix on paste and avoids triple-error spam', async () => {
     const user = userEvent.setup()
     const toastErrorSpy = vi.spyOn(toast, 'error')
+    vi.spyOn(agentApi, 'checkAgentApplicationAvailability').mockResolvedValue({
+      prefix: { available: true, reason: 'AVAILABLE' },
+      name: { available: true, reason: 'AVAILABLE' },
+      brand_name: { available: true, reason: 'AVAILABLE' },
+    })
     const submitSpy = vi
       .spyOn(agentApi, 'submitAgentApplication')
       .mockRejectedValue(new Error('Prefix already taken'))
@@ -232,7 +237,7 @@ describe('PR #7 buyer & self-apply UX regressions', () => {
     expect(screen.queryByText(/alice\.28\.al\.28\.al/)).toBeNull()
 
     // Server error renders a single alert banner with zero duplicate Sonner toast
-    await user.type(screen.getByLabelText('Desired Brand Name'), 'Alice Studio')
+    await user.type(screen.getByLabelText('Agent Name'), 'Alice Studio')
     await user.type(
       screen.getByLabelText('Contact Information'),
       'wechat:alice'

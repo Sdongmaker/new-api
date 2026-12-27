@@ -193,6 +193,15 @@ func AdminCreateAgent(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, err)
 		return
 	}
+	cleanName, err := service.ValidateAgentBrandName(req.Name)
+	if err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, err)
+		return
+	}
+	if cleanName == "" {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Agent name is required"))
+		return
+	}
 	cleanBrand, err := service.ValidateAgentBrandName(req.BrandName)
 	if err != nil {
 		common.ApiErrorStatus(c, http.StatusBadRequest, err)
@@ -203,6 +212,7 @@ func AdminCreateAgent(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, err)
 		return
 	}
+	req.Name = cleanName
 	req.FooterHTML = sanitizedFooter
 	req.BrandName = cleanBrand
 	req.ContactInfo = cleanContact
@@ -309,6 +319,18 @@ func AdminUpdateAgent(c *gin.Context) {
 			return
 		}
 		req.FooterHTML = &sanitizedFooter
+	}
+	if req.Name != nil {
+		cleanName, err := service.ValidateAgentBrandName(*req.Name)
+		if err != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, err)
+			return
+		}
+		if cleanName == "" {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Agent name is required"))
+			return
+		}
+		req.Name = &cleanName
 	}
 	if req.BrandName != nil {
 		cleanBrand, err := service.ValidateAgentBrandName(*req.BrandName)
@@ -493,7 +515,35 @@ func writeAgentModelError(c *gin.Context, err error) {
 	case errors.Is(err, agent_setting.ErrReservedSubdomainPrefix):
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Subdomain prefix is reserved"))
 	case errors.Is(err, model.ErrAgentSubdomainTaken):
-		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("Subdomain prefix is already in use"))
+		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("Subdomain prefix is already in use"), gin.H{
+			"code":  "AGENT_SUBDOMAIN_TAKEN",
+			"field": "subdomain_prefix",
+		})
+	case errors.Is(err, model.ErrAgentNameTaken):
+		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("Agent name is already in use"), gin.H{
+			"code":  "AGENT_NAME_TAKEN",
+			"field": "name",
+		})
+	case errors.Is(err, model.ErrAgentBrandNameTaken):
+		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("Brand name is already in use"), gin.H{
+			"code":  "AGENT_BRAND_NAME_TAKEN",
+			"field": "brand_name",
+		})
+	case errors.Is(err, model.ErrAgentPrefixPendingConflict):
+		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("Subdomain prefix is already taken by a pending application"), gin.H{
+			"code":  "AGENT_PREFIX_PENDING_CONFLICT",
+			"field": "desired_prefix",
+		})
+	case errors.Is(err, model.ErrAgentNamePendingConflict):
+		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("Agent name is already taken by a pending application"), gin.H{
+			"code":  "AGENT_NAME_PENDING_CONFLICT",
+			"field": "desired_name",
+		})
+	case errors.Is(err, model.ErrAgentBrandNamePendingConflict):
+		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("Brand name is already taken by a pending application"), gin.H{
+			"code":  "AGENT_BRAND_NAME_PENDING_CONFLICT",
+			"field": "desired_brand_name",
+		})
 	case errors.Is(err, model.ErrAgentAlreadyExists):
 		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("User is already an agent"))
 	case errors.Is(err, model.ErrAgentInvalidUser):

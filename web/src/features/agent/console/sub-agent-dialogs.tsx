@@ -59,6 +59,7 @@ import {
 } from '../api'
 import { AGENT_LEVEL, AGENT_QUERY_KEYS, AGENT_STATUS } from '../constants'
 import {
+  extractAgentServerConflict,
   generateIdempotencyKey,
   normalizeSubdomainPrefixInput,
   parseQuotaFromInput,
@@ -144,6 +145,11 @@ function CreateSubAgentDialogContent(props: CreateSubAgentDialogProps) {
   )
   const [remark, setRemark] = useState('')
   const [formError, setFormError] = useState<string | null>(null)
+  const [fieldErrors, setFieldErrors] = useState<{
+    name?: string
+    brandName?: string
+    subdomainPrefix?: string
+  }>({})
 
   const catalogQuery = useQuery({
     queryKey: AGENT_QUERY_KEYS.pricingCatalog,
@@ -306,7 +312,19 @@ function CreateSubAgentDialogContent(props: CreateSubAgentDialogProps) {
       props.onOpenChange(false)
     },
     onError: (err) => {
-      setFormError(getServerErrorMessage(err, t('Failed to create sub-agent')))
+      const msg = getServerErrorMessage(err, t('Failed to create sub-agent'))
+      setFormError(msg)
+      const conflict = extractAgentServerConflict(err, msg)
+      if (conflict?.field === 'subdomain_prefix') {
+        setFieldErrors((prev) => ({
+          ...prev,
+          subdomainPrefix: conflict.message,
+        }))
+      } else if (conflict?.field === 'name') {
+        setFieldErrors((prev) => ({ ...prev, name: conflict.message }))
+      } else if (conflict?.field === 'brand_name') {
+        setFieldErrors((prev) => ({ ...prev, brandName: conflict.message }))
+      }
     },
   })
 
@@ -341,6 +359,7 @@ function CreateSubAgentDialogContent(props: CreateSubAgentDialogProps) {
             type='button'
             onClick={() => {
               setFormError(null)
+              setFieldErrors({})
               saveMutation.mutate()
             }}
             disabled={saveMutation.isPending || catalogUnavailable}
@@ -408,10 +427,19 @@ function CreateSubAgentDialogContent(props: CreateSubAgentDialogProps) {
           <Input
             id='subag-name'
             disabled={saveMutation.isPending}
+            aria-invalid={Boolean(fieldErrors.name)}
             value={name}
-            onChange={(e) => setName(e.target.value)}
+            onChange={(e) => {
+              setName(e.target.value)
+              setFieldErrors((prev) =>
+                prev.name ? { ...prev, name: undefined } : prev
+              )
+            }}
             placeholder={t('Display name for this sub-agent')}
           />
+          {fieldErrors.name && (
+            <p className='text-destructive text-xs'>{fieldErrors.name}</p>
+          )}
         </div>
 
         <div className='space-y-1.5'>
@@ -419,10 +447,19 @@ function CreateSubAgentDialogContent(props: CreateSubAgentDialogProps) {
           <Input
             id='subag-brand'
             disabled={saveMutation.isPending}
+            aria-invalid={Boolean(fieldErrors.brandName)}
             value={brandName}
-            onChange={(e) => setBrandName(e.target.value)}
+            onChange={(e) => {
+              setBrandName(e.target.value)
+              setFieldErrors((prev) =>
+                prev.brandName ? { ...prev, brandName: undefined } : prev
+              )
+            }}
             placeholder={t('Shown on sub-agent portal')}
           />
+          {fieldErrors.brandName && (
+            <p className='text-destructive text-xs'>{fieldErrors.brandName}</p>
+          )}
         </div>
 
         <div className='space-y-1.5 sm:col-span-2'>
@@ -431,6 +468,10 @@ function CreateSubAgentDialogContent(props: CreateSubAgentDialogProps) {
             <Input
               id='subag-prefix'
               disabled={saveMutation.isPending}
+              aria-invalid={Boolean(
+                fieldErrors.subdomainPrefix ||
+                  (subdomainPrefix.trim() && !prefixCheck.valid)
+              )}
               value={subdomainPrefix}
               onChange={(e) => {
                 const { value } = normalizeSubdomainPrefixInput(
@@ -438,6 +479,11 @@ function CreateSubAgentDialogContent(props: CreateSubAgentDialogProps) {
                   props.rootDomain
                 )
                 setSubdomainPrefix(value)
+                setFieldErrors((prev) =>
+                  prev.subdomainPrefix
+                    ? { ...prev, subdomainPrefix: undefined }
+                    : prev
+                )
               }}
               placeholder='bob'
             />
@@ -445,11 +491,18 @@ function CreateSubAgentDialogContent(props: CreateSubAgentDialogProps) {
               .{props.rootDomain}
             </span>
           </div>
-          {subdomainPrefix.trim() && !prefixCheck.valid && (
+          {fieldErrors.subdomainPrefix && (
             <p className='text-destructive text-xs'>
-              {t(prefixCheck.errorKey ?? 'Invalid subdomain prefix')}
+              {fieldErrors.subdomainPrefix}
             </p>
           )}
+          {!fieldErrors.subdomainPrefix &&
+            subdomainPrefix.trim() &&
+            !prefixCheck.valid && (
+              <p className='text-destructive text-xs'>
+                {t(prefixCheck.errorKey ?? 'Invalid subdomain prefix')}
+              </p>
+            )}
           <p className='text-muted-foreground text-xs'>
             {t('Dedicated portal URL')}:{' '}
             <code className='font-mono'>
@@ -786,6 +839,10 @@ function EditSubAgentDialogContent(props: {
   )
   const [remark, setRemark] = useState(() => props.subAgent.remark || '')
   const [formError, setFormError] = useState<string | null>(null)
+  const [fieldErrors, setFieldErrors] = useState<{
+    name?: string
+    brandName?: string
+  }>({})
   const [confirmDowngradeOpen, setConfirmDowngradeOpen] = useState(false)
 
   const statusItems = useMemo<Record<string, string>>(
@@ -945,12 +1002,20 @@ function EditSubAgentDialogContent(props: {
     },
     onError: (err) => {
       setConfirmDowngradeOpen(false)
-      setFormError(getServerErrorMessage(err, t('Failed to update sub-agent')))
+      const msg = getServerErrorMessage(err, t('Failed to update sub-agent'))
+      setFormError(msg)
+      const conflict = extractAgentServerConflict(err, msg)
+      if (conflict?.field === 'name') {
+        setFieldErrors((prev) => ({ ...prev, name: conflict.message }))
+      } else if (conflict?.field === 'brand_name') {
+        setFieldErrors((prev) => ({ ...prev, brandName: conflict.message }))
+      }
     },
   })
 
   const handleSubmitClick = () => {
     setFormError(null)
+    setFieldErrors({})
     if (isStatusDowngrade) {
       setConfirmDowngradeOpen(true)
       return
@@ -1012,9 +1077,18 @@ function EditSubAgentDialogContent(props: {
             <Input
               id='edit-subag-name'
               disabled={saveMutation.isPending}
+              aria-invalid={Boolean(fieldErrors.name)}
               value={name}
-              onChange={(e) => setName(e.target.value)}
+              onChange={(e) => {
+                setName(e.target.value)
+                setFieldErrors((prev) =>
+                  prev.name ? { ...prev, name: undefined } : prev
+                )
+              }}
             />
+            {fieldErrors.name && (
+              <p className='text-destructive text-xs'>{fieldErrors.name}</p>
+            )}
           </div>
 
           <div className='space-y-1.5'>
@@ -1247,9 +1321,20 @@ function EditSubAgentDialogContent(props: {
             <Input
               id='edit-subag-brand'
               disabled={saveMutation.isPending}
+              aria-invalid={Boolean(fieldErrors.brandName)}
               value={brandName}
-              onChange={(e) => setBrandName(e.target.value)}
+              onChange={(e) => {
+                setBrandName(e.target.value)
+                setFieldErrors((prev) =>
+                  prev.brandName ? { ...prev, brandName: undefined } : prev
+                )
+              }}
             />
+            {fieldErrors.brandName && (
+              <p className='text-destructive text-xs'>
+                {fieldErrors.brandName}
+              </p>
+            )}
           </div>
 
           <div className='space-y-1.5'>

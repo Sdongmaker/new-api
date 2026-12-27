@@ -17,6 +17,12 @@ const (
 	AgentApplicationStatusApproved  = "approved"
 	AgentApplicationStatusRejected  = "rejected"
 	AgentApplicationStatusWithdrawn = "withdrawn"
+
+	AvailabilityReasonAvailable      = "AVAILABLE"
+	AvailabilityReasonInvalid        = "INVALID"
+	AvailabilityReasonReserved       = "RESERVED"
+	AvailabilityReasonTakenByAgent   = "TAKEN_BY_AGENT"
+	AvailabilityReasonTakenByPending = "TAKEN_BY_PENDING_APPLICATION"
 )
 
 var (
@@ -28,22 +34,27 @@ var (
 	ErrAgentApplicationMinQuotaNotMet   = errors.New("account balance does not meet minimum requirement")
 	ErrAgentApplicationMinUsedNotMet    = errors.New("historical usage does not meet minimum requirement")
 	ErrAgentApplicationEmailRequired    = errors.New("verified email is required to apply")
+	ErrAgentPrefixPendingConflict       = errors.New("subdomain prefix is already taken by a pending application")
+	ErrAgentNamePendingConflict         = errors.New("agent name is already taken by a pending application")
+	ErrAgentBrandNamePendingConflict    = errors.New("brand name is already taken by a pending application")
 )
 
 type AgentApplication struct {
-	ID              int64  `json:"id" gorm:"primaryKey"`
-	UserID          int    `json:"user_id" gorm:"not null;index:idx_aapp_user_status,priority:1;index:idx_aapp_user_created,priority:1"`
-	Status          string `json:"status" gorm:"type:varchar(16);not null;default:'pending';index:idx_aapp_status_created,priority:1;index:idx_aapp_user_status,priority:2"`
-	DesiredName     string `json:"desired_name" gorm:"type:varchar(64);not null"`
-	DesiredPrefix   string `json:"desired_prefix" gorm:"type:varchar(32);not null;index"`
-	ContactInfo     string `json:"contact_info" gorm:"type:varchar(255);not null"`
-	ApplyReason     string `json:"apply_reason" gorm:"type:text"`
-	ReviewerUserID  int    `json:"reviewer_user_id,omitempty" gorm:"not null;default:0"`
-	ReviewRemark    string `json:"review_remark" gorm:"type:varchar(255);not null;default:''"`
-	ApprovedAgentID int64  `json:"approved_agent_id" gorm:"not null;default:0"`
-	ReviewedAt      int64  `json:"reviewed_at" gorm:"type:bigint;not null;default:0"`
-	CreatedAt       int64  `json:"created_at" gorm:"type:bigint;not null;index:idx_aapp_status_created,priority:2;index:idx_aapp_user_created,priority:2"`
-	UpdatedAt       int64  `json:"updated_at" gorm:"type:bigint;not null"`
+	ID               int64  `json:"id" gorm:"primaryKey"`
+	UserID           int    `json:"user_id" gorm:"not null;index:idx_aapp_user_status,priority:1;index:idx_aapp_user_created,priority:1"`
+	Status           string `json:"status" gorm:"type:varchar(16);not null;default:'pending';index:idx_aapp_status_created,priority:1;index:idx_aapp_user_status,priority:2"`
+	DesiredName      string `json:"desired_name" gorm:"type:varchar(64);not null"`
+	DesiredBrandName string `json:"desired_brand_name" gorm:"type:varchar(64);not null;default:''"`
+	DesiredPrefix    string `json:"desired_prefix" gorm:"type:varchar(32);not null;index"`
+	DesiredLogoURL   string `json:"desired_logo_url" gorm:"type:varchar(512);not null;default:''"`
+	ContactInfo      string `json:"contact_info" gorm:"type:varchar(255);not null"`
+	ApplyReason      string `json:"apply_reason" gorm:"type:text"`
+	ReviewerUserID   int    `json:"reviewer_user_id,omitempty" gorm:"not null;default:0"`
+	ReviewRemark     string `json:"review_remark" gorm:"type:varchar(255);not null;default:''"`
+	ApprovedAgentID  int64  `json:"approved_agent_id" gorm:"not null;default:0"`
+	ReviewedAt       int64  `json:"reviewed_at" gorm:"type:bigint;not null;default:0"`
+	CreatedAt        int64  `json:"created_at" gorm:"type:bigint;not null;index:idx_aapp_status_created,priority:2;index:idx_aapp_user_created,priority:2"`
+	UpdatedAt        int64  `json:"updated_at" gorm:"type:bigint;not null"`
 }
 
 func (AgentApplication) TableName() string {
@@ -65,18 +76,43 @@ type AgentApplicationEligibility struct {
 	RequireEmail         bool     `json:"require_email"`
 }
 
+type AgentApplicationConflicts struct {
+	Prefix    bool `json:"prefix"`
+	Name      bool `json:"name"`
+	BrandName bool `json:"brand_name"`
+}
+
+type FieldAvailabilityResult struct {
+	Available bool   `json:"available"`
+	Reason    string `json:"reason"`
+	Message   string `json:"message,omitempty"`
+}
+
+type AgentApplicationAvailability struct {
+	Prefix    *FieldAvailabilityResult `json:"prefix,omitempty"`
+	Name      *FieldAvailabilityResult `json:"name,omitempty"`
+	BrandName *FieldAvailabilityResult `json:"brand_name,omitempty"`
+}
+
+type CheckAgentApplicationAvailabilityParams struct {
+	Prefix    string
+	Name      string
+	BrandName string
+}
+
 type AgentApplicationRow struct {
 	AgentApplication
-	Username             string `json:"username"`
-	DisplayName          string `json:"display_name"`
-	Email                string `json:"email"`
-	UserQuota            int64  `json:"user_quota"`
-	UserUsedQuota        int64  `json:"user_used_quota"`
-	UserStatus           int    `json:"user_status"`
-	ReviewerUsername     string `json:"reviewer_username,omitempty"`
-	ApprovedAgentCode    string `json:"approved_agent_code"`
-	ApprovedSubdomainURL string `json:"approved_subdomain_url"`
-	CooldownUntil        int64  `json:"cooldown_until,omitempty"`
+	Username             string                     `json:"username"`
+	DisplayName          string                     `json:"display_name"`
+	Email                string                     `json:"email"`
+	UserQuota            int64                      `json:"user_quota"`
+	UserUsedQuota        int64                      `json:"user_used_quota"`
+	UserStatus           int                        `json:"user_status"`
+	ReviewerUsername     string                     `json:"reviewer_username,omitempty"`
+	ApprovedAgentCode    string                     `json:"approved_agent_code"`
+	ApprovedSubdomainURL string                     `json:"approved_subdomain_url"`
+	CooldownUntil        int64                      `json:"cooldown_until,omitempty"`
+	Conflicts            *AgentApplicationConflicts `json:"conflicts,omitempty"`
 }
 
 type AgentApplicationListFilter struct {
@@ -246,16 +282,193 @@ func CheckAgentApplicationEligibility(userID int) (*AgentApplicationEligibility,
 }
 
 type SubmitAgentApplicationParams struct {
-	UserID        int
-	DesiredName   string
-	DesiredPrefix string
-	ContactInfo   string
-	ApplyReason   string
+	UserID           int
+	DesiredName      string
+	DesiredBrandName string
+	DesiredPrefix    string
+	DesiredLogoURL   string
+	ContactInfo      string
+	ApplyReason      string
+}
+
+func checkPendingApplicationPrefixConflictTx(tx *gorm.DB, prefix string, excludeAppID int64) error {
+	norm := normalizeAgentUniqueText(prefix)
+	if norm == "" {
+		return nil
+	}
+	var count int64
+	q := tx.Model(&AgentApplication{}).Where("status = ? AND LOWER(desired_prefix) = ?", AgentApplicationStatusPending, norm)
+	if excludeAppID > 0 {
+		q = q.Where("id <> ?", excludeAppID)
+	}
+	if err := q.Count(&count).Error; err != nil {
+		return err
+	}
+	if count > 0 {
+		return ErrAgentPrefixPendingConflict
+	}
+	return nil
+}
+
+func checkPendingApplicationNameConflictTx(tx *gorm.DB, name string, excludeAppID int64) error {
+	norm := normalizeAgentUniqueText(name)
+	if norm == "" {
+		return nil
+	}
+	var count int64
+	q := tx.Model(&AgentApplication{}).Where("status = ? AND LOWER(desired_name) = ?", AgentApplicationStatusPending, norm)
+	if excludeAppID > 0 {
+		q = q.Where("id <> ?", excludeAppID)
+	}
+	if err := q.Count(&count).Error; err != nil {
+		return err
+	}
+	if count > 0 {
+		return ErrAgentNamePendingConflict
+	}
+	return nil
+}
+
+func checkPendingApplicationBrandNameConflictTx(tx *gorm.DB, effectiveBrand string, excludeAppID int64) error {
+	norm := normalizeAgentUniqueText(effectiveBrand)
+	if norm == "" {
+		return nil
+	}
+	var count int64
+	q := tx.Model(&AgentApplication{}).Where(
+		"status = ? AND LOWER(CASE WHEN desired_brand_name <> '' THEN desired_brand_name ELSE desired_name END) = ?",
+		AgentApplicationStatusPending,
+		norm,
+	)
+	if excludeAppID > 0 {
+		q = q.Where("id <> ?", excludeAppID)
+	}
+	if err := q.Count(&count).Error; err != nil {
+		return err
+	}
+	if count > 0 {
+		return ErrAgentBrandNamePendingConflict
+	}
+	return nil
+}
+
+// CheckAgentApplicationAvailability checks non-empty prefix, name, and
+// brand_name parameters against validation/reserved lists, existing agents, and
+// pending applications without disclosing owner or applicant metadata.
+func CheckAgentApplicationAvailability(params CheckAgentApplicationAvailabilityParams) (*AgentApplicationAvailability, error) {
+	result := &AgentApplicationAvailability{}
+
+	if rawPrefix := strings.TrimSpace(params.Prefix); rawPrefix != "" {
+		prefix, err := agent_setting.ValidateSubdomainPrefix(rawPrefix)
+		switch {
+		case errors.Is(err, agent_setting.ErrReservedSubdomainPrefix):
+			result.Prefix = &FieldAvailabilityResult{
+				Available: false,
+				Reason:    AvailabilityReasonReserved,
+				Message:   "Subdomain prefix is reserved",
+			}
+		case err != nil:
+			result.Prefix = &FieldAvailabilityResult{
+				Available: false,
+				Reason:    AvailabilityReasonInvalid,
+				Message:   "Invalid subdomain prefix",
+			}
+		default:
+			var agentCount int64
+			if err := DB.Model(&Agent{}).Where("subdomain_prefix = ?", prefix).Count(&agentCount).Error; err != nil {
+				return nil, err
+			}
+			if agentCount > 0 {
+				result.Prefix = &FieldAvailabilityResult{
+					Available: false,
+					Reason:    AvailabilityReasonTakenByAgent,
+					Message:   "Subdomain prefix is already in use",
+				}
+			} else if err := checkPendingApplicationPrefixConflictTx(DB, prefix, 0); errors.Is(err, ErrAgentPrefixPendingConflict) {
+				result.Prefix = &FieldAvailabilityResult{
+					Available: false,
+					Reason:    AvailabilityReasonTakenByPending,
+					Message:   "Subdomain prefix is already taken by a pending application",
+				}
+			} else if err != nil {
+				return nil, err
+			} else {
+				result.Prefix = &FieldAvailabilityResult{
+					Available: true,
+					Reason:    AvailabilityReasonAvailable,
+				}
+			}
+		}
+	}
+
+	if rawName := strings.TrimSpace(params.Name); rawName != "" {
+		if utf8.RuneCountInString(rawName) > 64 {
+			result.Name = &FieldAvailabilityResult{
+				Available: false,
+				Reason:    AvailabilityReasonInvalid,
+				Message:   "Brand name exceeds the maximum allowed length",
+			}
+		} else if err := checkAgentNameConflictTx(DB, rawName, 0); errors.Is(err, ErrAgentNameTaken) {
+			result.Name = &FieldAvailabilityResult{
+				Available: false,
+				Reason:    AvailabilityReasonTakenByAgent,
+				Message:   "Agent name is already in use",
+			}
+		} else if err != nil {
+			return nil, err
+		} else if err := checkPendingApplicationNameConflictTx(DB, rawName, 0); errors.Is(err, ErrAgentNamePendingConflict) {
+			result.Name = &FieldAvailabilityResult{
+				Available: false,
+				Reason:    AvailabilityReasonTakenByPending,
+				Message:   "Agent name is already taken by a pending application",
+			}
+		} else if err != nil {
+			return nil, err
+		} else {
+			result.Name = &FieldAvailabilityResult{
+				Available: true,
+				Reason:    AvailabilityReasonAvailable,
+			}
+		}
+	}
+
+	if rawBrand := strings.TrimSpace(params.BrandName); rawBrand != "" {
+		if utf8.RuneCountInString(rawBrand) > 64 {
+			result.BrandName = &FieldAvailabilityResult{
+				Available: false,
+				Reason:    AvailabilityReasonInvalid,
+				Message:   "Brand name exceeds the maximum allowed length",
+			}
+		} else if err := checkAgentBrandNameConflictTx(DB, rawBrand, 0); errors.Is(err, ErrAgentBrandNameTaken) {
+			result.BrandName = &FieldAvailabilityResult{
+				Available: false,
+				Reason:    AvailabilityReasonTakenByAgent,
+				Message:   "Brand name is already in use",
+			}
+		} else if err != nil {
+			return nil, err
+		} else if err := checkPendingApplicationBrandNameConflictTx(DB, rawBrand, 0); errors.Is(err, ErrAgentBrandNamePendingConflict) {
+			result.BrandName = &FieldAvailabilityResult{
+				Available: false,
+				Reason:    AvailabilityReasonTakenByPending,
+				Message:   "Brand name is already taken by a pending application",
+			}
+		} else if err != nil {
+			return nil, err
+		} else {
+			result.BrandName = &FieldAvailabilityResult{
+				Available: true,
+				Reason:    AvailabilityReasonAvailable,
+			}
+		}
+	}
+
+	return result, nil
 }
 
 // SubmitAgentApplicationTx atomically validates eligibility, cooldown, and
-// active-agent prefix availability under a user row lock and creates a pending
-// application without locking the subdomain prefix globally.
+// multi-field conflict uniqueness against both active agents and pending
+// applications under a user row lock.
 func SubmitAgentApplicationTx(params SubmitAgentApplicationParams) (*AgentApplication, error) {
 	if !agent_setting.IsSelfApplyEnabled() {
 		return nil, ErrAgentApplicationDisabled
@@ -268,9 +481,24 @@ func SubmitAgentApplicationTx(params SubmitAgentApplicationParams) (*AgentApplic
 	if desiredName == "" {
 		return nil, newAgentValidationError("Desired agent name is required")
 	}
+	if utf8.RuneCountInString(desiredName) > 64 {
+		return nil, newAgentValidationError("Brand name exceeds the maximum allowed length")
+	}
+	desiredBrandName := strings.TrimSpace(params.DesiredBrandName)
+	if utf8.RuneCountInString(desiredBrandName) > 64 {
+		return nil, newAgentValidationError("Brand name exceeds the maximum allowed length")
+	}
+	desiredLogoURL := strings.TrimSpace(params.DesiredLogoURL)
+	if utf8.RuneCountInString(desiredLogoURL) > 512 {
+		return nil, newAgentValidationError("Logo URL exceeds the maximum allowed length")
+	}
 	contactInfo := strings.TrimSpace(params.ContactInfo)
 	if contactInfo == "" {
 		return nil, newAgentValidationError("Contact info is required")
+	}
+	effectiveBrand := desiredBrandName
+	if effectiveBrand == "" {
+		effectiveBrand = desiredName
 	}
 
 	now := common.GetTimestamp()
@@ -311,7 +539,6 @@ func SubmitAgentApplicationTx(params SubmitAgentApplicationParams) (*AgentApplic
 			return ErrAgentApplicationInCooldown
 		}
 
-		// Reject prefixes already claimed by an active/existing agent, without reserving pending prefixes.
 		var prefixTakenCount int64
 		if err := tx.Model(&Agent{}).Where("subdomain_prefix = ?", prefix).Count(&prefixTakenCount).Error; err != nil {
 			return err
@@ -319,16 +546,33 @@ func SubmitAgentApplicationTx(params SubmitAgentApplicationParams) (*AgentApplic
 		if prefixTakenCount > 0 {
 			return ErrAgentSubdomainTaken
 		}
+		if err := checkPendingApplicationPrefixConflictTx(tx, prefix, 0); err != nil {
+			return err
+		}
+		if err := checkAgentNameConflictTx(tx, desiredName, 0); err != nil {
+			return err
+		}
+		if err := checkPendingApplicationNameConflictTx(tx, desiredName, 0); err != nil {
+			return err
+		}
+		if err := checkAgentBrandNameConflictTx(tx, effectiveBrand, 0); err != nil {
+			return err
+		}
+		if err := checkPendingApplicationBrandNameConflictTx(tx, effectiveBrand, 0); err != nil {
+			return err
+		}
 
 		created = AgentApplication{
-			UserID:        params.UserID,
-			Status:        AgentApplicationStatusPending,
-			DesiredName:   desiredName,
-			DesiredPrefix: prefix,
-			ContactInfo:   contactInfo,
-			ApplyReason:   strings.TrimSpace(params.ApplyReason),
-			CreatedAt:     now,
-			UpdatedAt:     now,
+			UserID:           params.UserID,
+			Status:           AgentApplicationStatusPending,
+			DesiredName:      desiredName,
+			DesiredBrandName: desiredBrandName,
+			DesiredPrefix:    prefix,
+			DesiredLogoURL:   desiredLogoURL,
+			ContactInfo:      contactInfo,
+			ApplyReason:      strings.TrimSpace(params.ApplyReason),
+			CreatedAt:        now,
+			UpdatedAt:        now,
 		}
 		return tx.Create(&created).Error
 	})
@@ -426,7 +670,7 @@ type ApproveAgentApplicationParams struct {
 	Name                          string
 	SubdomainPrefix               string
 	BrandName                     string
-	LogoURL                       string
+	LogoURL                       *string
 	FooterHTML                    string
 	ContactInfo                   string
 	DefaultWholesaleRatio         decimal.Decimal
@@ -436,6 +680,9 @@ type ApproveAgentApplicationParams struct {
 	DefaultSubUserGroup           string
 	AllowSelfRegister             int
 	AllowSubOnlineTopUp           *bool
+	AllowSelfOnlineTopUp          *bool
+	AllowCreateSubAgent           *int
+	MaxSubAgents                  *int
 	EnforceAPIHostIsolation       int
 	RegisterWelcomeQuota          int64
 	MaxSubUsers                   int
@@ -480,11 +727,30 @@ func ApproveAgentApplicationTx(params ApproveAgentApplicationParams) (*ApproveAg
 	if ratio.LessThan(minAgentWholesaleRatio) || ratio.GreaterThan(decimal.NewFromInt(100)) {
 		return nil, newAgentValidationError("Wholesale ratio must be between 0.000001 and 100")
 	}
-	if len(strings.TrimSpace(params.LogoURL)) > 512 {
+	if utf8.RuneCountInString(name) > 64 {
+		return nil, newAgentValidationError("Brand name exceeds the maximum allowed length")
+	}
+	if params.LogoURL != nil && utf8.RuneCountInString(strings.TrimSpace(*params.LogoURL)) > 512 {
 		return nil, newAgentValidationError("Logo URL exceeds the maximum allowed length")
 	}
 	if params.MaxSubUsers <= 0 {
 		params.MaxSubUsers = 500
+	}
+	if params.MaxSubAgents != nil && *params.MaxSubAgents < 0 {
+		return nil, newAgentValidationError("Max sub-agents cannot be negative")
+	}
+	allowCreateSubAgentVal := 0
+	maxSubAgentsVal := 0
+	if params.AllowCreateSubAgent != nil && *params.AllowCreateSubAgent != 0 {
+		allowCreateSubAgentVal = 1
+		if params.MaxSubAgents == nil || *params.MaxSubAgents == 0 {
+			maxSubAgentsVal = DefaultMaxSubAgents
+		} else {
+			if *params.MaxSubAgents < 1 || *params.MaxSubAgents > MaxParentAssignedSubAgents {
+				return nil, newAgentValidationError("Max sub-agents must be between 1 and 100")
+			}
+			maxSubAgentsVal = *params.MaxSubAgents
+		}
 	}
 	if params.RegisterWelcomeQuota < 0 || params.RegisterWelcomeQuota > common.MaxWalletQuota {
 		return nil, newAgentValidationError("Invalid register welcome quota")
@@ -510,9 +776,9 @@ func ApproveAgentApplicationTx(params ApproveAgentApplicationParams) (*ApproveAg
 	if len(normalizedGroups) > 0 && !slices.Contains(normalizedGroups, defaultGroup) {
 		return nil, newAgentValidationError("Default sub-user group must be included in allowed groups")
 	}
-	brandName := strings.TrimSpace(params.BrandName)
-	if brandName == "" {
-		brandName = name
+	requestedBrandName := strings.TrimSpace(params.BrandName)
+	if utf8.RuneCountInString(requestedBrandName) > 64 {
+		return nil, newAgentValidationError("Brand name exceeds the maximum allowed length")
 	}
 
 	now := common.GetTimestamp()
@@ -534,6 +800,21 @@ func ApproveAgentApplicationTx(params ApproveAgentApplicationParams) (*ApproveAg
 			return ErrAgentApplicationAlreadyProcessed
 		}
 
+		brandName := requestedBrandName
+		if brandName == "" {
+			brandName = strings.TrimSpace(beforeApp.DesiredBrandName)
+		}
+		if brandName == "" {
+			brandName = name
+		}
+		logoURL := strings.TrimSpace(beforeApp.DesiredLogoURL)
+		if params.LogoURL != nil {
+			logoURL = strings.TrimSpace(*params.LogoURL)
+		}
+		if utf8.RuneCountInString(logoURL) > 512 {
+			return newAgentValidationError("Logo URL exceeds the maximum allowed length")
+		}
+
 		// 2. Lock applicant user row and enforce the exact CreateAgentTx preconditions.
 		if err := lockForUpdate(tx).Where("id = ?", beforeApp.UserID).First(&targetUser).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -551,6 +832,12 @@ func ApproveAgentApplicationTx(params ApproveAgentApplicationParams) (*ApproveAg
 		}
 		if prefixCount > 0 {
 			return ErrAgentSubdomainTaken
+		}
+		if err := checkAgentNameConflictTx(tx, name, 0); err != nil {
+			return err
+		}
+		if err := checkAgentBrandNameConflictTx(tx, brandName, 0); err != nil {
+			return err
 		}
 
 		if params.InitialFundQuota > 0 {
@@ -575,7 +862,7 @@ func ApproveAgentApplicationTx(params ApproveAgentApplicationParams) (*ApproveAg
 			Name:                    name,
 			SubdomainPrefix:         prefix,
 			BrandName:               brandName,
-			LogoURL:                 params.LogoURL,
+			LogoURL:                 logoURL,
 			FooterHTML:              params.FooterHTML,
 			ContactInfo:             contactInfo,
 			DefaultWholesaleRatio:   ratio,
@@ -584,6 +871,9 @@ func ApproveAgentApplicationTx(params ApproveAgentApplicationParams) (*ApproveAg
 			DefaultSubUserGroup:     defaultGroup,
 			AllowSelfRegister:       params.AllowSelfRegister,
 			AllowSubOnlineTopUp:     params.AllowSubOnlineTopUp,
+			AllowSelfOnlineTopUp:    params.AllowSelfOnlineTopUp,
+			AllowCreateSubAgent:     &allowCreateSubAgentVal,
+			MaxSubAgents:            &maxSubAgentsVal,
 			EnforceAPIHostIsolation: params.EnforceAPIHostIsolation,
 			RegisterWelcomeQuota:    params.RegisterWelcomeQuota,
 			MaxSubUsers:             params.MaxSubUsers,
@@ -722,8 +1012,8 @@ func ListAdminAgentApplications(filter AgentApplicationListFilter, startIdx, num
 	if kw := strings.TrimSpace(filter.Keyword); kw != "" {
 		like := "%" + strings.ToLower(kw) + "%"
 		tx = tx.Where(
-			"LOWER(agent_applications.desired_name) LIKE ? OR LOWER(agent_applications.desired_prefix) LIKE ? OR LOWER(agent_applications.contact_info) LIKE ? OR LOWER(users.username) LIKE ? OR LOWER(users.email) LIKE ?",
-			like, like, like, like, like,
+			"LOWER(agent_applications.desired_name) LIKE ? OR LOWER(agent_applications.desired_brand_name) LIKE ? OR LOWER(agent_applications.desired_prefix) LIKE ? OR LOWER(agent_applications.contact_info) LIKE ? OR LOWER(users.username) LIKE ? OR LOWER(users.email) LIKE ?",
+			like, like, like, like, like, like,
 		)
 	}
 
@@ -798,6 +1088,81 @@ func enrichAgentApplicationRows(apps []*AgentApplication, includeReviewer bool) 
 		}
 	}
 
+	var takenPrefixes map[string]bool
+	var takenNames map[string]bool
+	var takenBrands map[string]bool
+	if includeReviewer && DB != nil {
+		prefixSet := make(map[string]struct{})
+		nameSet := make(map[string]struct{})
+		brandSet := make(map[string]struct{})
+		for _, a := range apps {
+			if a == nil || a.Status != AgentApplicationStatusPending {
+				continue
+			}
+			if p := normalizeAgentUniqueText(a.DesiredPrefix); p != "" {
+				prefixSet[p] = struct{}{}
+			}
+			if n := normalizeAgentUniqueText(a.DesiredName); n != "" {
+				nameSet[n] = struct{}{}
+			}
+			if b := effectiveAgentBrandLower(a.DesiredBrandName, a.DesiredName); b != "" {
+				brandSet[b] = struct{}{}
+			}
+		}
+		if len(prefixSet) > 0 || len(nameSet) > 0 || len(brandSet) > 0 {
+			var clauses []string
+			var args []any
+			if len(prefixSet) > 0 {
+				prefixes := make([]string, 0, len(prefixSet))
+				for p := range prefixSet {
+					prefixes = append(prefixes, p)
+				}
+				clauses = append(clauses, "subdomain_prefix IN ?")
+				args = append(args, prefixes)
+			}
+			if len(nameSet) > 0 {
+				names := make([]string, 0, len(nameSet))
+				for n := range nameSet {
+					names = append(names, n)
+				}
+				clauses = append(clauses, "LOWER(name) IN ?")
+				args = append(args, names)
+			}
+			if len(brandSet) > 0 {
+				brands := make([]string, 0, len(brandSet))
+				for b := range brandSet {
+					brands = append(brands, b)
+				}
+				clauses = append(clauses, "LOWER(CASE WHEN brand_name <> '' THEN brand_name ELSE name END) IN ?")
+				args = append(args, brands)
+			}
+			var existing []struct {
+				SubdomainPrefix string
+				Name            string
+				BrandName       string
+			}
+			if err := DB.Model(&Agent{}).
+				Select("subdomain_prefix, name, brand_name").
+				Where(strings.Join(clauses, " OR "), args...).
+				Scan(&existing).Error; err == nil {
+				takenPrefixes = make(map[string]bool, len(existing))
+				takenNames = make(map[string]bool, len(existing))
+				takenBrands = make(map[string]bool, len(existing))
+				for _, ag := range existing {
+					if p := normalizeAgentUniqueText(ag.SubdomainPrefix); p != "" {
+						takenPrefixes[p] = true
+					}
+					if n := normalizeAgentUniqueText(ag.Name); n != "" {
+						takenNames[n] = true
+					}
+					if b := effectiveAgentBrandLower(ag.BrandName, ag.Name); b != "" {
+						takenBrands[b] = true
+					}
+				}
+			}
+		}
+	}
+
 	rootDomain := agent_setting.RootDomain()
 	cooldownHours := agent_setting.ApplyCooldownHours()
 	for _, a := range apps {
@@ -805,6 +1170,13 @@ func enrichAgentApplicationRows(apps []*AgentApplication, includeReviewer bool) 
 			continue
 		}
 		row := &AgentApplicationRow{AgentApplication: *a}
+		if includeReviewer && a.Status == AgentApplicationStatusPending {
+			row.Conflicts = &AgentApplicationConflicts{
+				Prefix:    takenPrefixes[normalizeAgentUniqueText(a.DesiredPrefix)],
+				Name:      takenNames[normalizeAgentUniqueText(a.DesiredName)],
+				BrandName: takenBrands[effectiveAgentBrandLower(a.DesiredBrandName, a.DesiredName)],
+			}
+		}
 		if a.Status == AgentApplicationStatusRejected && a.ReviewedAt > 0 && cooldownHours > 0 {
 			row.CooldownUntil = a.ReviewedAt + int64(cooldownHours)*3600
 		}

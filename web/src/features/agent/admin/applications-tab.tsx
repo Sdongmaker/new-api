@@ -117,14 +117,54 @@ export function AdminAgentApplicationsTab(
       {
         id: 'desired',
         header: t('Desired Name & Prefix'),
-        cell: (row) => (
-          <div className='min-w-0'>
-            <div className='truncate font-medium'>{row.desired_name}</div>
-            <code className='bg-muted rounded px-1.5 py-0.5 font-mono text-xs'>
-              {row.desired_prefix}
-            </code>
-          </div>
-        ),
+        cell: (row) => {
+          const conflicts =
+            row.status === AGENT_APPLICATION_STATUS.PENDING
+              ? row.conflicts
+              : undefined
+          const hasAnyConflict = Boolean(
+            conflicts?.prefix || conflicts?.name || conflicts?.brand_name
+          )
+          return (
+            <div className='min-w-0 space-y-1'>
+              <div className='truncate font-medium'>{row.desired_name}</div>
+              {row.desired_brand_name &&
+                row.desired_brand_name !== row.desired_name && (
+                  <div className='text-muted-foreground truncate text-xs'>
+                    {t('Brand')}: {row.desired_brand_name}
+                  </div>
+                )}
+              <code className='bg-muted rounded px-1.5 py-0.5 font-mono text-xs'>
+                {row.desired_prefix}
+              </code>
+              {hasAnyConflict && (
+                <div className='flex flex-wrap gap-1 pt-0.5'>
+                  {conflicts?.prefix && (
+                    <StatusBadge
+                      variant='danger'
+                      label={t('Prefix conflict')}
+                      copyable={false}
+                    />
+                  )}
+                  {conflicts?.name && (
+                    <StatusBadge
+                      variant='danger'
+                      label={t('Name conflict')}
+                      copyable={false}
+                    />
+                  )}
+                  {conflicts?.brand_name && (
+                    <StatusBadge
+                      variant='danger'
+                      label={t('Brand conflict')}
+                      copyable={false}
+                    />
+                  )}
+                </div>
+              )}
+            </div>
+          )
+        },
       },
       {
         id: 'contact',

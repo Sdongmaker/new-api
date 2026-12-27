@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"fmt"
 	"html"
 	"net/http"
@@ -16,17 +17,19 @@ import (
 )
 
 type submitAgentApplicationRequest struct {
-	DesiredName   string `json:"desired_name"`
-	DesiredPrefix string `json:"desired_prefix"`
-	ContactInfo   string `json:"contact_info"`
-	ApplyReason   string `json:"apply_reason"`
+	DesiredName      string `json:"desired_name"`
+	DesiredBrandName string `json:"desired_brand_name"`
+	DesiredPrefix    string `json:"desired_prefix"`
+	DesiredLogoURL   string `json:"desired_logo_url"`
+	ContactInfo      string `json:"contact_info"`
+	ApplyReason      string `json:"apply_reason"`
 }
 
 type adminApproveAgentApplicationRequest struct {
 	Name                    string   `json:"name"`
 	SubdomainPrefix         string   `json:"subdomain_prefix"`
 	BrandName               string   `json:"brand_name"`
-	LogoURL                 string   `json:"logo_url"`
+	LogoURL                 *string  `json:"logo_url"`
 	FooterHTML              string   `json:"footer_html"`
 	ContactInfo             string   `json:"contact_info"`
 	DefaultWholesaleRatio   string   `json:"default_wholesale_ratio"`
@@ -35,6 +38,9 @@ type adminApproveAgentApplicationRequest struct {
 	DefaultSubUserGroup     string   `json:"default_sub_user_group"`
 	AllowSelfRegister       *int     `json:"allow_self_register"`
 	AllowSubOnlineTopUp     *bool    `json:"allow_sub_online_topup"`
+	AllowSelfOnlineTopUp    *bool    `json:"allow_self_online_topup"`
+	AllowCreateSubAgent     *int     `json:"allow_create_sub_agent"`
+	MaxSubAgents            *int     `json:"max_sub_agents"`
 	EnforceAPIHostIsolation *int     `json:"enforce_api_host_isolation"`
 	RegisterWelcomeQuota    int64    `json:"register_welcome_quota"`
 	MaxSubUsers             int      `json:"max_sub_users"`
@@ -72,6 +78,90 @@ func AgentGetApplicationEligibility(c *gin.Context) {
 	common.ApiSuccess(c, eligibility)
 }
 
+func AgentCheckApplicationAvailability(c *gin.Context) {
+	if !requirePrimaryDomainForApplication(c) {
+		return
+	}
+	if !agent_setting.IsSelfApplyEnabled() {
+		writeAgentModelError(c, model.ErrAgentApplicationDisabled)
+		return
+	}
+	userID := c.GetInt("id")
+	if userID <= 0 || c.GetInt("role") != common.RoleCommonUser {
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Only regular accounts can apply to become an agent"))
+		return
+	}
+	isAgent, isSubUser, err := model.IsUserAgentOrSubUser(userID)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if isAgent || isSubUser {
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Account is not eligible to apply"))
+		return
+	}
+
+	rawPrefix := strings.TrimSpace(c.Query("prefix"))
+	rawName := strings.TrimSpace(c.Query("name"))
+	rawBrand := strings.TrimSpace(c.Query("brand_name"))
+
+	params := model.CheckAgentApplicationAvailabilityParams{
+		Prefix: rawPrefix,
+	}
+	var nameInvalidResult *model.FieldAvailabilityResult
+	if rawName != "" {
+		cleanName, nameErr := service.ValidateAgentBrandName(rawName)
+		if nameErr != nil {
+			nameInvalidResult = &model.FieldAvailabilityResult{
+				Available: false,
+				Reason:    model.AvailabilityReasonInvalid,
+				Message:   nameErr.Error(),
+			}
+		} else if cleanName == "" {
+			nameInvalidResult = &model.FieldAvailabilityResult{
+				Available: false,
+				Reason:    model.AvailabilityReasonInvalid,
+				Message:   "Desired agent name is required",
+			}
+		} else {
+			params.Name = cleanName
+		}
+	}
+
+	var brandInvalidResult *model.FieldAvailabilityResult
+	if rawBrand != "" {
+		cleanBrand, brandErr := service.ValidateAgentBrandName(rawBrand)
+		if brandErr != nil {
+			brandInvalidResult = &model.FieldAvailabilityResult{
+				Available: false,
+				Reason:    model.AvailabilityReasonInvalid,
+				Message:   brandErr.Error(),
+			}
+		} else if cleanBrand == "" {
+			brandInvalidResult = &model.FieldAvailabilityResult{
+				Available: false,
+				Reason:    model.AvailabilityReasonInvalid,
+				Message:   "Brand name is invalid",
+			}
+		} else {
+			params.BrandName = cleanBrand
+		}
+	}
+
+	result, err := model.CheckAgentApplicationAvailability(params)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if nameInvalidResult != nil {
+		result.Name = nameInvalidResult
+	}
+	if brandInvalidResult != nil {
+		result.BrandName = brandInvalidResult
+	}
+	common.ApiSuccess(c, result)
+}
+
 func AgentListMyApplications(c *gin.Context) {
 	if !requirePrimaryDomainForApplication(c) {
 		return
@@ -105,6 +195,20 @@ func AgentSubmitApplication(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Desired agent name is required"))
 		return
 	}
+	cleanBrandName, err := service.ValidateAgentBrandName(req.DesiredBrandName)
+	if err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, err)
+		return
+	}
+	if len(strings.TrimSpace(req.DesiredLogoURL)) > 512 {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Logo URL exceeds the maximum allowed length"))
+		return
+	}
+	cleanLogoURL, err := service.ValidateAgentHTTPSURL(req.DesiredLogoURL, "Logo URL must be a valid HTTPS URL")
+	if err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, err)
+		return
+	}
 	cleanContact, err := service.ValidateAgentContactInfo(req.ContactInfo)
 	if err != nil {
 		common.ApiErrorStatus(c, http.StatusBadRequest, err)
@@ -121,14 +225,16 @@ func AgentSubmitApplication(c *gin.Context) {
 	}
 
 	app, err := model.SubmitAgentApplicationTx(model.SubmitAgentApplicationParams{
-		UserID:        c.GetInt("id"),
-		DesiredName:   cleanName,
-		DesiredPrefix: req.DesiredPrefix,
-		ContactInfo:   cleanContact,
-		ApplyReason:   cleanReason,
+		UserID:           c.GetInt("id"),
+		DesiredName:      cleanName,
+		DesiredBrandName: cleanBrandName,
+		DesiredPrefix:    req.DesiredPrefix,
+		DesiredLogoURL:   cleanLogoURL,
+		ContactInfo:      cleanContact,
+		ApplyReason:      cleanReason,
 	})
 	if err != nil {
-		writeAgentModelError(c, err)
+		writeAgentApplicationSubmitError(c, err)
 		return
 	}
 
@@ -143,6 +249,28 @@ func AgentSubmitApplication(c *gin.Context) {
 		After:         app,
 	})
 	common.ApiSuccess(c, app)
+}
+
+func writeAgentApplicationSubmitError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, model.ErrAgentSubdomainTaken):
+		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("Subdomain prefix is already in use"), gin.H{
+			"code":  "AGENT_SUBDOMAIN_TAKEN",
+			"field": "desired_prefix",
+		})
+	case errors.Is(err, model.ErrAgentNameTaken):
+		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("Agent name is already in use"), gin.H{
+			"code":  "AGENT_NAME_TAKEN",
+			"field": "desired_name",
+		})
+	case errors.Is(err, model.ErrAgentBrandNameTaken):
+		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("Brand name is already in use"), gin.H{
+			"code":  "AGENT_BRAND_NAME_TAKEN",
+			"field": "desired_brand_name",
+		})
+	default:
+		writeAgentModelError(c, err)
+	}
 }
 
 func AgentWithdrawApplication(c *gin.Context) {
@@ -203,16 +331,19 @@ func AdminApproveAgentApplication(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	if len(strings.TrimSpace(req.LogoURL)) > 512 {
-		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Logo URL exceeds the maximum allowed length"))
-		return
+	var logoURLPtr *string
+	if req.LogoURL != nil {
+		if len(strings.TrimSpace(*req.LogoURL)) > 512 {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Logo URL exceeds the maximum allowed length"))
+			return
+		}
+		cleanLogo, err := service.ValidateAgentHTTPSURL(*req.LogoURL, "Logo URL must be a valid HTTPS URL")
+		if err != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, err)
+			return
+		}
+		logoURLPtr = &cleanLogo
 	}
-	cleanLogo, err := service.ValidateAgentHTTPSURL(req.LogoURL, "Logo URL must be a valid HTTPS URL")
-	if err != nil {
-		common.ApiErrorStatus(c, http.StatusBadRequest, err)
-		return
-	}
-	req.LogoURL = cleanLogo
 	sanitizedFooter, err := service.SanitizeAgentFooterHTML(req.FooterHTML)
 	if err != nil {
 		common.ApiErrorStatus(c, http.StatusBadRequest, err)
@@ -280,7 +411,7 @@ func AdminApproveAgentApplication(c *gin.Context) {
 		Name:                          cleanName,
 		SubdomainPrefix:               req.SubdomainPrefix,
 		BrandName:                     cleanBrand,
-		LogoURL:                       req.LogoURL,
+		LogoURL:                       logoURLPtr,
 		FooterHTML:                    sanitizedFooter,
 		ContactInfo:                   cleanContact,
 		DefaultWholesaleRatio:         ratio,
@@ -290,6 +421,9 @@ func AdminApproveAgentApplication(c *gin.Context) {
 		DefaultSubUserGroup:           req.DefaultSubUserGroup,
 		AllowSelfRegister:             allowSelfReg,
 		AllowSubOnlineTopUp:           req.AllowSubOnlineTopUp,
+		AllowSelfOnlineTopUp:          req.AllowSelfOnlineTopUp,
+		AllowCreateSubAgent:           req.AllowCreateSubAgent,
+		MaxSubAgents:                  req.MaxSubAgents,
 		EnforceAPIHostIsolation:       enforceIsolation,
 		RegisterWelcomeQuota:          req.RegisterWelcomeQuota,
 		MaxSubUsers:                   req.MaxSubUsers,

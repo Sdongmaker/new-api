@@ -49,7 +49,11 @@ import {
   updateAdminAgent,
 } from '../api'
 import { AGENT_LEVEL, AGENT_QUERY_KEYS, AGENT_STATUS } from '../constants'
-import { validateHttpsLogoUrl, validateSubdomainPrefix } from '../lib/helpers'
+import {
+  extractAgentServerConflict,
+  validateHttpsLogoUrl,
+  validateSubdomainPrefix,
+} from '../lib/helpers'
 import { parsePositiveDecimal } from '../lib/pricing'
 import type { AdminAgentSummary } from '../types'
 
@@ -128,6 +132,11 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
   const canHaveSubAgents = agentLevel < AGENT_LEVEL.L3
   const [remark, setRemark] = useState(() => props.agent?.remark || '')
   const [formError, setFormError] = useState<string | null>(null)
+  const [fieldErrors, setFieldErrors] = useState<{
+    name?: string
+    brandName?: string
+    subdomainPrefix?: string
+  }>({})
   const [confirmDowngradeOpen, setConfirmDowngradeOpen] = useState(false)
 
   const statusItems = useMemo<Record<string, string>>(
@@ -338,12 +347,25 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
     },
     onError: (err) => {
       setConfirmDowngradeOpen(false)
-      setFormError(getServerErrorMessage(err, t('Failed to save agent')))
+      const msg = getServerErrorMessage(err, t('Failed to save agent'))
+      setFormError(msg)
+      const conflict = extractAgentServerConflict(err, msg)
+      if (conflict?.field === 'subdomain_prefix') {
+        setFieldErrors((prev) => ({
+          ...prev,
+          subdomainPrefix: conflict.message,
+        }))
+      } else if (conflict?.field === 'name') {
+        setFieldErrors((prev) => ({ ...prev, name: conflict.message }))
+      } else if (conflict?.field === 'brand_name') {
+        setFieldErrors((prev) => ({ ...prev, brandName: conflict.message }))
+      }
     },
   })
 
   const handleSubmitClick = () => {
     setFormError(null)
+    setFieldErrors({})
     if (isStatusDowngrade) {
       setConfirmDowngradeOpen(true)
       return
@@ -477,10 +499,19 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
           <Label htmlFor='agent-name'>{t('Agent Name')}</Label>
           <Input
             id='agent-name'
+            aria-invalid={Boolean(fieldErrors.name)}
             value={name}
-            onChange={(e) => setName(e.target.value)}
+            onChange={(e) => {
+              setName(e.target.value)
+              setFieldErrors((prev) =>
+                prev.name ? { ...prev, name: undefined } : prev
+              )
+            }}
             placeholder={t('Display name for this agent')}
           />
+          {fieldErrors.name && (
+            <p className='text-destructive text-xs'>{fieldErrors.name}</p>
+          )}
         </div>
 
         {isEdit && (
@@ -536,8 +567,19 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
           <div className='flex items-center gap-2'>
             <Input
               id='agent-prefix'
+              aria-invalid={Boolean(
+                fieldErrors.subdomainPrefix ||
+                  (subdomainPrefix.trim() && !prefixCheck.valid)
+              )}
               value={subdomainPrefix}
-              onChange={(e) => setSubdomainPrefix(e.target.value.toLowerCase())}
+              onChange={(e) => {
+                setSubdomainPrefix(e.target.value.toLowerCase())
+                setFieldErrors((prev) =>
+                  prev.subdomainPrefix
+                    ? { ...prev, subdomainPrefix: undefined }
+                    : prev
+                )
+              }}
               placeholder='alice'
             />
             {rootDomain && (
@@ -546,11 +588,18 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
               </span>
             )}
           </div>
-          {subdomainPrefix.trim() && !prefixCheck.valid && (
+          {fieldErrors.subdomainPrefix && (
             <p className='text-destructive text-xs'>
-              {t(prefixCheck.errorKey ?? 'Invalid subdomain prefix')}
+              {fieldErrors.subdomainPrefix}
             </p>
           )}
+          {!fieldErrors.subdomainPrefix &&
+            subdomainPrefix.trim() &&
+            !prefixCheck.valid && (
+              <p className='text-destructive text-xs'>
+                {t(prefixCheck.errorKey ?? 'Invalid subdomain prefix')}
+              </p>
+            )}
           <p className='text-muted-foreground text-xs'>
             {t('Dedicated portal URL')}:{' '}
             <code className='font-mono'>
@@ -637,10 +686,19 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
           <Label htmlFor='agent-brand-name'>{t('White-Label Brand Name')}</Label>
           <Input
             id='agent-brand-name'
+            aria-invalid={Boolean(fieldErrors.brandName)}
             value={brandName}
-            onChange={(e) => setBrandName(e.target.value)}
+            onChange={(e) => {
+              setBrandName(e.target.value)
+              setFieldErrors((prev) =>
+                prev.brandName ? { ...prev, brandName: undefined } : prev
+              )
+            }}
             placeholder={t('Shown on agent subdomain')}
           />
+          {fieldErrors.brandName && (
+            <p className='text-destructive text-xs'>{fieldErrors.brandName}</p>
+          )}
         </div>
 
         <div className='space-y-1.5'>

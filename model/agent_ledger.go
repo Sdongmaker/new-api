@@ -586,6 +586,12 @@ func CreateChildAgentTx(params CreateChildAgentParams) (*Agent, *User, *AgentLed
 		if prefixCount > 0 {
 			return ErrAgentSubdomainTaken
 		}
+		if err := checkAgentNameConflictTx(tx, name, 0); err != nil {
+			return err
+		}
+		if err := checkAgentBrandNameConflictTx(tx, brandName, 0); err != nil {
+			return err
+		}
 
 		if params.InitialTransferQuota > 0 && explicitIdemKey != "" {
 			var existingLedger AgentLedger
