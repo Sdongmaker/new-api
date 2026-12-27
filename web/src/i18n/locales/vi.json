@@ -1401,6 +1401,7 @@
     "checkout.session.expired": "Phiên thanh toán đã hết hạn.",
     "Checks hourly while you are online, including pre-releases.": "Kiểm tra mỗi giờ khi trực tuyến, bao gồm các bản phát hành thử.",
     "Child agent allowed models and groups must be within the parent agent whitelist": "Mô hình và nhóm được phép của đại lý cấp dưới phải nằm trong danh sách cho phép của đại lý cấp trên",
+    "Child max sub-agents must be between 1 and your allowed sub-agent limit (max 100)": "Giới hạn đại lý cấp dưới phải từ 1 đến hạn mức được phép của bạn (tối đa 100)",
     "Child wholesale price cannot be lower than parent wholesale price": "Giá sỉ của đại lý cấp dưới không thể thấp hơn giá sỉ của đại lý cấp trên",
     "Child wholesale ratio cannot be lower than parent wholesale ratio": "Hệ số giá sỉ của đại lý cấp dưới không thể thấp hơn hệ số giá sỉ của đại lý cấp trên",
     "Chinese": "Tiếng Trung",

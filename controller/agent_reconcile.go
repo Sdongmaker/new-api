@@ -63,15 +63,15 @@ func AdminGetAgentReconcileTree(c *gin.Context) {
 		return
 	}
 	stats := model.BatchGetAgentStats(treeAgents)
+	localReports, batchErr := service.ReconcileAgentsBatch(treeAgents)
+	if batchErr != nil {
+		writeAgentModelError(c, batchErr)
+		return
+	}
 	nodes := make([]adminTreeReconcileNode, 0, len(treeAgents))
 	for _, ag := range treeAgents {
 		if ag == nil {
 			continue
-		}
-		localReport, localErr := service.ReconcileAgent(ag.ID)
-		if localErr != nil {
-			writeAgentModelError(c, localErr)
-			return
 		}
 		effStatus := stats[ag.ID].EffectiveStatus
 		if effStatus == 0 {
@@ -86,7 +86,7 @@ func AdminGetAgentReconcileTree(c *gin.Context) {
 			SubdomainPrefix: ag.SubdomainPrefix,
 			Status:          ag.Status,
 			EffectiveStatus: effStatus,
-			Reconcile:       localReport,
+			Reconcile:       localReports[ag.ID],
 		})
 	}
 	common.ApiSuccess(c, adminTreeReconcileResponse{
@@ -153,7 +153,7 @@ type agentProfitListItem struct {
 	ChildAgentCode string `json:"child_agent_code,omitempty"`
 }
 
-func scrubOverridePricingSnapshot(raw model.JSONText) model.JSONText {
+func scrubOverridePricingSnapshot(raw model.JSONText, childAgentID int64) model.JSONText {
 	if strings.TrimSpace(string(raw)) == "" {
 		return raw
 	}
@@ -162,6 +162,7 @@ func scrubOverridePricingSnapshot(raw model.JSONText) model.JSONText {
 		return ""
 	}
 	payload["sub_user_id"] = 0
+	payload["source_agent_id"] = childAgentID
 	b, err := common.Marshal(payload)
 	if err != nil {
 		return ""
@@ -226,9 +227,10 @@ func AgentListProfits(c *gin.Context) {
 		}
 		recCopy := *r
 		if recCopy.IsLeafHop == 0 {
-			// Mask indirect end-user ID on override hops so L1/L2 never see grandchildren's customers.
+			// P1-1: mask indirect end-user ID AND grandchild source_agent_id on override hops.
 			recCopy.SubUserID = 0
-			recCopy.PricingSnapshot = scrubOverridePricingSnapshot(recCopy.PricingSnapshot)
+			recCopy.SourceAgentID = recCopy.ChildAgentID
+			recCopy.PricingSnapshot = scrubOverridePricingSnapshot(recCopy.PricingSnapshot, recCopy.ChildAgentID)
 		}
 		info := childInfoMap[recCopy.ChildAgentID]
 		items = append(items, agentProfitListItem{

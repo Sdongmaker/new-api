@@ -338,6 +338,17 @@ func resolveRetailEffRatio(bundle *agentPricingBundle, templateID int64, modelNa
 // Each returned hop in Hops is strictly isolated and contains ONLY that hop's
 // own buy/sell ratios (never embedding ancestor W1/W2 into downstream hops).
 func ResolveAgentPricingChain(chain []*model.Agent, leafTemplateID int64, consumerUserID int, modelName string, groupRatio decimal.Decimal, isAgentSelf bool) (*AgentPricingChainSnapshot, error) {
+	return resolveAgentPricingChain(chain, leafTemplateID, consumerUserID, modelName, groupRatio, isAgentSelf, true)
+}
+
+// ResolveAgentPricingChainSilent evaluates the same runtime monotonic pricing
+// chain without emitting SysError log lines, suitable for read-only catalog and
+// pricing display loops (P2-3).
+func ResolveAgentPricingChainSilent(chain []*model.Agent, leafTemplateID int64, consumerUserID int, modelName string, groupRatio decimal.Decimal, isAgentSelf bool) (*AgentPricingChainSnapshot, error) {
+	return resolveAgentPricingChain(chain, leafTemplateID, consumerUserID, modelName, groupRatio, isAgentSelf, false)
+}
+
+func resolveAgentPricingChain(chain []*model.Agent, leafTemplateID int64, consumerUserID int, modelName string, groupRatio decimal.Decimal, isAgentSelf bool, logFloor bool) (*AgentPricingChainSnapshot, error) {
 	if len(chain) == 0 {
 		return nil, model.ErrAgentNotFound
 	}
@@ -367,8 +378,10 @@ func ResolveAgentPricingChain(chain []*model.Agent, leafTemplateID int64, consum
 			wRuleIDs[i] = ruleID
 			wRuleTypes[i] = ruleType
 			wFloors[i] = true
-			common.SysError(common.LogText("agent multi-hop wholesale floor applied: agent_id=%d level=%d model=%s raw_w=%s floor_w=%s",
-				ag.ID, ag.EffectiveLevel(), modelName, rawW.StringFixed(6), wEffs[i-1].StringFixed(6)))
+			if logFloor {
+				common.SysError(common.LogText("agent multi-hop wholesale floor applied: agent_id=%d level=%d model=%s raw_w=%s floor_w=%s",
+					ag.ID, ag.EffectiveLevel(), modelName, rawW.StringFixed(6), wEffs[i-1].StringFixed(6)))
+			}
 		} else {
 			wEffs[i] = rawW
 			wRuleIDs[i] = ruleID
@@ -425,7 +438,7 @@ func ResolveAgentPricingChain(chain []*model.Agent, leafTemplateID int64, consum
 
 	// Sub-user consumption under leaf agent chain[k-1].
 	rEff, tplID, tplVer, rRuleID, rRuleType, rFloor := resolveRetailEffRatio(bundles[k-1], leafTemplateID, modelName, wEffs[k-1])
-	if rFloor {
+	if rFloor && logFloor {
 		common.SysError(common.LogText("agent pricing anti-inversion floor applied: agent_id=%d sub_user_id=%d model=%s wholesale_eff=%s",
 			leaf.ID, consumerUserID, modelName, wEffs[k-1].StringFixed(6)))
 	}
@@ -970,7 +983,7 @@ func ApplyAgentPricingDisplay(c *gin.Context, pricing []model.Pricing, groupRati
 			item.EnableGroup = keptGroups
 		}
 
-		chainSnap, err := ResolveAgentPricingChain(chain, templateID, userID, item.ModelName, unitGroup, false)
+		chainSnap, err := ResolveAgentPricingChainSilent(chain, templateID, userID, item.ModelName, unitGroup, false)
 		if err != nil || chainSnap == nil {
 			continue
 		}

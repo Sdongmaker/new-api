@@ -1024,4 +1024,5 @@ export const STATIC_I18N_KEYS = [
   'Invalid initial transfer quota',
   'Tree reconciliation requires a level-1 root agent',
   'Online self top-up is not enabled for this agent account.',
+  'Child max sub-agents must be between 1 and your allowed sub-agent limit (max 100)',
 ] as const

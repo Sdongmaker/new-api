@@ -87,7 +87,7 @@ func ValidateAgentDomainForContext(domainCtx *AgentDomainContext, userID int, us
 		if domainCtx.AgentID == agent.ID && effStatus == model.AgentStatusActive {
 			return nil
 		}
-		if agent.ParentAgentID > 0 && domainCtx.AgentID == agent.ParentAgentID {
+		if agent.ParentAgentID > 0 && domainCtx.AgentID == agent.ParentAgentID && domainCtx.Status == model.AgentStatusActive {
 			return nil
 		}
 		return ErrAgentDomainLoginDenied
@@ -134,8 +134,6 @@ func BuildSelfAgentInfo(userID int) map[string]any {
 		return info
 	}
 	if agent, err := model.GetAgentByUserID(userID); err == nil && agent != nil {
-		chain, _ := model.GetAgentAncestorChain(model.DB, agent.ID)
-		snap := agentToDomainSnapshot(agent, chain)
 		info["is_agent"] = true
 		info["agent_id"] = agent.ID
 		info["agent_code"] = agent.Code
@@ -143,13 +141,25 @@ func BuildSelfAgentInfo(userID int) map[string]any {
 		info["level"] = agent.EffectiveLevel()
 		info["parent_agent_id"] = agent.ParentAgentID
 		info["root_agent_id"] = agent.EffectiveRootAgentID()
-		info["parent_prefix"] = snap.ParentPrefix
 		info["subdomain_prefix"] = agent.SubdomainPrefix
 		info["subdomain_url"] = "https://" + agent.SubdomainPrefix + "." + agent_setting.RootDomain()
-		info["allow_create_sub_agent"] = agent.AllowCreateSubAgent != 0 && agent.EffectiveLevel() < model.AgentMaxLevel
 		info["max_sub_agents"] = agent.MaxSubAgents
 		info["allow_sub_online_topup"] = agent.AllowsSubOnlineTopUp()
 		info["allow_self_online_topup"] = agent.AllowsSelfOnlineTopUp()
+
+		chain, chainErr := model.GetAgentAncestorChain(model.DB, agent.ID)
+		if chainErr != nil || len(chain) == 0 {
+			// P2-2: Fail-Close UI metadata on ancestor lookup error instead of degrading to active/enabled.
+			info["parent_prefix"] = ""
+			info["allow_create_sub_agent"] = false
+			info["effective_status"] = model.AgentStatusSuspended
+			info["effective_allow_sub_online_topup"] = false
+			info["effective_allow_self_online_topup"] = false
+			return info
+		}
+		snap := agentToDomainSnapshot(agent, chain)
+		info["parent_prefix"] = snap.ParentPrefix
+		info["allow_create_sub_agent"] = agent.AllowCreateSubAgent != 0 && agent.EffectiveLevel() < model.AgentMaxLevel && snap.EffectiveStatus == model.AgentStatusActive
 		info["effective_status"] = snap.EffectiveStatus
 		info["effective_allow_sub_online_topup"] = snap.EffectiveAllowSubOnlineTopUp
 		info["effective_allow_self_online_topup"] = snap.EffectiveAllowSelfOnlineTopUp
@@ -171,6 +181,9 @@ func BuildSelfAgentInfo(userID int) map[string]any {
 			info["enforce_api_host_isolation"] = snap.EffectiveEnforceAPIHostIsolation
 			info["allow_sub_online_topup"] = snap.EffectiveAllowSubOnlineTopUp
 			info["effective_allow_sub_online_topup"] = snap.EffectiveAllowSubOnlineTopUp
+		} else {
+			info["allow_sub_online_topup"] = false
+			info["effective_allow_sub_online_topup"] = false
 		}
 	}
 	return info

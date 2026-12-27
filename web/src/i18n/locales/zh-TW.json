@@ -1401,6 +1401,7 @@
     "checkout.session.expired": "checkout.session.expired",
     "Checks hourly while you are online, including pre-releases.": "連線時每小時檢查一次，包含預先發行版本。",
     "Child agent allowed models and groups must be within the parent agent whitelist": "下級代理的可用模型與分組必須在父級代理白名單範圍內",
+    "Child max sub-agents must be between 1 and your allowed sub-agent limit (max 100)": "下級代理的最大子代理配額須在 1 到您允許的子代理上限之間（最高 100）",
     "Child wholesale price cannot be lower than parent wholesale price": "下級代理的批發價格不能低於父級代理的批發價格",
     "Child wholesale ratio cannot be lower than parent wholesale ratio": "下級代理的預設批發倍率不能低於父級代理的批發倍率",
     "Chinese": "中文",

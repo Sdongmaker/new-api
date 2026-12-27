@@ -1038,7 +1038,7 @@ func TestAgent3LevelHierarchyCreateTransferAndCascade(t *testing.T) {
 	assert.Equal(t, l1.ID, l2.RootAgentID)
 	assert.Equal(t, fmt.Sprintf("/%d/%d/", l1.ID, l2.ID), l2.AncestorPath)
 	assert.Equal(t, 1, l2.AllowCreateSubAgent)
-	assert.Equal(t, DefaultMaxSubAgents, l2.MaxSubAgents)
+	assert.Equal(t, capOne, l2.MaxSubAgents, "child max_sub_agents must be bounded by parent.MaxSubAgents")
 	assert.Equal(t, int64(0), l2.InitialWalletQuota, "child initial funding uses dual-row ledger, not agent_init_balance")
 	assert.Equal(t, 3_000_000, l2User.Quota)
 

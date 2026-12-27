@@ -20,8 +20,9 @@ const (
 	AgentStatusSuspended = 2
 	AgentStatusDisabled  = 3
 
-	AgentMaxLevel       = 3
-	DefaultMaxSubAgents = 10
+	AgentMaxLevel              = 3
+	DefaultMaxSubAgents        = 10
+	MaxParentAssignedSubAgents = 100
 
 	SyncTopicAgents       = "agents"
 	SyncTopicAgentPricing = "agent_pricing"
@@ -63,6 +64,7 @@ var (
 	ErrAgentWholesaleBelowParent            = errors.New("child wholesale ratio cannot be lower than parent wholesale ratio")
 	ErrAgentPrefixRootOnly                  = errors.New("only root administrator can modify an agent's subdomain prefix")
 	ErrAgentPlatformFundL1Only              = errors.New("platform funding is only allowed for level-1 agents")
+	ErrAgentMaxSubAgentsExceedsParent       = errors.New("child max sub-agents exceeds parent limit")
 )
 
 // AgentValidationError represents a client input validation failure from model
@@ -795,6 +797,9 @@ func BatchGetAgentStats(agents []*Agent) map[int64]AgentBatchStat {
 			ancestorIDSet[ancID] = struct{}{}
 		}
 	}
+	if len(agentIDs) == 0 {
+		return stats
+	}
 
 	var users []User
 	if err := DB.Unscoped().Select("id, username, quota").Where("id IN ?", userIDs).Find(&users).Error; err == nil {
@@ -1404,6 +1409,11 @@ type UpdateAgentParams struct {
 	RegisterWelcomeQuota    *int64
 	MaxSubUsers             *int
 	Remark                  *string
+	// ParentGovernanceAgentID, when > 0, enforces direct-parent ownership,
+	// active parent ancestor chain, AllowCreateSubAgent revocation checks, and
+	// bounded max_sub_agents (<= min(parent.MaxSubAgents, MaxParentAssignedSubAgents))
+	// atomically under agents(id ASC) row locks inside the update transaction.
+	ParentGovernanceAgentID int64
 }
 
 func UpdateAgentTx(agentID int64, params UpdateAgentParams) (*Agent, *Agent, error) {
@@ -1422,11 +1432,58 @@ func UpdateAgentTxWithAffected(agentID int64, params UpdateAgentParams) (*Agent,
 	revokeUserIDs := []int{}
 
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		if err := lockForUpdate(tx).Where("id = ?", agentID).First(&before).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
+		var govParent *Agent
+		if params.ParentGovernanceAgentID > 0 {
+			if params.ParentGovernanceAgentID == agentID {
+				return ErrAgentNotDirectParent
+			}
+			var parentProbe Agent
+			if err := tx.Where("id = ?", params.ParentGovernanceAgentID).First(&parentProbe).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return ErrAgentNotFound
+				}
+				return err
+			}
+			lockIDs := ParseAncestorPathIDs(parentProbe.AncestorPath)
+			lockIDs = append(lockIDs, params.ParentGovernanceAgentID, agentID)
+			slices.Sort(lockIDs)
+			lockIDs = slices.Compact(lockIDs)
+
+			var lockedAgents []Agent
+			if err := lockForUpdate(tx).Where("id IN ?", lockIDs).Order("id asc").Find(&lockedAgents).Error; err != nil {
+				return err
+			}
+			parentChain := make([]*Agent, 0, len(lockedAgents))
+			foundTarget := false
+			for i := range lockedAgents {
+				a := &lockedAgents[i]
+				switch a.ID {
+				case agentID:
+					before = *a
+					foundTarget = true
+				case params.ParentGovernanceAgentID:
+					govParent = a
+					parentChain = append(parentChain, a)
+				default:
+					parentChain = append(parentChain, a)
+				}
+			}
+			if !foundTarget || govParent == nil {
 				return ErrAgentNotFound
 			}
-			return err
+			if before.ParentAgentID != govParent.ID {
+				return ErrAgentNotDirectParent
+			}
+			if ResolveEffectiveAgentStatus(parentChain) != AgentStatusActive {
+				return ErrAgentInactive
+			}
+		} else {
+			if err := lockForUpdate(tx).Where("id = ?", agentID).First(&before).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return ErrAgentNotFound
+				}
+				return err
+			}
 		}
 		after = before
 		updates := map[string]any{
@@ -1644,6 +1701,17 @@ func UpdateAgentTxWithAffected(agentID int64, params UpdateAgentParams) (*Agent,
 			updates["disable_self_online_topup"] = disabled
 		}
 		defaultedMaxSubAgents := false
+		if govParent != nil {
+			// P0-2: race-free parent governance enforcement under parent+child row locks.
+			if govParent.AllowCreateSubAgent == 0 {
+				if params.AllowCreateSubAgent != nil && *params.AllowCreateSubAgent != 0 {
+					return ErrAgentSubAgentCreationDisabled
+				}
+				if params.MaxSubAgents != nil && *params.MaxSubAgents > before.MaxSubAgents {
+					return ErrAgentSubAgentCreationDisabled
+				}
+			}
+		}
 		if params.AllowCreateSubAgent != nil {
 			v := boolInt(*params.AllowCreateSubAgent != 0)
 			if before.EffectiveLevel() >= AgentMaxLevel {
@@ -1658,8 +1726,16 @@ func UpdateAgentTxWithAffected(agentID int64, params UpdateAgentParams) (*Agent,
 				after.AllowCreateSubAgent = v
 				updates["allow_create_sub_agent"] = v
 				if v != 0 && (params.MaxSubAgents == nil || *params.MaxSubAgents == 0) && after.MaxSubAgents <= 0 {
-					after.MaxSubAgents = DefaultMaxSubAgents
-					updates["max_sub_agents"] = DefaultMaxSubAgents
+					defaultCap := DefaultMaxSubAgents
+					if govParent != nil {
+						parentCap := min(govParent.MaxSubAgents, MaxParentAssignedSubAgents)
+						if parentCap < 1 {
+							return ErrAgentMaxSubAgentsExceedsParent
+						}
+						defaultCap = min(DefaultMaxSubAgents, parentCap)
+					}
+					after.MaxSubAgents = defaultCap
+					updates["max_sub_agents"] = defaultCap
 					defaultedMaxSubAgents = true
 				}
 			}
@@ -1674,6 +1750,16 @@ func UpdateAgentTxWithAffected(agentID int64, params UpdateAgentParams) (*Agent,
 			} else if !defaultedMaxSubAgents || *params.MaxSubAgents > 0 {
 				after.MaxSubAgents = *params.MaxSubAgents
 				updates["max_sub_agents"] = *params.MaxSubAgents
+			}
+		}
+		if govParent != nil && before.EffectiveLevel() < AgentMaxLevel && (params.AllowCreateSubAgent != nil || params.MaxSubAgents != nil) {
+			parentCap := min(govParent.MaxSubAgents, MaxParentAssignedSubAgents)
+			if after.AllowCreateSubAgent != 0 {
+				if after.MaxSubAgents < 1 || after.MaxSubAgents > parentCap {
+					return ErrAgentMaxSubAgentsExceedsParent
+				}
+			} else if after.MaxSubAgents > parentCap && after.MaxSubAgents > before.MaxSubAgents {
+				return ErrAgentMaxSubAgentsExceedsParent
 			}
 		}
 		if params.EnforceAPIHostIsolation != nil {

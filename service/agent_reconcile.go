@@ -228,6 +228,200 @@ func ReconcileAgent(agentID int64) (*AgentReconcileReport, error) {
 	}, nil
 }
 
+// ReconcileAgentsBatch computes local AgentReconcileReport for every agent in
+// agents using 5 constant batched GROUP BY queries (eliminating N+1 in tree reconciliation).
+func ReconcileAgentsBatch(agents []*model.Agent) (map[int64]*AgentReconcileReport, error) {
+	reports := make(map[int64]*AgentReconcileReport, len(agents))
+	if len(agents) == 0 {
+		return reports, nil
+	}
+	agentIDs := make([]int64, 0, len(agents))
+	userIDs := make([]int, 0, len(agents))
+	for _, a := range agents {
+		if a == nil {
+			continue
+		}
+		agentIDs = append(agentIDs, a.ID)
+		userIDs = append(userIDs, a.UserID)
+	}
+	if len(agentIDs) == 0 {
+		return reports, nil
+	}
+
+	var users []model.User
+	if err := model.DB.Unscoped().Select("id, quota, used_quota").Where("id IN ?", userIDs).Find(&users).Error; err != nil {
+		return nil, err
+	}
+	userByID := make(map[int]model.User, len(users))
+	for _, u := range users {
+		userByID[u.Id] = u
+	}
+
+	var ledgerRows []struct {
+		AgentID int64
+		Type    string
+		Amount  int64
+	}
+	if err := model.DB.Model(&model.AgentLedger{}).
+		Where("agent_id IN ?", agentIDs).
+		Select("agent_id, type, COALESCE(SUM(amount), 0) AS amount").
+		Group("agent_id, type").
+		Scan(&ledgerRows).Error; err != nil {
+		return nil, err
+	}
+	ledgerByAgent := make(map[int64]map[string]int64, len(agentIDs))
+	for _, r := range ledgerRows {
+		if ledgerByAgent[r.AgentID] == nil {
+			ledgerByAgent[r.AgentID] = make(map[string]int64)
+		}
+		ledgerByAgent[r.AgentID][r.Type] = r.Amount
+	}
+
+	var subWalletRows []struct {
+		AgentID int64
+		Total   int64
+	}
+	if err := model.DB.Table("users").
+		Joins("JOIN agent_sub_users ON agent_sub_users.user_id = users.id").
+		Where("agent_sub_users.agent_id IN ?", agentIDs).
+		Select("agent_sub_users.agent_id AS agent_id, COALESCE(SUM(users.quota), 0) AS total").
+		Group("agent_sub_users.agent_id").
+		Scan(&subWalletRows).Error; err != nil {
+		return nil, err
+	}
+	subWalletByAgent := make(map[int64]int64, len(subWalletRows))
+	for _, r := range subWalletRows {
+		subWalletByAgent[r.AgentID] = r.Total
+	}
+
+	var profitRows []struct {
+		AgentID      int64
+		IsLeafHop    int
+		Status       string
+		RetailSum    int64
+		WholesaleSum int64
+		ProfitSum    int64
+	}
+	if err := model.DB.Model(&model.AgentProfitRecord{}).
+		Where("agent_id IN ?", agentIDs).
+		Select("agent_id, is_leaf_hop, status, COALESCE(SUM(retail_quota), 0) AS retail_sum, COALESCE(SUM(wholesale_quota), 0) AS wholesale_sum, COALESCE(SUM(profit_quota), 0) AS profit_sum").
+		Group("agent_id, is_leaf_hop, status").
+		Scan(&profitRows).Error; err != nil {
+		return nil, err
+	}
+	type agentProfitMetrics struct {
+		overrideSettled int64
+		pendingOverride int64
+		leafRetail      int64
+		leafWholesale   int64
+		leafPending     int64
+		settledTotal    int64
+		reversedTotal   int64
+	}
+	profitByAgent := make(map[int64]*agentProfitMetrics, len(agentIDs))
+	for _, r := range profitRows {
+		m := profitByAgent[r.AgentID]
+		if m == nil {
+			m = &agentProfitMetrics{}
+			profitByAgent[r.AgentID] = m
+		}
+		switch r.Status {
+		case model.AgentProfitStatusSettled:
+			m.settledTotal += r.ProfitSum
+			if r.IsLeafHop == 0 {
+				m.overrideSettled += r.ProfitSum
+			} else {
+				m.leafRetail += r.RetailSum
+				m.leafWholesale += r.WholesaleSum
+			}
+		case model.AgentProfitStatusPending:
+			if r.IsLeafHop == 0 {
+				m.pendingOverride += r.ProfitSum
+			} else {
+				m.leafRetail += r.RetailSum
+				m.leafWholesale += r.WholesaleSum
+				m.leafPending += r.ProfitSum
+			}
+		case model.AgentProfitStatusReversed:
+			m.reversedTotal += r.ProfitSum
+		}
+	}
+
+	var childCountRows []struct {
+		ParentAgentID int64
+		Cnt           int64
+	}
+	if err := model.DB.Model(&model.Agent{}).
+		Where("parent_agent_id IN ?", agentIDs).
+		Select("parent_agent_id, COUNT(*) AS cnt").
+		Group("parent_agent_id").
+		Scan(&childCountRows).Error; err != nil {
+		return nil, err
+	}
+	childCountByAgent := make(map[int64]int64, len(childCountRows))
+	for _, r := range childCountRows {
+		childCountByAgent[r.ParentAgentID] = r.Cnt
+	}
+
+	now := common.GetTimestamp()
+	for _, a := range agents {
+		if a == nil {
+			continue
+		}
+		u := userByID[a.UserID]
+		byType := ledgerByAgent[a.ID]
+		pm := profitByAgent[a.ID]
+		if pm == nil {
+			pm = &agentProfitMetrics{}
+		}
+
+		platformNetFunded := byType[model.AgentLedgerTypeInitBalance] + byType[model.AgentLedgerTypePlatformFund] - byType[model.AgentLedgerTypePlatformDeduct]
+		parentNetFunded := byType[model.AgentLedgerTypeParentFund] - byType[model.AgentLedgerTypeParentRecall]
+		agentOnlineFunded := byType[model.AgentLedgerTypeAgentOnlineFund]
+		subUsersOnlineTopUp := byType[model.AgentLedgerTypeSubOnlineTopUp]
+		netTransferredToSubAgents := byType[model.AgentLedgerTypeTransferToSubAgent] - byType[model.AgentLedgerTypeRecallFromSubAgent]
+
+		lhsTotal := platformNetFunded + parentNetFunded + agentOnlineFunded + subUsersOnlineTopUp + pm.overrideSettled
+		rhs1 := int64(u.Quota)
+		rhs2 := subWalletByAgent[a.ID]
+		rhs3 := netTransferredToSubAgents
+		rhs4 := int64(u.UsedQuota) - a.InitialUsedQuota
+		rhs5 := pm.leafWholesale
+		rhs6 := pm.leafPending
+		rhsTotal := rhs1 + rhs2 + rhs3 + rhs4 + rhs5 + rhs6
+		diff := lhsTotal - rhsTotal
+
+		reports[a.ID] = &AgentReconcileReport{
+			AgentID:                   a.ID,
+			AgentUserID:               a.UserID,
+			Level:                     a.EffectiveLevel(),
+			PlatformNetFunded:         platformNetFunded,
+			ParentNetFunded:           parentNetFunded,
+			AgentOnlineFunded:         agentOnlineFunded,
+			SubUsersOnlineTopUp:       subUsersOnlineTopUp,
+			OverrideSettledProfit:     pm.overrideSettled,
+			LHSTotal:                  lhsTotal,
+			AgentWalletQuota:          rhs1,
+			SubUsersWalletQuota:       rhs2,
+			NetTransferredToSubAgents: rhs3,
+			AgentSelfNetConsumed:      rhs4,
+			SubUsersWholesaleConsumed: rhs5,
+			PendingProfitQuota:        rhs6,
+			RHSTotal:                  rhsTotal,
+			Diff:                      diff,
+			Balanced:                  diff == 0,
+			PendingOverrideProfit:     pm.pendingOverride,
+			SettledProfitQuota:        pm.settledTotal,
+			ReversedProfitQuota:       pm.reversedTotal,
+			SubUsersRetailConsumed:    pm.leafRetail,
+			DirectSubAgentCount:       childCountByAgent[a.ID],
+			BatchUpdateWarning:        common.BatchUpdateEnabled,
+			ComputedAt:                now,
+		}
+	}
+	return reports, nil
+}
+
 // ReconcileAgentTree computes the whole-tree conservation equation across all
 // agents in rootAgentID's L1 tree (WHERE root_agent_id = rootAgentID).
 func ReconcileAgentTree(rootAgentID int64) (*AgentTreeReconcileReport, error) {

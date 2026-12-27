@@ -1401,6 +1401,7 @@
     "checkout.session.expired": "checkout.session.expired",
     "Checks hourly while you are online, including pre-releases.": "Checks hourly while you are online, including pre-releases.",
     "Child agent allowed models and groups must be within the parent agent whitelist": "Child agent allowed models and groups must be within the parent agent whitelist",
+    "Child max sub-agents must be between 1 and your allowed sub-agent limit (max 100)": "Child max sub-agents must be between 1 and your allowed sub-agent limit (max 100)",
     "Child wholesale price cannot be lower than parent wholesale price": "Child wholesale price cannot be lower than parent wholesale price",
     "Child wholesale ratio cannot be lower than parent wholesale ratio": "Child wholesale ratio cannot be lower than parent wholesale ratio",
     "Chinese": "Chinese",

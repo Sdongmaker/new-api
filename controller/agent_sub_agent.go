@@ -53,7 +53,8 @@ type agentSubAgentSummary struct {
 
 type agentSubAgentUpdateResponse struct {
 	agentSubAgentSummary
-	InversionWarnings []service.AgentPriceInversionWarning `json:"inversion_warnings,omitempty"`
+	HasDownstreamInversions bool                                 `json:"has_downstream_inversions"`
+	InversionWarnings       []service.AgentPriceInversionWarning `json:"inversion_warnings"`
 }
 
 type agentCreateSubAgentRequest struct {
@@ -175,20 +176,6 @@ func buildSubAgentSummary(child *model.Agent, stat model.AgentBatchStat, parentM
 		CreatedAt:               child.CreatedAt,
 		UpdatedAt:               child.UpdatedAt,
 	}
-}
-
-func sanitizeParentInversionWarnings(warnings []service.AgentPriceInversionWarning) []service.AgentPriceInversionWarning {
-	if len(warnings) == 0 {
-		return nil
-	}
-	out := make([]service.AgentPriceInversionWarning, len(warnings))
-	for i, w := range warnings {
-		// Never expose grandchild agent identifiers or names to a grandparent.
-		w.ChildAgentID = 0
-		w.ChildAgentName = ""
-		out[i] = w
-	}
-	return out
 }
 
 func AgentListSubAgents(c *gin.Context) {
@@ -422,6 +409,7 @@ func AgentUpdateSubAgent(c *gin.Context) {
 		AllowSelfOnlineTopUp:    req.AllowSelfOnlineTopUp,
 		EnforceAPIHostIsolation: req.EnforceAPIHostIsolation,
 		Remark:                  req.Remark,
+		ParentGovernanceAgentID: parent.ID,
 	})
 	if err != nil {
 		writeAgentModelError(c, err)
@@ -430,10 +418,12 @@ func AgentUpdateSubAgent(c *gin.Context) {
 	_ = service.InvalidateAgentDomainCache(c.Request.Context())
 	_ = service.InvalidateAgentPricingCache(c.Request.Context())
 
-	var warnings []service.AgentPriceInversionWarning
+	// P0-1: return ONLY a boolean flag to parent agents; never expose child retail
+	// templates, retail_eff, model names, or grandchild W3 rows as an extraction oracle.
+	hasDownstreamInversions := false
 	if ratioPtr != nil {
 		rawWarnings, _ := service.DetectDownstreamInversions(after.ID, nil, nil)
-		warnings = sanitizeParentInversionWarnings(rawWarnings)
+		hasDownstreamInversions = len(rawWarnings) > 0
 	}
 
 	model.RecordAgentAuditLog(c, model.RecordAgentAuditParams{
@@ -451,8 +441,9 @@ func AgentUpdateSubAgent(c *gin.Context) {
 	stats := model.BatchGetAgentStats([]*model.Agent{after})
 	metrics := model.BatchGetChildAgentParentMetrics(parent.ID, []*model.Agent{after})
 	common.ApiSuccess(c, agentSubAgentUpdateResponse{
-		agentSubAgentSummary: buildSubAgentSummary(after, stats[after.ID], metrics[after.ID]),
-		InversionWarnings:    warnings,
+		agentSubAgentSummary:    buildSubAgentSummary(after, stats[after.ID], metrics[after.ID]),
+		HasDownstreamInversions: hasDownstreamInversions,
+		InversionWarnings:       []service.AgentPriceInversionWarning{},
 	})
 }
 
@@ -470,7 +461,14 @@ func AgentGetSubAgentWholesaleRules(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	parentChain, _ := model.GetAgentAncestorChain(model.DB, parent.ID)
+	parentChain, chainErr := model.GetAgentAncestorChain(model.DB, parent.ID)
+	if chainErr != nil || len(parentChain) == 0 {
+		if chainErr == nil {
+			chainErr = model.ErrAgentNotFound
+		}
+		writeAgentModelError(c, chainErr)
+		return
+	}
 	parentFloor := model.ResolveEffectiveDefaultWholesaleRatio(parentChain)
 	common.ApiSuccess(c, gin.H{
 		"agent_id":                child.ID,
@@ -554,8 +552,9 @@ func AgentUpdateSubAgentWholesaleRules(c *gin.Context) {
 	}
 	_ = service.InvalidateAgentPricingCache(c.Request.Context())
 
+	// P0-1: expose strictly a boolean flag to parent agents (zero downstream pricing oracle).
 	rawWarnings, _ := service.DetectDownstreamInversions(child.ID, nil, nil)
-	warnings := sanitizeParentInversionWarnings(rawWarnings)
+	hasDownstreamInversions := len(rawWarnings) > 0
 
 	model.RecordAgentAuditLog(c, model.RecordAgentAuditParams{
 		AgentID:       parent.ID,
@@ -565,13 +564,14 @@ func AgentUpdateSubAgentWholesaleRules(c *gin.Context) {
 		Action:        "sub_agent.wholesale_update",
 		TargetType:    "price_rule",
 		TargetID:      strconv.FormatInt(child.ID, 10),
-		After:         gin.H{"rule_count": len(normalized), "warnings": len(warnings)},
+		After:         gin.H{"rule_count": len(normalized), "has_downstream_inversions": hasDownstreamInversions},
 	})
 	common.ApiSuccess(c, gin.H{
-		"agent_id":                child.ID,
-		"default_wholesale_ratio": latestDefault,
-		"rules":                   normalized,
-		"inversion_warnings":      warnings,
+		"agent_id":                  child.ID,
+		"default_wholesale_ratio":   latestDefault,
+		"rules":                     normalized,
+		"has_downstream_inversions": hasDownstreamInversions,
+		"inversion_warnings":        []service.AgentPriceInversionWarning{},
 	})
 }
 

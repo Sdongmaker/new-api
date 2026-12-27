@@ -562,6 +562,8 @@ func writeAgentModelError(c *gin.Context, err error) {
 		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Only root administrator can modify an agent's subdomain prefix"))
 	case errors.Is(err, model.ErrAgentPlatformFundL1Only):
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Platform funding is only allowed for level-1 agents"))
+	case errors.Is(err, model.ErrAgentMaxSubAgentsExceedsParent):
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Child max sub-agents must be between 1 and your allowed sub-agent limit (max 100)"))
 	default:
 		common.ApiError(c, err)
 	}

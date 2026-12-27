@@ -1401,6 +1401,7 @@
     "checkout.session.expired": "checkout.session.expired",
     "Checks hourly while you are online, including pre-releases.": "オンライン中はプレリリースを含め、1時間ごとに確認します。",
     "Child agent allowed models and groups must be within the parent agent whitelist": "下位代理店の許可モデル・グループは上位代理店のホワイトリスト内である必要があります",
+    "Child max sub-agents must be between 1 and your allowed sub-agent limit (max 100)": "下位代理店の最大下位代理店数は1からご自身の許可上限（最大100）の範囲で指定してください",
     "Child wholesale price cannot be lower than parent wholesale price": "下位代理店の卸売価格は上位代理店の卸売価格より低く設定できません",
     "Child wholesale ratio cannot be lower than parent wholesale ratio": "下位代理店の卸売倍率は上位代理店の卸売倍率より低く設定できません",
     "Chinese": "中国語",

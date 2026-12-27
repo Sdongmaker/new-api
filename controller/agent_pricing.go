@@ -129,6 +129,15 @@ func AdminUpdateAgentWholesaleRules(c *gin.Context) {
 
 	normalized, _, err := service.ValidateAndNormalizePriceRules(model.AgentPriceScopeWholesale, agentID, 0, toModelPriceRules(req.Rules))
 	if err != nil {
+		if errors.Is(err, service.ErrAgentPriceInversion) {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"success": false,
+				"code":    "AGENT_PRICE_INVERSION",
+				"message": "Child wholesale price cannot be lower than parent wholesale price",
+				"detail":  err.Error(),
+			})
+			return
+		}
 		writeAgentPricingError(c, err)
 		return
 	}
@@ -169,15 +178,23 @@ func AgentGetPricingCatalog(c *gin.Context) {
 	}
 	chain, err := model.GetAgentAncestorChain(model.DB, agent.ID)
 	if err != nil || len(chain) == 0 {
-		chain = []*model.Agent{agent}
+		if err == nil {
+			err = model.ErrAgentNotFound
+		}
+		writeAgentModelError(c, err)
+		return
 	}
 	effModels, modelRestricted, _, _ := model.ResolveEffectiveAgentWhitelist(chain)
 	effDefaultWholesale := model.ResolveEffectiveDefaultWholesaleRatio(chain)
 
+	// P1-3: track ONLY this agent's own retail template inversions (TemplateID > 0),
+	// never conflating direct child agents' wholesale inversions into own catalog models.
 	invertedModels := make(map[string]bool)
 	if warnings, warnErr := service.DetectDownstreamInversions(agent.ID, nil, nil); warnErr == nil {
 		for _, w := range warnings {
-			invertedModels[w.ModelName] = true
+			if w.TemplateID > 0 {
+				invertedModels[w.ModelName] = true
+			}
 		}
 	}
 
@@ -201,8 +218,8 @@ func AgentGetPricingCatalog(c *gin.Context) {
 		_, supportsFixed := service.GetPlatformFixedBasePrice(p.ModelName)
 		wEff := effDefaultWholesale.StringFixed(6)
 		wType := "default_wholesale_ratio"
-		costFloorTriggered := invertedModels[p.ModelName] || invertedModels["*"]
-		if chainSnap, snapErr := service.ResolveAgentPricingChain(chain, agent.DefaultTemplateID, 0, p.ModelName, unitGroup, false); snapErr == nil && chainSnap != nil && len(chainSnap.Hops) > 0 {
+		costFloorTriggered := invertedModels[p.ModelName]
+		if chainSnap, snapErr := service.ResolveAgentPricingChainSilent(chain, agent.DefaultTemplateID, 0, p.ModelName, unitGroup, false); snapErr == nil && chainSnap != nil && len(chainSnap.Hops) > 0 {
 			leafHop := chainSnap.Hops[len(chainSnap.Hops)-1]
 			wEff = leafHop.WholesaleEffRatio.StringFixed(6)
 			wType = leafHop.WholesaleRuleType

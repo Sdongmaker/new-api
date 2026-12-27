@@ -482,7 +482,15 @@ func TestAgent3LevelLifecycleIDORPrefixAndGovernance(t *testing.T) {
 	assert.Equal(t, l2ID, listSubResp.Data.Items[0].ID)
 	assert.Equal(t, int64(1), listSubResp.Data.Items[0].DirectSubAgentCount)
 
-	// 9. Parent->Child wholesale rules + upward inversion warning without leaking L3 name + cost_floor_triggered.
+	// 9. P0-1: Parent->Child wholesale rules & pricing extraction oracle defense + P1-3 catalog cost_floor_triggered.
+	// Seed a private retail pricing template on L2 so we can verify L1 NEVER sees L2's template or L3's W3.
+	secretTpl, err := model.CreateAgentPricingTemplateTx(l2ID, "VIP-Secret-Customer", "Private L2 tier", decimal.RequireFromString("1.1"), false)
+	require.NoError(t, err)
+	require.NoError(t, model.ReplaceAgentPriceRulesTx(model.AgentPriceScopeRetail, l2ID, secretTpl.ID, []model.AgentPriceRule{
+		{ModelName: "gpt-4o", RuleType: model.AgentPriceRuleTypeRatio, RuleValue: "1.300000", Enabled: 1},
+	}, l2User.Id))
+	_ = service.InvalidateAgentPricingCache(t.Context())
+
 	rec = doJSONReq(engine, http.MethodPut, fmt.Sprintf("/api/agent/sub-agents/%d/wholesale-rules", l2ID), "alice.28.al", map[string]any{
 		"rules": []map[string]any{
 			{"model_name": "gpt-4o", "rule_type": "ratio", "rule_value": "0.5"}, // Below L1's 0.8
@@ -491,7 +499,8 @@ func TestAgent3LevelLifecycleIDORPrefixAndGovernance(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 	assert.Contains(t, rec.Body.String(), "AGENT_PRICE_INVERSION")
 
-	// Raise L2 wholesale for gpt-4o to 1.5 (above L3's 1.2) -> succeeds with sanitized inversion_warnings!
+	// Raise L2 wholesale for gpt-4o to 1.5 (above L2's 1.3 retail & L3's 1.2 wholesale):
+	// P0-1: MUST return has_downstream_inversions=true and EMPTY inversion_warnings (ZERO oracle leak!).
 	rec = doJSONReq(engine, http.MethodPut, fmt.Sprintf("/api/agent/sub-agents/%d/wholesale-rules", l2ID), "alice.28.al", map[string]any{
 		"rules": []map[string]any{
 			{"model_name": "gpt-4o", "rule_type": "ratio", "rule_value": "1.5"},
@@ -501,16 +510,43 @@ func TestAgent3LevelLifecycleIDORPrefixAndGovernance(t *testing.T) {
 	var wsResp struct {
 		Success bool `json:"success"`
 		Data    struct {
-			InversionWarnings []service.AgentPriceInversionWarning `json:"inversion_warnings"`
+			HasDownstreamInversions bool                                 `json:"has_downstream_inversions"`
+			InversionWarnings       []service.AgentPriceInversionWarning `json:"inversion_warnings"`
 		} `json:"data"`
 	}
 	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &wsResp))
-	require.NotEmpty(t, wsResp.Data.InversionWarnings)
-	assert.Equal(t, "gpt-4o", wsResp.Data.InversionWarnings[0].ModelName)
-	assert.Empty(t, wsResp.Data.InversionWarnings[0].ChildAgentName, "must not leak grandchild L3 name to L1")
-	assert.Zero(t, wsResp.Data.InversionWarnings[0].ChildAgentID, "must not leak grandchild L3 ID to L1")
+	assert.True(t, wsResp.Data.HasDownstreamInversions)
+	assert.Empty(t, wsResp.Data.InversionWarnings, "parent->child wholesale update must not return detailed inversion_warnings oracle")
+	assert.NotContains(t, rec.Body.String(), "VIP-Secret-Customer", "must not leak L2 retail template name")
+	assert.NotContains(t, rec.Body.String(), "1.300000", "must not leak L2 retail_eff")
+	assert.NotContains(t, rec.Body.String(), "1.200000", "must not leak grandchild L3 W3")
 
-	// Verify L3's /api/agent/pricing/catalog flags cost_floor_triggered=true for gpt-4o!
+	// P0-1 Oracle Attack Probe: L1 temporarily sets L2 default_wholesale_ratio="100" via PUT /sub-agents/:id.
+	rec = doJSONReq(engine, http.MethodPut, fmt.Sprintf("/api/agent/sub-agents/%d", l2ID), "alice.28.al", map[string]any{
+		"default_wholesale_ratio": "100",
+	}, nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var oracleResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			HasDownstreamInversions bool                                 `json:"has_downstream_inversions"`
+			InversionWarnings       []service.AgentPriceInversionWarning `json:"inversion_warnings"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &oracleResp))
+	assert.True(t, oracleResp.Data.HasDownstreamInversions)
+	assert.Empty(t, oracleResp.Data.InversionWarnings)
+	assert.NotContains(t, rec.Body.String(), "VIP-Secret-Customer")
+	assert.NotContains(t, rec.Body.String(), "1.300000")
+	assert.NotContains(t, rec.Body.String(), "1.200000")
+	// Restore L2 default_wholesale_ratio to 1.0.
+	rec = doJSONReq(engine, http.MethodPut, fmt.Sprintf("/api/agent/sub-agents/%d", l2ID), "alice.28.al", map[string]any{
+		"default_wholesale_ratio": "1.0",
+	}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	// Verify L3's /api/agent/pricing/catalog flags cost_floor_triggered=true for gpt-4o,
+	// AND P1-3: L1's own catalog MUST report cost_floor_triggered=false even when child L2 has inverted default ratio!
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"gpt-4o": 1.25}`))
 	model.InvalidatePricingCache()
 	currentUser = l3User
@@ -536,6 +572,94 @@ func TestAgent3LevelLifecycleIDORPrefixAndGovernance(t *testing.T) {
 		}
 	}
 	assert.True(t, foundGPT4o, "gpt-4o should appear in L3 pricing catalog")
+
+	// P1-3: Raise L1 default wholesale ratio to 1.1 (above L2's 1.0, creating child L2 default inversion "*"
+	// while L1's own default markup template remains healthy) -> L1 catalog MUST NOT flag cost_floor_triggered!
+	currentUser = f.rootUser
+	rec = doJSONReq(engine, http.MethodPut, fmt.Sprintf("/api/admin/agents/%d", f.l1.ID), "new.28.al", map[string]any{
+		"default_wholesale_ratio": "1.1",
+	}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	currentUser = f.l1User
+	rec = doJSONReq(engine, http.MethodGet, "/api/agent/pricing/catalog", "alice.28.al", nil, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var l1CatResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Items []struct {
+				ModelName          string `json:"model_name"`
+				CostFloorTriggered bool   `json:"cost_floor_triggered"`
+			} `json:"items"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &l1CatResp))
+	for _, it := range l1CatResp.Data.Items {
+		assert.False(t, it.CostFloorTriggered, "L1 catalog model %s must not inherit child L2 wholesale inversion", it.ModelName)
+	}
+	// Restore L1 default wholesale ratio back to 0.8.
+	currentUser = f.rootUser
+	rec = doJSONReq(engine, http.MethodPut, fmt.Sprintf("/api/admin/agents/%d", f.l1.ID), "new.28.al", map[string]any{
+		"default_wholesale_ratio": "0.8",
+	}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	// 9b. P0-2: Bounded max_sub_agents (1 <= child <= min(parent.MaxSubAgents, 100)) & Root revocation enforcement.
+	currentUser = f.l1User
+	// L1 has max_sub_agents=10: granting L2 max_sub_agents=11 on PUT or POST must fail (400).
+	rec = doJSONReq(engine, http.MethodPut, fmt.Sprintf("/api/agent/sub-agents/%d", l2ID), "alice.28.al", map[string]any{
+		"max_sub_agents": 11,
+	}, nil)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	rec = doJSONReq(engine, http.MethodPost, "/api/agent/sub-agents", "alice.28.al", map[string]any{
+		"username":               "bob_overcap",
+		"password":               "StrongPass123!",
+		"email":                  "bob_overcap@28.al",
+		"name":                   "Overcap",
+		"subdomain_prefix":       "bobover",
+		"allow_create_sub_agent": 1,
+		"max_sub_agents":         1000,
+	}, nil)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// Even if Root raises L1 max_sub_agents=200, parent-assigned cap is still hard-bounded <= 100.
+	currentUser = f.rootUser
+	rec = doJSONReq(engine, http.MethodPut, fmt.Sprintf("/api/admin/agents/%d", f.l1.ID), "new.28.al", map[string]any{
+		"max_sub_agents": 200,
+	}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	currentUser = f.l1User
+	rec = doJSONReq(engine, http.MethodPut, fmt.Sprintf("/api/agent/sub-agents/%d", l2ID), "alice.28.al", map[string]any{
+		"max_sub_agents": 101,
+	}, nil)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	rec = doJSONReq(engine, http.MethodPut, fmt.Sprintf("/api/agent/sub-agents/%d", l2ID), "alice.28.al", map[string]any{
+		"max_sub_agents": 5,
+	}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	// Root revokes L1 allow_create_sub_agent = 0:
+	// L1 MUST be blocked (403) from enabling allow_create_sub_agent=1 OR raising max_sub_agents on existing L2,
+	// while still allowed (200) to lower max_sub_agents or disable allow_create_sub_agent=0!
+	currentUser = f.rootUser
+	rec = doJSONReq(engine, http.MethodPut, fmt.Sprintf("/api/admin/agents/%d", f.l1.ID), "new.28.al", map[string]any{
+		"allow_create_sub_agent": 0,
+	}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	currentUser = f.l1User
+	rec = doJSONReq(engine, http.MethodPut, fmt.Sprintf("/api/agent/sub-agents/%d", l2ID), "alice.28.al", map[string]any{
+		"allow_create_sub_agent": 1,
+	}, nil)
+	assert.Equal(t, http.StatusForbidden, rec.Code, "revoked L1 must not enable allow_create_sub_agent on existing L2")
+	rec = doJSONReq(engine, http.MethodPut, fmt.Sprintf("/api/agent/sub-agents/%d", l2ID), "alice.28.al", map[string]any{
+		"max_sub_agents": 6,
+	}, nil)
+	assert.Equal(t, http.StatusForbidden, rec.Code, "revoked L1 must not increase max_sub_agents on existing L2")
+	// Lowering max_sub_agents and disabling allow_create_sub_agent=0 remains allowed.
+	rec = doJSONReq(engine, http.MethodPut, fmt.Sprintf("/api/agent/sub-agents/%d", l2ID), "alice.28.al", map[string]any{
+		"allow_create_sub_agent": 0,
+		"max_sub_agents":         1,
+	}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
 
 	// 10. Parent->Child transfer, idempotent replay, anti-cashout recall cap, ledger enrichment, and reconcile.
 	currentUser = f.l1User
@@ -924,8 +1048,8 @@ func TestAgent3LevelAdminTreePrivacyCascadeDisableAndPATDenied(t *testing.T) {
 		Group:     "default",
 	}, 9001)
 
-	// Verify privacy on GET /api/agent/profits for L1: sub_user_id MUST be 0 (both struct & pricing_snapshot),
-	// while child_agent_id/name/code points to direct child L2!
+	// Verify privacy on GET /api/agent/profits for L1: sub_user_id MUST be 0 AND source_agent_id MUST be
+	// scrubbed to child_agent_id (L2.ID, NOT grandchild L3.ID!) in both struct & pricing_snapshot!
 	currentUser = f.l1User
 	rec = doJSONReq(engine, http.MethodGet, "/api/agent/profits", "alice.28.al", nil, nil)
 	require.Equal(t, http.StatusOK, rec.Code)
@@ -935,6 +1059,7 @@ func TestAgent3LevelAdminTreePrivacyCascadeDisableAndPATDenied(t *testing.T) {
 			Total int `json:"total"`
 			Items []struct {
 				SubUserID       int    `json:"sub_user_id"`
+				SourceAgentID   int64  `json:"source_agent_id"`
 				ChildAgentID    int64  `json:"child_agent_id"`
 				ChildAgentName  string `json:"child_agent_name"`
 				ChildAgentCode  string `json:"child_agent_code"`
@@ -948,12 +1073,15 @@ func TestAgent3LevelAdminTreePrivacyCascadeDisableAndPATDenied(t *testing.T) {
 	require.Equal(t, 1, l1ProfitsResp.Data.Total)
 	l1Row := l1ProfitsResp.Data.Items[0]
 	assert.Equal(t, 0, l1Row.SubUserID, "L1 override profit row must mask indirect sub_user_id to 0")
+	assert.Equal(t, l2.ID, l1Row.SourceAgentID, "P1-1: L1 override profit row must scrub source_agent_id to child L2 ID")
 	assert.Equal(t, l2.ID, l1Row.ChildAgentID)
 	assert.Equal(t, l2.Name, l1Row.ChildAgentName)
 	assert.Equal(t, l2.Code, l1Row.ChildAgentCode)
 	assert.Equal(t, 0, l1Row.IsLeafHop)
 	assert.Equal(t, int64(2_000), l1Row.ProfitQuota)
 	assert.NotContains(t, l1Row.PricingSnapshot, fmt.Sprintf(`"sub_user_id":%d`, sub3User.Id), "pricing_snapshot must not leak indirect sub_user_id")
+	assert.NotContains(t, l1Row.PricingSnapshot, fmt.Sprintf(`"source_agent_id":%d`, l3.ID), "P1-1: pricing_snapshot must not leak grandchild L3 source_agent_id")
+	assert.Contains(t, l1Row.PricingSnapshot, fmt.Sprintf(`"source_agent_id":%d`, l2.ID))
 
 	// Oracle check: filtering L1 profits by L3's sub_user_id returns 0 items.
 	rec = doJSONReq(engine, http.MethodGet, fmt.Sprintf("/api/agent/profits?sub_user_id=%d", sub3User.Id), "alice.28.al", nil, nil)
@@ -975,11 +1103,74 @@ func TestAgent3LevelAdminTreePrivacyCascadeDisableAndPATDenied(t *testing.T) {
 		assert.NotContains(t, rec.Body.String(), `"0.8"`, "%s profits must never contain L1 W1", tc.name)
 	}
 
-	// Settle all due profits (make settle_after due immediately).
+	// P1-2: Async settled task refund on L3's customer creates profit_reversal ledger rows for L1 & L2
+	// that MUST hide L3's sub_user_id/sub_username AND block ?sub_user_id= oracle probes!
+	require.NoError(t, f.db.Model(&model.User{}).Where("id = ?", sub3User.Id).Updates(map[string]any{
+		"quota":      gorm.Expr("quota - ?", 18_000),
+		"used_quota": gorm.Expr("used_quota + ?", 18_000),
+	}).Error)
+	taskCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	taskCtx.Set(common.RequestIdKey, "req-3lvl-task-refund-0001")
+	service.SetAgentPricingChainSnapshot(taskCtx, chainSnap)
+	otherTask := model.NewLogOther()
+	otherTask.SetPublic("is_task", true)
+	otherTask.SetPublic("task_id", "task-p1-2-refund")
+	service.SetAgentTaskStatus(taskCtx, model.TaskStatusSubmitted)
+	service.OnConsumeSettled(taskCtx, sub3User.Id, model.RecordConsumeLogParams{
+		ModelName: "gpt-4o",
+		Quota:     18_000,
+		Group:     "default",
+		Other:     otherTask,
+	}, 9002)
+	service.OnAgentTaskSucceeded("task-p1-2-refund")
+
+	// Settle all due profits (including the async task).
 	require.NoError(t, f.db.Model(&model.AgentProfitRecord{}).Where("1 = 1").Update("settle_after", 0).Error)
 	for _, ag := range []*model.Agent{f.l1, l2, l3} {
 		_, err := service.SettleDueAgentProfits(ag.ID, 100)
 		require.NoError(t, err)
+	}
+
+	// Late refund after settlement -> reverses profits across L1, L2, L3 + credits sub3User back!
+	require.NoError(t, f.db.Model(&model.User{}).Where("id = ?", sub3User.Id).Updates(map[string]any{
+		"quota":      gorm.Expr("quota + ?", 18_000),
+		"used_quota": gorm.Expr("used_quota - ?", 18_000),
+	}).Error)
+	service.OnAgentTaskRefunded("task-p1-2-refund", sub3User.Id, "upstream_failed")
+
+	for _, tc := range []struct {
+		name string
+		user *model.User
+		host string
+	}{
+		{"L1", f.l1User, "alice.28.al"},
+		{"L2", l2User, "bob.28.al"},
+	} {
+		currentUser = tc.user
+		rec = doJSONReq(engine, http.MethodGet, "/api/agent/ledger?type=profit_reversal", tc.host, nil, nil)
+		require.Equal(t, http.StatusOK, rec.Code)
+		var revLedgerResp struct {
+			Success bool `json:"success"`
+			Data    struct {
+				Total int `json:"total"`
+				Items []struct {
+					SubUserID      int    `json:"sub_user_id"`
+					SubUsername    string `json:"sub_username"`
+					RelatedAgentID int64  `json:"related_agent_id"`
+				} `json:"items"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &revLedgerResp))
+		require.Equal(t, 1, revLedgerResp.Data.Total, "%s should have 1 profit_reversal row", tc.name)
+		assert.Equal(t, 0, revLedgerResp.Data.Items[0].SubUserID, "P1-2: %s reversal ledger must mask sub_user_id", tc.name)
+		assert.Empty(t, revLedgerResp.Data.Items[0].SubUsername, "P1-2: %s reversal ledger must not leak sub_username", tc.name)
+		assert.NotZero(t, revLedgerResp.Data.Items[0].RelatedAgentID)
+		assert.NotContains(t, rec.Body.String(), "end_customer_l3")
+
+		// Oracle probe via ?sub_user_id=<sub3User.Id> MUST return 0 items!
+		rec = doJSONReq(engine, http.MethodGet, fmt.Sprintf("/api/agent/ledger?sub_user_id=%d", sub3User.Id), tc.host, nil, nil)
+		require.Equal(t, http.StatusOK, rec.Code)
+		assert.Contains(t, rec.Body.String(), `"total":0`, "P1-2: %s ?sub_user_id= oracle probe must return 0", tc.name)
 	}
 
 	// 4. Verify Admin GET /api/admin/agents/:id/reconcile-tree returns Diff_tree === 0 and 3 balanced nodes!
@@ -1069,9 +1260,40 @@ func TestAgent3LevelAdminTreePrivacyCascadeDisableAndPATDenied(t *testing.T) {
 		assert.Equal(t, http.StatusForbidden, rec.Code, "PAT must be denied on %s %s", tc.method, tc.path)
 	}
 
-	// 6. Disabling L1 via PUT /api/admin/agents/:l1_id cascades session revocation across L1, L2, L3, and Sub3!
+	// 6a. P2-5: L1 disabling L2 via PUT /api/agent/sub-agents/:l2_id cascades session revocation across L2, L3, and Sub3
+	// while keeping L1's own session active!
 	_, err = service.CreateLoginSession(f.l1User.Id, "password", "127.0.0.1", "ua")
 	require.NoError(t, err)
+	_, err = service.CreateLoginSession(l2User.Id, "password", "127.0.0.1", "ua")
+	require.NoError(t, err)
+	_, err = service.CreateLoginSession(l3User.Id, "password", "127.0.0.1", "ua")
+	require.NoError(t, err)
+	_, err = service.CreateLoginSession(sub3User.Id, "password", "127.0.0.1", "ua")
+	require.NoError(t, err)
+
+	currentUser = f.l1User
+	rec = doJSONReq(engine, http.MethodPut, fmt.Sprintf("/api/agent/sub-agents/%d", l2.ID), "alice.28.al", map[string]any{
+		"status": model.AgentStatusDisabled,
+	}, nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	var l1ActiveSessions int64
+	require.NoError(t, f.db.Model(&model.UserSession{}).Where("user_id = ? AND revoked_at = 0", f.l1User.Id).Count(&l1ActiveSessions).Error)
+	assert.Equal(t, int64(1), l1ActiveSessions, "L1 session must remain active when L1 disables L2")
+	for _, uid := range []int{l2User.Id, l3User.Id, sub3User.Id} {
+		var activeSessions int64
+		require.NoError(t, f.db.Model(&model.UserSession{}).Where("user_id = ? AND revoked_at = 0", uid).Count(&activeSessions).Error)
+		assert.Equal(t, int64(0), activeSessions, "user_id=%d sessions must be revoked when L1 disables L2", uid)
+	}
+
+	// Re-enable L2 and re-create sessions so we can verify Root disabling L1 cascades across all 4 users.
+	currentUser = f.rootUser
+	rec = doJSONReq(engine, http.MethodPut, fmt.Sprintf("/api/admin/agents/%d", l2.ID), "new.28.al", map[string]any{
+		"status": model.AgentStatusActive,
+	}, nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	// 6b. Disabling L1 via PUT /api/admin/agents/:l1_id cascades session revocation across L1, L2, L3, and Sub3!
 	_, err = service.CreateLoginSession(l2User.Id, "password", "127.0.0.1", "ua")
 	require.NoError(t, err)
 	_, err = service.CreateLoginSession(l3User.Id, "password", "127.0.0.1", "ua")
