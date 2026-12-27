@@ -31,13 +31,24 @@ import { LoadingState } from '@/components/loading-state'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { useDebounce } from '@/hooks/use-debounce'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { formatTimestampToDate } from '@/lib/format'
 
 import { listAgentAuditLogs } from '../api'
 import { JsonDiffViewer } from '../components/json-diff-viewer'
 import { ServerPagination } from '../components/server-pagination'
-import { AGENT_QUERY_KEYS } from '../constants'
+import { AGENT_AUDIT_ACTION_KEYS, AGENT_QUERY_KEYS } from '../constants'
+import {
+  formatAuditActionLabel,
+  formatAuditActorRole,
+  formatAuditTargetLabel,
+} from '../lib/helpers'
 import type { AgentAuditLog } from '../types'
 
 function parseDateToUnix(value: string, endOfDay: boolean): number | undefined {
@@ -51,16 +62,23 @@ export function AgentAuditLogsTab() {
   const { t } = useTranslation()
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
-  const [actionFilter, setActionFilter] = useState('')
-  const debouncedActionFilter = useDebounce(actionFilter, 300)
+  const [actionFilter, setActionFilter] = useState('all')
   const [startDate, setStartDate] = useState('')
   const [endDate, setEndDate] = useState('')
   const [selectedLog, setSelectedLog] = useState<AgentAuditLog | null>(null)
 
+  const actionFilterItems = useMemo<Record<string, string>>(() => {
+    const items: Record<string, string> = { all: t('All Actions') }
+    for (const actionKey of AGENT_AUDIT_ACTION_KEYS) {
+      items[actionKey] = formatAuditActionLabel(actionKey, t)
+    }
+    return items
+  }, [t])
+
   const queryParams = {
     p: page,
     page_size: pageSize,
-    action: debouncedActionFilter.trim() || undefined,
+    action: actionFilter !== 'all' ? actionFilter : undefined,
     start_timestamp: parseDateToUnix(startDate, false),
     end_timestamp: parseDateToUnix(endDate, true),
   }
@@ -82,10 +100,10 @@ export function AgentAuditLogsTab() {
         id: 'actor',
         header: t('Actor'),
         cell: (row) => (
-          <div className='text-xs'>
-            <span className='font-medium'>{row.actor_username || '-'}</span>{' '}
-            <Badge variant='outline' className='text-[10px]'>
-              {row.actor_role}
+          <div className='flex flex-wrap items-center gap-1 text-xs'>
+            <span className='font-medium'>{row.actor_username || '-'}</span>
+            <Badge variant='outline' className='px-1.5 py-0 text-[10px]'>
+              {formatAuditActorRole(row.actor_role, t)}
             </Badge>
           </div>
         ),
@@ -99,19 +117,25 @@ export function AgentAuditLogsTab() {
       {
         id: 'action',
         header: t('Action'),
-        cellClassName: 'font-mono text-xs',
-        cell: (row) => row.action,
+        cellClassName: 'text-xs font-medium',
+        cell: (row) => (
+          <span title={row.action}>{formatAuditActionLabel(row.action, t)}</span>
+        ),
       },
       {
         id: 'target',
         header: t('Target'),
-        cellClassName: 'font-mono text-xs',
-        cell: (row) => `${row.target_type}:${row.target_id || '-'}`,
+        cellClassName: 'text-xs',
+        cell: (row) => (
+          <span title={`${row.target_type}:${row.target_id || '-'}`}>
+            {formatAuditTargetLabel(row, t)}
+          </span>
+        ),
       },
       {
         id: 'diff',
-        header: t('Diff'),
-        className: 'w-20 text-right',
+        header: t('Change Details'),
+        className: 'w-24 text-right whitespace-nowrap',
         cellClassName: 'text-right',
         cell: (row) => (
           <Button
@@ -133,15 +157,29 @@ export function AgentAuditLogsTab() {
     <>
       <div className='space-y-4'>
         <div className='flex flex-wrap items-center gap-2'>
-          <Input
-            className='w-56'
+          <Select
             value={actionFilter}
-            onChange={(e) => {
-              setActionFilter(e.target.value)
+            items={actionFilterItems}
+            onValueChange={(v) => {
+              if (!v) return
+              setActionFilter(v)
               setPage(1)
             }}
-            placeholder={t('Filter action (e.g. sub_user.transfer)')}
-          />
+          >
+            <SelectTrigger className='w-56'>
+              <SelectValue>
+                {actionFilterItems[actionFilter] ?? t('All Actions')}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value='all'>{t('All Actions')}</SelectItem>
+              {AGENT_AUDIT_ACTION_KEYS.map((actionKey) => (
+                <SelectItem key={actionKey} value={actionKey}>
+                  {formatAuditActionLabel(actionKey, t)}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
           <Input
             className='w-40'
             type='date'
@@ -207,10 +245,10 @@ export function AgentAuditLogsTab() {
         onOpenChange={(open) => {
           if (!open) setSelectedLog(null)
         }}
-        title={t('Audit Snapshot Diff')}
+        title={t('Change Details')}
         description={
           selectedLog
-            ? `${selectedLog.action} · ${selectedLog.target_type}:${selectedLog.target_id} · ${formatTimestampToDate(selectedLog.created_at)}`
+            ? `${formatAuditActionLabel(selectedLog.action, t)} · ${formatAuditTargetLabel(selectedLog, t)} · ${formatTimestampToDate(selectedLog.created_at)}`
             : ''
         }
         contentClassName='sm:max-w-3xl'

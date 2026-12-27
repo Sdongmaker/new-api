@@ -520,9 +520,11 @@ func TestAgentEmptyIntersectionFailCloseAndPlaygroundResponsesGuards(t *testing.
 	// P0-2: Admin tightens agentA allowed_models to ["claude-3"] while subA has ["gpt-4o"] -> empty intersection!
 	tightModels := []string{"claude-3"}
 	tightGroups := []string{"vip"}
+	tightDefaultGroup := "vip"
 	_, _, err := model.UpdateAgentTx(f.agentA.ID, model.UpdateAgentParams{
-		AllowedModels: &tightModels,
-		AllowedGroups: &tightGroups,
+		AllowedModels:       &tightModels,
+		AllowedGroups:       &tightGroups,
+		DefaultSubUserGroup: &tightDefaultGroup,
 	})
 	require.NoError(t, err)
 
@@ -560,8 +562,9 @@ func TestAgentEmptyIntersectionFailCloseAndPlaygroundResponsesGuards(t *testing.
 	active := model.AgentStatusActive
 	origModels := []string{"gpt-4o"}
 	origGroups := []string{"default"}
+	origDefaultGroup := "default"
 	_, _, err = model.UpdateAgentTx(f.agentA.ID, model.UpdateAgentParams{
-		Status: &active, AllowedModels: &origModels, AllowedGroups: &origGroups,
+		Status: &active, AllowedModels: &origModels, AllowedGroups: &origGroups, DefaultSubUserGroup: &origDefaultGroup,
 	})
 	require.NoError(t, err)
 	pgSubRec := httptest.NewRecorder()
@@ -1100,4 +1103,202 @@ func TestAgentOnlineTopUpPricingRoutingGuardsAndSwitch(t *testing.T) {
 			assert.Equal(t, http.StatusForbidden, rec.Code, "uid=%d route=%s", uid, route)
 		}
 	}
+}
+
+func TestAgentUATBackendFixesRegressions(t *testing.T) {
+	f := setupAgentPhase2Fixture(t)
+	require.NoError(t, f.db.AutoMigrate(&model.TopUp{}))
+
+	engine := gin.New()
+	engine.POST("/api/admin/agents", func(c *gin.Context) {
+		c.Set("id", f.rootUser.Id)
+		c.Set("username", f.rootUser.Username)
+		c.Set("role", common.RoleRootUser)
+		AdminCreateAgent(c)
+	})
+	engine.PUT("/api/admin/agents/:id", func(c *gin.Context) {
+		c.Set("id", f.rootUser.Id)
+		c.Set("username", f.rootUser.Username)
+		c.Set("role", common.RoleRootUser)
+		AdminUpdateAgent(c)
+	})
+
+	// 1. P0-1 & P1-2a: AdminCreateAgent rejects "0", "0.0000001", ">100", and default_sub_user_group outside allowed_groups with HTTP 400.
+	createBadCases := []struct {
+		name        string
+		payload     map[string]any
+		wantMessage string
+	}{
+		{
+			name: "explicit zero wholesale ratio",
+			payload: map[string]any{
+				"username":                "bad_zero_ag",
+				"password":                "StrongPass123!",
+				"name":                    "Zero Ratio",
+				"subdomain_prefix":        "badzero",
+				"default_wholesale_ratio": "0",
+			},
+			wantMessage: "Wholesale ratio must be between 0.000001 and 100",
+		},
+		{
+			name: "sub-precision 0.0000001 wholesale ratio",
+			payload: map[string]any{
+				"username":                "bad_tiny_ag",
+				"password":                "StrongPass123!",
+				"name":                    "Tiny Ratio",
+				"subdomain_prefix":        "badtiny",
+				"default_wholesale_ratio": "0.0000001",
+			},
+			wantMessage: "Wholesale ratio must be between 0.000001 and 100",
+		},
+		{
+			name: "default_sub_user_group outside allowed_groups",
+			payload: map[string]any{
+				"username":                "bad_group_ag",
+				"password":                "StrongPass123!",
+				"name":                    "Bad Group",
+				"subdomain_prefix":        "badgrp",
+				"default_wholesale_ratio": "0.8",
+				"allowed_groups":          []string{"vip"},
+				"default_sub_user_group":  "default",
+			},
+			wantMessage: "Default sub-user group must be included in allowed groups",
+		},
+	}
+	for _, tc := range createBadCases {
+		t.Run("create/"+tc.name, func(t *testing.T) {
+			raw, _ := common.Marshal(tc.payload)
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/api/admin/agents", bytes.NewReader(raw))
+			req.Header.Set("Content-Type", "application/json")
+			engine.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusBadRequest, rec.Code)
+			assert.Contains(t, rec.Body.String(), tc.wantMessage)
+		})
+	}
+
+	// 2. P0-1 & P1-2a: AdminUpdateAgent rejects "0", "0.0000001", and default_sub_user_group outside allowed_groups with HTTP 400.
+	updateBadCases := []struct {
+		name        string
+		payload     map[string]any
+		wantMessage string
+	}{
+		{
+			name:        "explicit zero wholesale ratio",
+			payload:     map[string]any{"default_wholesale_ratio": "0"},
+			wantMessage: "Wholesale ratio must be between 0.000001 and 100",
+		},
+		{
+			name:        "sub-precision 0.0000001 wholesale ratio",
+			payload:     map[string]any{"default_wholesale_ratio": "0.0000001"},
+			wantMessage: "Wholesale ratio must be between 0.000001 and 100",
+		},
+		{
+			name: "default_sub_user_group outside allowed_groups",
+			payload: map[string]any{
+				"allowed_groups":         []string{"vip"},
+				"default_sub_user_group": "default",
+			},
+			wantMessage: "Default sub-user group must be included in allowed groups",
+		},
+	}
+	for _, tc := range updateBadCases {
+		t.Run("update/"+tc.name, func(t *testing.T) {
+			raw, _ := common.Marshal(tc.payload)
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPut, fmt.Sprintf("/api/admin/agents/%d", f.agentA.ID), bytes.NewReader(raw))
+			req.Header.Set("Content-Type", "application/json")
+			engine.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusBadRequest, rec.Code)
+			assert.Contains(t, rec.Body.String(), tc.wantMessage)
+		})
+	}
+
+	// Model layer directly enforces the same bounds when DefaultWholesaleRatioExplicit is true.
+	_, _, err := model.CreateAgentTx(model.CreateAgentParams{
+		Username:                      "direct_zero_ag",
+		Password:                      "StrongPass123!",
+		Name:                          "Direct Zero",
+		SubdomainPrefix:               "dirzero",
+		DefaultWholesaleRatio:         decimal.Zero,
+		DefaultWholesaleRatioExplicit: true,
+	})
+	var valErr *model.AgentValidationError
+	require.ErrorAs(t, err, &valErr)
+
+	// 3. P1-8: ListAgentLedgers batch-populates sub_username (zero N+1) and ListAgentAuditLogs fills empty actor_username.
+	ledgers, totalLedgers, err := model.ListAgentLedgers(f.agentA.ID, model.AgentLedgerFilter{}, 0, 20)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, totalLedgers, int64(2))
+	foundSubLedger := false
+	for _, row := range ledgers {
+		if row.SubUserID == f.subAUser.Id {
+			foundSubLedger = true
+			assert.Equal(t, f.subAUser.Username, row.SubUsername)
+		}
+	}
+	assert.True(t, foundSubLedger, "expected sub-user ledger row with sub_username populated")
+
+	require.NoError(t, f.db.Create(&model.AgentAuditLog{
+		AgentID:       f.agentA.ID,
+		ActorUserID:   f.rootUser.Id,
+		ActorUsername: "",
+		ActorRole:     "root",
+		Action:        "agent.update",
+		TargetType:    "agent",
+		TargetID:      fmt.Sprintf("%d", f.agentA.ID),
+		CreatedAt:     common.GetTimestamp(),
+	}).Error)
+	auditRows, _, err := model.ListAgentAuditLogs(model.AgentAuditFilter{AgentID: f.agentA.ID}, 0, 10)
+	require.NoError(t, err)
+	require.NotEmpty(t, auditRows)
+	assert.Equal(t, f.rootUser.Username, auditRows[0].ActorUsername)
+
+	// 4. P2-5: Active agent primary-domain RequestEpay returns /wallet; regular direct user preserves /usage-logs.
+	oldServerAddr := system_setting.ServerAddress
+	oldPayAddr := operation_setting.PayAddress
+	oldEpayID := operation_setting.EpayId
+	oldEpayKey := operation_setting.EpayKey
+	oldPrice := operation_setting.Price
+	oldMinTopUp := operation_setting.MinTopUp
+	oldPayMethods := operation_setting.PayMethods
+	system_setting.ServerAddress = "https://new.28.al"
+	operation_setting.PayAddress = "https://epay.example.test"
+	operation_setting.EpayId = "1001"
+	operation_setting.EpayKey = "test-epay-secret"
+	operation_setting.Price = 1.0
+	operation_setting.MinTopUp = 1
+	operation_setting.PayMethods = []map[string]string{{"type": "alipay", "name": "Alipay"}}
+	t.Cleanup(func() {
+		system_setting.ServerAddress = oldServerAddr
+		operation_setting.PayAddress = oldPayAddr
+		operation_setting.EpayId = oldEpayID
+		operation_setting.EpayKey = oldEpayKey
+		operation_setting.Price = oldPrice
+		operation_setting.MinTopUp = oldMinTopUp
+		operation_setting.PayMethods = oldPayMethods
+	})
+
+	epayReturnURLForUser := func(uid int) string {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		body, _ := common.Marshal(EpayRequest{Amount: 10, PaymentMethod: "alipay"})
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/user/pay", bytes.NewReader(body))
+		c.Request.Host = "new.28.al"
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Set("id", uid)
+		service.SetAgentDomainContext(c, service.ResolveAgentHost("new.28.al"))
+		RequestEpay(c)
+		require.Equal(t, http.StatusOK, rec.Code)
+		var resp struct {
+			Message string            `json:"message"`
+			Data    map[string]string `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Equal(t, "success", resp.Message)
+		return resp.Data["return_url"]
+	}
+
+	assert.Equal(t, "https://new.28.al/wallet", epayReturnURLForUser(f.agentAUser.Id))
+	assert.Equal(t, "https://new.28.al/usage-logs", epayReturnURLForUser(f.directUser.Id))
 }

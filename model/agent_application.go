@@ -76,6 +76,7 @@ type AgentApplicationRow struct {
 	ReviewerUsername     string `json:"reviewer_username,omitempty"`
 	ApprovedAgentCode    string `json:"approved_agent_code"`
 	ApprovedSubdomainURL string `json:"approved_subdomain_url"`
+	CooldownUntil        int64  `json:"cooldown_until,omitempty"`
 }
 
 type AgentApplicationListFilter struct {
@@ -434,6 +435,7 @@ type ApproveAgentApplicationParams struct {
 	AllowedGroups                 []string
 	DefaultSubUserGroup           string
 	AllowSelfRegister             int
+	AllowSubOnlineTopUp           *bool
 	EnforceAPIHostIsolation       int
 	RegisterWelcomeQuota          int64
 	MaxSubUsers                   int
@@ -581,6 +583,7 @@ func ApproveAgentApplicationTx(params ApproveAgentApplicationParams) (*ApproveAg
 			AllowedGroups:           params.AllowedGroups,
 			DefaultSubUserGroup:     defaultGroup,
 			AllowSelfRegister:       params.AllowSelfRegister,
+			AllowSubOnlineTopUp:     params.AllowSubOnlineTopUp,
 			EnforceAPIHostIsolation: params.EnforceAPIHostIsolation,
 			RegisterWelcomeQuota:    params.RegisterWelcomeQuota,
 			MaxSubUsers:             params.MaxSubUsers,
@@ -796,11 +799,15 @@ func enrichAgentApplicationRows(apps []*AgentApplication, includeReviewer bool) 
 	}
 
 	rootDomain := agent_setting.RootDomain()
+	cooldownHours := agent_setting.ApplyCooldownHours()
 	for _, a := range apps {
 		if a == nil {
 			continue
 		}
 		row := &AgentApplicationRow{AgentApplication: *a}
+		if a.Status == AgentApplicationStatusRejected && a.ReviewedAt > 0 && cooldownHours > 0 {
+			row.CooldownUntil = a.ReviewedAt + int64(cooldownHours)*3600
+		}
 		if u, ok := userMap[a.UserID]; ok {
 			row.Username = u.Username
 			row.DisplayName = u.DisplayName

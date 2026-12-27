@@ -34,6 +34,7 @@ type adminApproveAgentApplicationRequest struct {
 	AllowedGroups           []string `json:"allowed_groups"`
 	DefaultSubUserGroup     string   `json:"default_sub_user_group"`
 	AllowSelfRegister       *int     `json:"allow_self_register"`
+	AllowSubOnlineTopUp     *bool    `json:"allow_sub_online_topup"`
 	EnforceAPIHostIsolation *int     `json:"enforce_api_host_isolation"`
 	RegisterWelcomeQuota    int64    `json:"register_welcome_quota"`
 	MaxSubUsers             int      `json:"max_sub_users"`
@@ -288,6 +289,7 @@ func AdminApproveAgentApplication(c *gin.Context) {
 		AllowedGroups:                 req.AllowedGroups,
 		DefaultSubUserGroup:           req.DefaultSubUserGroup,
 		AllowSelfRegister:             allowSelfReg,
+		AllowSubOnlineTopUp:           req.AllowSubOnlineTopUp,
 		EnforceAPIHostIsolation:       enforceIsolation,
 		RegisterWelcomeQuota:          req.RegisterWelcomeQuota,
 		MaxSubUsers:                   req.MaxSubUsers,

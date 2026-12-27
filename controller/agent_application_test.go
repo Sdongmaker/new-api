@@ -747,3 +747,63 @@ func TestAgentApplicationReviewFixesRegressions(t *testing.T) {
 	require.Equal(t, http.StatusOK, adminAfterRec.Code)
 	assert.Contains(t, adminAfterRec.Body.String(), f.rootUser.Username)
 }
+
+func TestAgentApplicationApproveAllowSubOnlineTopUpAndCooldown(t *testing.T) {
+	f := setupAgentApplicationFixture(t)
+
+	// 1. Approve directUserA with allow_sub_online_topup: false -> DisableSubOnlineTopUp == 1 & recorded in audit log.
+	appA, err := model.SubmitAgentApplicationTx(model.SubmitAgentApplicationParams{
+		UserID:        f.directUserA.Id,
+		DesiredName:   "Offline Only Studio",
+		DesiredPrefix: "offlineonly",
+		ContactInfo:   "wechat:offline",
+	})
+	require.NoError(t, err)
+
+	recA := performAppJSON(
+		newAgentApplicationTestEngine(f.rootUser),
+		http.MethodPost,
+		fmt.Sprintf("/api/admin/agent-applications/%d/approve", appA.ID),
+		"new.28.al",
+		map[string]any{
+			"name":                    "Offline Only Studio",
+			"subdomain_prefix":        "offlineonly",
+			"default_wholesale_ratio": "0.8",
+			"allow_sub_online_topup":  false,
+		},
+	)
+	require.Equal(t, http.StatusOK, recA.Code, recA.Body.String())
+	assert.Contains(t, recA.Body.String(), `"allow_sub_online_topup":false`)
+
+	agentA, err := model.GetAgentByUserID(f.directUserA.Id)
+	require.NoError(t, err)
+	assert.Equal(t, 1, agentA.DisableSubOnlineTopUp)
+	assert.False(t, agentA.AllowsSubOnlineTopUp())
+
+	var auditA model.AgentAuditLog
+	require.NoError(t, f.db.Where("action = ? AND agent_id = ?", "agent_application.approve", agentA.ID).First(&auditA).Error)
+	assert.Contains(t, string(auditA.AfterJSON), `"allow_sub_online_topup":false`)
+
+	// 2. Reject directUserB -> ListAdminAgentApplications exposes cooldown_until > reviewed_at.
+	appB, err := model.SubmitAgentApplicationTx(model.SubmitAgentApplicationParams{
+		UserID:        f.directUserB.Id,
+		DesiredName:   "Cooldown Studio",
+		DesiredPrefix: "cooldownstudio",
+		ContactInfo:   "tg:@cooldown",
+	})
+	require.NoError(t, err)
+
+	recReject := performAppJSON(
+		newAgentApplicationTestEngine(f.rootUser),
+		http.MethodPost,
+		fmt.Sprintf("/api/admin/agent-applications/%d/reject", appB.ID),
+		"new.28.al",
+		map[string]any{"review_remark": "Incomplete details"},
+	)
+	require.Equal(t, http.StatusOK, recReject.Code, recReject.Body.String())
+
+	rows, _, _, err := model.ListAdminAgentApplications(model.AgentApplicationListFilter{Status: model.AgentApplicationStatusRejected}, 0, 20)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Greater(t, rows[0].CooldownUntil, rows[0].ReviewedAt)
+}

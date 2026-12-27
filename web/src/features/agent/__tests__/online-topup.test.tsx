@@ -231,7 +231,8 @@ describe('Agent & sub-user online top-up UI', () => {
     expect(screen.queryByText('Add Funds')).toBeNull()
   })
 
-  test('ReconcilePanel renders full LHS breakdown (platform, agent online, customer online, LHS sum)', () => {
+  test('ReconcilePanel renders plain-language breakdown by default and reveals LHS technical codes on toggle', async () => {
+    const user = userEvent.setup()
     const report: AgentReconcileReport = {
       agent_id: 1,
       agent_user_id: 10,
@@ -255,13 +256,16 @@ describe('Agent & sub-user online top-up UI', () => {
     }
 
     render(<ReconcilePanel report={report} />)
-    expect(screen.getByText('Balanced (diff = 0)')).toBeVisible()
-    expect(screen.getByText('LHS-1')).toBeVisible()
-    expect(screen.getByText('LHS-2')).toBeVisible()
-    expect(screen.getByText('LHS-3')).toBeVisible()
-    expect(screen.getByText('Agent Online Self-Funding')).toBeVisible()
-    expect(screen.getByText('Customers Online Top-Up')).toBeVisible()
-    expect(screen.getByText('LHS Sum (LHS-1 to LHS-3)')).toBeVisible()
+    expect(screen.getByText('Accounts Balanced')).toBeVisible()
+    expect(screen.queryByText('LHS-1')).toBeNull()
+    expect(screen.getAllByText('Agent Online Self-Funding').length).toBeGreaterThan(0)
+    expect(screen.getAllByText('Customers Online Top-Up').length).toBeGreaterThan(0)
+    expect(screen.getAllByText('Funding Sources Total').length).toBeGreaterThan(0)
+
+    await user.click(screen.getByRole('button', { name: 'Technical Details' }))
+    expect(screen.getAllByText('LHS-1').length).toBeGreaterThan(0)
+    expect(screen.getAllByText('LHS-2').length).toBeGreaterThan(0)
+    expect(screen.getAllByText('LHS-3').length).toBeGreaterThan(0)
   })
 
   test('SubUserQuotaDialog caps recall at max_recallable_quota and disables submit when exceeded', async () => {

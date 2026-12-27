@@ -33,7 +33,7 @@ import { useSystemConfig } from '@/hooks/use-system-config'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatQuotaWithCurrency } from '@/lib/currency'
 import { formatNumber } from '@/lib/format'
-import { handleServerError } from '@/lib/handle-server-error'
+import { getServerErrorMessage } from '@/lib/server-error-message'
 
 import {
   approveAdminAgentApplication,
@@ -97,6 +97,7 @@ function ApproveApplicationDialogContent(props: {
   const [maxSubUsers, setMaxSubUsers] = useState('500')
   const [logoUrl, setLogoUrl] = useState('')
   const [allowSelfRegister, setAllowSelfRegister] = useState(true)
+  const [allowSubOnlineTopUp, setAllowSubOnlineTopUp] = useState(true)
   const [enforceApiHostIsolation, setEnforceApiHostIsolation] = useState(false)
   const [reviewRemark, setReviewRemark] = useState('')
   const [fundUnit, setFundUnit] = useState<'usd' | 'quota'>('usd')
@@ -241,6 +242,7 @@ function ApproveApplicationDialogContent(props: {
         default_sub_user_group: trimmedDefaultGroup,
         max_sub_users: parsedMaxSub,
         allow_self_register: allowSelfRegister ? 1 : 0,
+        allow_sub_online_topup: allowSubOnlineTopUp,
         enforce_api_host_isolation: enforceApiHostIsolation ? 1 : 0,
         review_remark: reviewRemark.trim(),
         initial_fund_quota: parsedInitialFund > 0 ? parsedInitialFund : 0,
@@ -258,8 +260,9 @@ function ApproveApplicationDialogContent(props: {
       props.onOpenChange(false)
     },
     onError: (err) => {
-      setFormError(err instanceof Error ? err.message : null)
-      handleServerError(err, t('Failed to approve application'))
+      setFormError(
+        getServerErrorMessage(err, t('Failed to approve application'))
+      )
     },
   })
 
@@ -417,7 +420,7 @@ function ApproveApplicationDialogContent(props: {
             id='approve-wholesale-ratio'
             type='number'
             step='0.01'
-            min='0.0001'
+            min='0.000001'
             max='100'
             disabled={locked}
             value={defaultWholesaleRatio}
@@ -426,6 +429,13 @@ function ApproveApplicationDialogContent(props: {
           <p className='text-muted-foreground text-xs'>
             {t('Stacks on top of upstream group_ratio (e.g. 0.8 = 80%).')}
           </p>
+          {parsePositiveDecimal(defaultWholesaleRatio) === 1 && (
+            <p className='text-warning text-xs'>
+              {t(
+                'Confirm agreed wholesale discount rate before approving (1.0 = no discount).'
+              )}
+            </p>
+          )}
         </div>
 
         <div className='space-y-1.5'>
@@ -532,6 +542,25 @@ function ApproveApplicationDialogContent(props: {
             disabled={locked}
             checked={enforceApiHostIsolation}
             onCheckedChange={setEnforceApiHostIsolation}
+          />
+        </div>
+
+        <div className='flex items-center justify-between rounded-lg border px-3 py-2 sm:col-span-2'>
+          <div>
+            <Label htmlFor='approve-sub-online-topup'>
+              {t('Allow Customer Online Top-Up')}
+            </Label>
+            <p className='text-muted-foreground text-xs'>
+              {t(
+                'Allow customers on this agent subdomain to top up online via platform payment channels.'
+              )}
+            </p>
+          </div>
+          <Switch
+            id='approve-sub-online-topup'
+            disabled={locked}
+            checked={allowSubOnlineTopUp}
+            onCheckedChange={setAllowSubOnlineTopUp}
           />
         </div>
 

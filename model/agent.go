@@ -427,28 +427,29 @@ func BatchGetAgentStats(agents []*Agent) map[int64]AgentBatchStat {
 
 type CreateAgentParams struct {
 	// Bind existing user if UserID > 0; otherwise create a new common user with Username & Password.
-	UserID                  int
-	Username                string
-	Password                string
-	Email                   string
-	Name                    string
-	SubdomainPrefix         string
-	BrandName               string
-	LogoURL                 string
-	FooterHTML              string
-	ContactInfo             string
-	DefaultWholesaleRatio   decimal.Decimal
-	AllowedModels           []string
-	AllowedGroups           []string
-	DefaultSubUserGroup     string
-	AllowSelfRegister       int
-	AllowSubOnlineTopUp     *bool
-	EnforceAPIHostIsolation int
-	RegisterWelcomeQuota    int64
-	MaxSubUsers             int
-	Remark                  string
-	OperatorUserID          int
-	OperatorRole            string
+	UserID                        int
+	Username                      string
+	Password                      string
+	Email                         string
+	Name                          string
+	SubdomainPrefix               string
+	BrandName                     string
+	LogoURL                       string
+	FooterHTML                    string
+	ContactInfo                   string
+	DefaultWholesaleRatio         decimal.Decimal
+	DefaultWholesaleRatioExplicit bool
+	AllowedModels                 []string
+	AllowedGroups                 []string
+	DefaultSubUserGroup           string
+	AllowSelfRegister             int
+	AllowSubOnlineTopUp           *bool
+	EnforceAPIHostIsolation       int
+	RegisterWelcomeQuota          int64
+	MaxSubUsers                   int
+	Remark                        string
+	OperatorUserID                int
+	OperatorRole                  string
 }
 
 // checkExistingUserAgentEligibilityTx verifies that targetUser satisfies all
@@ -638,24 +639,28 @@ func CreateAgentTx(params CreateAgentParams) (*Agent, *User, error) {
 	}
 	name := strings.TrimSpace(params.Name)
 	if name == "" {
-		return nil, nil, common.NewMessage("Agent name is required")
+		return nil, nil, newAgentValidationError("Agent name is required")
 	}
 	ratio := params.DefaultWholesaleRatio
-	if ratio.IsZero() {
+	if !params.DefaultWholesaleRatioExplicit && ratio.IsZero() {
 		ratio = decimal.NewFromInt(1)
 	}
-	if ratio.LessThanOrEqual(decimal.Zero) || ratio.GreaterThan(decimal.NewFromInt(100)) {
-		return nil, nil, common.NewMessage("Default wholesale ratio must be between 0 and 100")
+	if ratio.LessThan(minAgentWholesaleRatio) || ratio.GreaterThan(decimal.NewFromInt(100)) {
+		return nil, nil, newAgentValidationError("Wholesale ratio must be between 0.000001 and 100")
 	}
 	if params.MaxSubUsers <= 0 {
 		params.MaxSubUsers = 500
 	}
 	if params.RegisterWelcomeQuota < 0 || params.RegisterWelcomeQuota > common.MaxWalletQuota {
-		return nil, nil, common.NewMessage("Invalid register welcome quota")
+		return nil, nil, newAgentValidationError("Invalid register welcome quota")
 	}
 	defaultGroup := strings.TrimSpace(params.DefaultSubUserGroup)
 	if defaultGroup == "" {
 		defaultGroup = "default"
+	}
+	normalizedGroups := NormalizeStringList(params.AllowedGroups)
+	if len(normalizedGroups) > 0 && !slices.Contains(normalizedGroups, defaultGroup) {
+		return nil, nil, newAgentValidationError("Default sub-user group must be included in allowed groups")
 	}
 	brandName := strings.TrimSpace(params.BrandName)
 	if brandName == "" {
@@ -689,7 +694,7 @@ func CreateAgentTx(params CreateAgentParams) (*Agent, *User, error) {
 		} else {
 			username := strings.TrimSpace(params.Username)
 			if username == "" || len(params.Password) < 8 {
-				return common.NewMessage("Username and password (at least 8 characters) are required")
+				return newAgentValidationError("Username and password (at least 8 characters) are required")
 			}
 			email := NormalizeEmail(params.Email)
 			if err := withNormalizedEmailLock(tx, email, func(tx *gorm.DB) error {
@@ -698,7 +703,7 @@ func CreateAgentTx(params CreateAgentParams) (*Agent, *User, error) {
 					return err
 				}
 				if existCount > 0 {
-					return common.NewMessage("Username already exists or has been deleted")
+					return newAgentValidationError("Username already exists or has been deleted")
 				}
 				targetUser = User{
 					Username:    username,
@@ -800,7 +805,7 @@ func UpdateAgentTx(agentID int64, params UpdateAgentParams) (*Agent, *Agent, err
 		if params.Name != nil {
 			n := strings.TrimSpace(*params.Name)
 			if n == "" {
-				return common.NewMessage("Agent name is required")
+				return newAgentValidationError("Agent name is required")
 			}
 			after.Name = n
 			updates["name"] = n
@@ -808,7 +813,7 @@ func UpdateAgentTx(agentID int64, params UpdateAgentParams) (*Agent, *Agent, err
 		if params.Status != nil {
 			st := *params.Status
 			if st != AgentStatusActive && st != AgentStatusSuspended && st != AgentStatusDisabled {
-				return common.NewMessage("Invalid agent status")
+				return newAgentValidationError("Invalid agent status")
 			}
 			after.Status = st
 			updates["status"] = st
@@ -860,8 +865,8 @@ func UpdateAgentTx(agentID int64, params UpdateAgentParams) (*Agent, *Agent, err
 		}
 		if params.DefaultWholesaleRatio != nil {
 			r := *params.DefaultWholesaleRatio
-			if r.LessThanOrEqual(decimal.Zero) || r.GreaterThan(decimal.NewFromInt(100)) {
-				return common.NewMessage("Default wholesale ratio must be between 0 and 100")
+			if r.LessThan(minAgentWholesaleRatio) || r.GreaterThan(decimal.NewFromInt(100)) {
+				return newAgentValidationError("Wholesale ratio must be between 0.000001 and 100")
 			}
 			after.DefaultWholesaleRatio = FormatDecimalString(r)
 			updates["default_wholesale_ratio"] = after.DefaultWholesaleRatio
@@ -881,6 +886,11 @@ func UpdateAgentTx(agentID int64, params UpdateAgentParams) (*Agent, *Agent, err
 			}
 			after.DefaultSubUserGroup = g
 			updates["default_sub_user_group"] = g
+		}
+		if params.AllowedGroups != nil || params.DefaultSubUserGroup != nil {
+			if len(after.AllowedGroups) > 0 && !slices.Contains(after.AllowedGroups, after.DefaultSubUserGroup) {
+				return newAgentValidationError("Default sub-user group must be included in allowed groups")
+			}
 		}
 		if params.DefaultTemplateID != nil {
 			tplID := *params.DefaultTemplateID
@@ -914,14 +924,14 @@ func UpdateAgentTx(agentID int64, params UpdateAgentParams) (*Agent, *Agent, err
 		if params.RegisterWelcomeQuota != nil {
 			q := *params.RegisterWelcomeQuota
 			if q < 0 || q > common.MaxWalletQuota {
-				return common.NewMessage("Invalid register welcome quota")
+				return newAgentValidationError("Invalid register welcome quota")
 			}
 			after.RegisterWelcomeQuota = q
 			updates["register_welcome_quota"] = q
 		}
 		if params.MaxSubUsers != nil {
 			if *params.MaxSubUsers <= 0 {
-				return common.NewMessage("Max sub-users must be positive")
+				return newAgentValidationError("Max sub-users must be positive")
 			}
 			after.MaxSubUsers = *params.MaxSubUsers
 			updates["max_sub_users"] = *params.MaxSubUsers

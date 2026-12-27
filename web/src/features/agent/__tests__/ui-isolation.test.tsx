@@ -143,7 +143,7 @@ describe('agent UI isolation, white-label XSS defense, and reconciliation panel'
     }
 
     const { rerender } = render(<ReconcilePanel report={baseReport} />)
-    expect(screen.getByText('Balanced (diff = 0)')).toBeVisible()
+    expect(screen.getByText('Accounts Balanced')).toBeVisible()
 
     rerender(
       <ReconcilePanel

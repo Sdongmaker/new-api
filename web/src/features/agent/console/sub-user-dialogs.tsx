@@ -69,7 +69,11 @@ import {
 } from '../api'
 import { ServerPagination } from '../components/server-pagination'
 import { AGENT_QUERY_KEYS, SUB_USER_STATUS } from '../constants'
-import { generateIdempotencyKey, parseQuotaFromInput } from '../lib/helpers'
+import {
+  formatTemplateDisplayName,
+  generateIdempotencyKey,
+  parseQuotaFromInput,
+} from '../lib/helpers'
 import type {
   AgentPricingTemplateItem,
   AgentSubUserLogEntry,
@@ -132,6 +136,27 @@ function SubUserFormDialogContent(props: SubUserFormDialogProps) {
     generateIdempotencyKey('subinit')
   )
   const [remark, setRemark] = useState(() => props.subUser?.remark || '')
+
+  const statusItems = useMemo<Record<string, string>>(
+    () => ({
+      [String(SUB_USER_STATUS.ACTIVE)]: t('Active'),
+      [String(SUB_USER_STATUS.DISABLED)]: t('Frozen'),
+    }),
+    [t]
+  )
+
+  const templateItems = useMemo<Record<string, string>>(() => {
+    const items: Record<string, string> = {
+      '0': t('Agent Default Template'),
+    }
+    for (const tpl of props.templates) {
+      const displayName = formatTemplateDisplayName(tpl.name, t)
+      items[String(tpl.id)] = tpl.is_default
+        ? `${displayName} (${t('Default')})`
+        : displayName
+    }
+    return items
+  }, [props.templates, t])
 
   const { data: catalog } = useQuery({
     queryKey: AGENT_QUERY_KEYS.pricingCatalog,
@@ -352,13 +377,16 @@ function SubUserFormDialogContent(props: SubUserFormDialogProps) {
             )}
             {initialTransferQuota > 0 && (
               <p className='text-muted-foreground text-xs tabular-nums'>
-                {t('Will transfer {{amount}} ({{quota}} Quota) atomically from your wallet · Key: {{key}}', {
-                  amount: formatQuotaWithCurrency(initialTransferQuota, {
-                    locale,
-                  }),
-                  quota: formatNumber(initialTransferQuota, locale),
-                  key: idempotencyKey,
-                })}
+                {t(
+                  'Will immediately transfer {{amount}} ({{quota}} Quota) from your wallet · Ref: {{key}}',
+                  {
+                    amount: formatQuotaWithCurrency(initialTransferQuota, {
+                      locale,
+                    }),
+                    quota: formatNumber(initialTransferQuota, locale),
+                    key: idempotencyKey,
+                  }
+                )}
               </p>
             )}
           </div>
@@ -369,9 +397,15 @@ function SubUserFormDialogContent(props: SubUserFormDialogProps) {
         {isEdit && (
           <div className='space-y-1.5'>
             <Label>{t('Status')}</Label>
-            <Select value={status} onValueChange={(v) => v && setStatus(v)}>
+            <Select
+              value={status}
+              items={statusItems}
+              onValueChange={(v) => v && setStatus(v)}
+            >
               <SelectTrigger className='w-full'>
-                <SelectValue />
+                <SelectValue>
+                  {statusItems[status] ?? t('Active')}
+                </SelectValue>
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value={String(SUB_USER_STATUS.ACTIVE)}>
@@ -389,19 +423,25 @@ function SubUserFormDialogContent(props: SubUserFormDialogProps) {
           <Label>{t('Pricing Template')}</Label>
           <Select
             value={templateId}
+            items={templateItems}
             onValueChange={(v) => v && setTemplateId(v)}
           >
             <SelectTrigger className='w-full'>
-              <SelectValue />
+              <SelectValue>
+                {templateItems[templateId] ?? t('Agent Default Template')}
+              </SelectValue>
             </SelectTrigger>
             <SelectContent>
               <SelectItem value='0'>{t('Agent Default Template')}</SelectItem>
-              {props.templates.map((tpl) => (
-                <SelectItem key={tpl.id} value={String(tpl.id)}>
-                  {tpl.name}
-                  {tpl.is_default ? ` (${t('Default')})` : ''}
-                </SelectItem>
-              ))}
+              {props.templates.map((tpl) => {
+                const displayName = formatTemplateDisplayName(tpl.name, t)
+                return (
+                  <SelectItem key={tpl.id} value={String(tpl.id)}>
+                    {displayName}
+                    {tpl.is_default ? ` (${t('Default')})` : ''}
+                  </SelectItem>
+                )
+              })}
             </SelectContent>
           </Select>
         </div>
@@ -741,13 +781,17 @@ function SubUserQuotaDialogContent(props: {
           disabled={moveMutation.isPending}
           value={remark}
           onChange={(e) => setRemark(e.target.value)}
-          placeholder={t('Optional transfer note')}
+          placeholder={
+            props.mode === 'recall'
+              ? t('Optional recall note')
+              : t('Optional transfer note')
+          }
         />
       </div>
 
       <div className='bg-muted/30 flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs'>
         <div className='min-w-0'>
-          <span className='text-muted-foreground'>{t('Idempotency Key')}: </span>
+          <span className='text-muted-foreground'>{t('Reference No.')}: </span>
           <code className='font-mono break-all'>{idempotencyKey}</code>
         </div>
         <CopyButton value={idempotencyKey} size='sm' tooltip={t('Copy')} />

@@ -594,3 +594,33 @@ func TestAgentPortalConfigValidationSanitizationAndReset(t *testing.T) {
 	}
 	assert.True(t, foundAdminReset, "admin reset_portal_config must be recorded in agent_audit_logs with before/after diff")
 }
+
+func TestAgentHTTPSURLValidationDistinguishesPrivateAddressFromProtocol(t *testing.T) {
+	protocolErr := "Logo URL must be a valid HTTPS URL"
+	privateErr := "URL cannot point to a private, local, or internal network address"
+
+	// Non-HTTPS protocol error preserves field-specific HTTPS error message.
+	_, err := service.ValidateAgentHTTPSURL("http://cdn.example.com/logo.png", protocolErr)
+	require.Error(t, err)
+	assert.Equal(t, protocolErr, err.Error())
+
+	// Private/loopback/internal hosts return distinct private-address error message.
+	for _, raw := range []string{
+		"https://127.0.0.1/logo.png",
+		"https://localhost/logo.png",
+		"https://10.0.0.1/logo.png",
+		"https://192.168.1.5/logo.png",
+		"https://[::1]/logo.png",
+		"https://service.internal/logo.png",
+		"https://printer.local/logo.png",
+	} {
+		_, err := service.ValidateAgentHTTPSURL(raw, protocolErr)
+		require.Error(t, err, "url=%s", raw)
+		assert.Equal(t, privateErr, err.Error(), "url=%s", raw)
+	}
+
+	// Valid public HTTPS URL passes cleanly.
+	cleaned, err := service.ValidateAgentHTTPSURL("https://cdn.example.com/logo.png", protocolErr)
+	require.NoError(t, err)
+	assert.Equal(t, "https://cdn.example.com/logo.png", cleaned)
+}

@@ -26,6 +26,7 @@ import {
   StaticDataTable,
   type StaticDataTableColumn,
 } from '@/components/data-table'
+import { EmptyState } from '@/components/empty-state'
 import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
 import { StatusBadge } from '@/components/status-badge'
@@ -80,6 +81,16 @@ export function AgentProfitsTab() {
   const [endDate, setEndDate] = useState('')
   const [selectedProfit, setSelectedProfit] =
     useState<AgentProfitRecord | null>(null)
+
+  const statusFilterItems = useMemo<Record<string, string>>(
+    () => ({
+      all: t('All Statuses'),
+      pending: t('Pending'),
+      settled: t('Settled'),
+      reversed: t('Reversed'),
+    }),
+    [t]
+  )
 
   const parsedSubUserId = Number(debouncedSubUserId)
   const queryParams = {
@@ -216,6 +227,7 @@ export function AgentProfitsTab() {
         <div className='flex flex-wrap items-center gap-2'>
           <Select
             value={statusFilter}
+            items={statusFilterItems}
             onValueChange={(v) => {
               if (!v) return
               setStatusFilter(v)
@@ -223,7 +235,9 @@ export function AgentProfitsTab() {
             }}
           >
             <SelectTrigger className='w-36'>
-              <SelectValue />
+              <SelectValue>
+                {statusFilterItems[statusFilter] ?? t('All Statuses')}
+              </SelectValue>
             </SelectTrigger>
             <SelectContent>
               <SelectItem value='all'>{t('All Statuses')}</SelectItem>
@@ -300,12 +314,23 @@ export function AgentProfitsTab() {
         )}
         {!profitsQuery.isLoading && !profitsQuery.isError && (
           <>
-            <StaticDataTable
-              columns={columns}
-              data={profitsQuery.data?.items ?? []}
-              getRowKey={(row) => row.id}
-              emptyContent={t('No profit records found')}
-            />
+            {(profitsQuery.data?.items ?? []).length === 0 ? (
+              <EmptyState
+                bordered
+                className='min-h-[200px]'
+                title={t('No profit records yet')}
+                description={t(
+                  'When your customers make API calls, your spread profit between wholesale and retail pricing will automatically settle here.'
+                )}
+              />
+            ) : (
+              <StaticDataTable
+                columns={columns}
+                data={profitsQuery.data?.items ?? []}
+                getRowKey={(row) => row.id}
+                emptyContent={t('No profit records found')}
+              />
+            )}
             <ServerPagination
               page={page}
               pageSize={pageSize}

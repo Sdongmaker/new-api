@@ -195,13 +195,21 @@ func AdminCreateAgent(c *gin.Context) {
 	req.BrandName = cleanBrand
 	req.ContactInfo = cleanContact
 	ratio := decimal.NewFromInt(1)
+	ratioExplicit := false
+	minRatio := decimal.RequireFromString("0.000001")
+	maxRatio := decimal.NewFromInt(100)
 	if s := strings.TrimSpace(req.DefaultWholesaleRatio); s != "" {
 		parsed, err := decimal.NewFromString(s)
 		if err != nil {
 			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid wholesale ratio"))
 			return
 		}
+		if parsed.LessThan(minRatio) || parsed.GreaterThan(maxRatio) {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Wholesale ratio must be between 0.000001 and 100"))
+			return
+		}
 		ratio = parsed
+		ratioExplicit = true
 	}
 	allowSelfReg := 1
 	if req.AllowSelfRegister != nil {
@@ -213,28 +221,29 @@ func AdminCreateAgent(c *gin.Context) {
 	}
 	actorRole := roleNameForAudit(c.GetInt("role"))
 	agent, user, err := model.CreateAgentTx(model.CreateAgentParams{
-		UserID:                  req.UserID,
-		Username:                req.Username,
-		Password:                req.Password,
-		Email:                   req.Email,
-		Name:                    req.Name,
-		SubdomainPrefix:         req.SubdomainPrefix,
-		BrandName:               req.BrandName,
-		LogoURL:                 req.LogoURL,
-		FooterHTML:              req.FooterHTML,
-		ContactInfo:             req.ContactInfo,
-		DefaultWholesaleRatio:   ratio,
-		AllowedModels:           req.AllowedModels,
-		AllowedGroups:           req.AllowedGroups,
-		DefaultSubUserGroup:     req.DefaultSubUserGroup,
-		AllowSelfRegister:       allowSelfReg,
-		AllowSubOnlineTopUp:     req.AllowSubOnlineTopUp,
-		EnforceAPIHostIsolation: enforceIsolation,
-		RegisterWelcomeQuota:    req.RegisterWelcomeQuota,
-		MaxSubUsers:             req.MaxSubUsers,
-		Remark:                  req.Remark,
-		OperatorUserID:          c.GetInt("id"),
-		OperatorRole:            actorRole,
+		UserID:                        req.UserID,
+		Username:                      req.Username,
+		Password:                      req.Password,
+		Email:                         req.Email,
+		Name:                          req.Name,
+		SubdomainPrefix:               req.SubdomainPrefix,
+		BrandName:                     req.BrandName,
+		LogoURL:                       req.LogoURL,
+		FooterHTML:                    req.FooterHTML,
+		ContactInfo:                   req.ContactInfo,
+		DefaultWholesaleRatio:         ratio,
+		DefaultWholesaleRatioExplicit: ratioExplicit,
+		AllowedModels:                 req.AllowedModels,
+		AllowedGroups:                 req.AllowedGroups,
+		DefaultSubUserGroup:           req.DefaultSubUserGroup,
+		AllowSelfRegister:             allowSelfReg,
+		AllowSubOnlineTopUp:           req.AllowSubOnlineTopUp,
+		EnforceAPIHostIsolation:       enforceIsolation,
+		RegisterWelcomeQuota:          req.RegisterWelcomeQuota,
+		MaxSubUsers:                   req.MaxSubUsers,
+		Remark:                        req.Remark,
+		OperatorUserID:                c.GetInt("id"),
+		OperatorRole:                  actorRole,
 	})
 	if err != nil {
 		writeAgentModelError(c, err)
@@ -307,6 +316,12 @@ func AdminUpdateAgent(c *gin.Context) {
 		parsed, err := decimal.NewFromString(strings.TrimSpace(*req.DefaultWholesaleRatio))
 		if err != nil {
 			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid wholesale ratio"))
+			return
+		}
+		minRatio := decimal.RequireFromString("0.000001")
+		maxRatio := decimal.NewFromInt(100)
+		if parsed.LessThan(minRatio) || parsed.GreaterThan(maxRatio) {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Wholesale ratio must be between 0.000001 and 100"))
 			return
 		}
 		ratioPtr = &parsed

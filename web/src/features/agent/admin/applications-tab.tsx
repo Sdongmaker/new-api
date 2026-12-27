@@ -81,6 +81,17 @@ export function AdminAgentApplicationsTab(
     keyword: debouncedKeyword.trim() || undefined,
   }
 
+  const statusFilterItems = useMemo<Record<string, string>>(
+    () => ({
+      all: t('All Statuses'),
+      [AGENT_APPLICATION_STATUS.PENDING]: t('Pending Review'),
+      [AGENT_APPLICATION_STATUS.APPROVED]: t('Approved'),
+      [AGENT_APPLICATION_STATUS.REJECTED]: t('Rejected'),
+      [AGENT_APPLICATION_STATUS.WITHDRAWN]: t('Withdrawn'),
+    }),
+    [t]
+  )
+
   const listQuery = useQuery({
     queryKey: AGENT_QUERY_KEYS.adminApplications(queryParams),
     queryFn: () => listAdminAgentApplications(queryParams),
@@ -154,16 +165,38 @@ export function AdminAgentApplicationsTab(
         id: 'created_at',
         header: t('Submitted At'),
         cellClassName: 'text-xs tabular-nums whitespace-nowrap',
-        cell: (row) => (
-          <div>
-            <div>{formatTimestampToDate(row.created_at)}</div>
-            {row.reviewed_at > 0 && (
-              <div className='text-muted-foreground'>
-                {t('Reviewed')}: {formatTimestampToDate(row.reviewed_at)}
-              </div>
-            )}
-          </div>
-        ),
+        cell: (row) => {
+          const cooldownUntil = row.cooldown_until ?? 0
+          const showCooldown =
+            row.status === AGENT_APPLICATION_STATUS.REJECTED &&
+            cooldownUntil > 0
+          const cooldownExpired =
+            showCooldown && cooldownUntil <= Math.floor(Date.now() / 1000)
+          return (
+            <div>
+              <div>{formatTimestampToDate(row.created_at)}</div>
+              {row.reviewed_at > 0 && (
+                <div className='text-muted-foreground'>
+                  {t('Reviewed')}: {formatTimestampToDate(row.reviewed_at)}
+                </div>
+              )}
+              {showCooldown && (
+                <div
+                  className={
+                    cooldownExpired
+                      ? 'text-muted-foreground/70'
+                      : 'text-warning font-medium'
+                  }
+                >
+                  {cooldownExpired
+                    ? t('Cooldown ended')
+                    : t('Cooldown until')}
+                  : {formatTimestampToDate(cooldownUntil)}
+                </div>
+              )}
+            </div>
+          )
+        },
       },
     ]
 
@@ -232,6 +265,7 @@ export function AdminAgentApplicationsTab(
 
           <Select
             value={statusFilter}
+            items={statusFilterItems}
             onValueChange={(v) => {
               if (!v) return
               setStatusFilter(v)
@@ -239,7 +273,9 @@ export function AdminAgentApplicationsTab(
             }}
           >
             <SelectTrigger className='w-44'>
-              <SelectValue />
+              <SelectValue>
+                {statusFilterItems[statusFilter] ?? t('All Statuses')}
+              </SelectValue>
             </SelectTrigger>
             <SelectContent>
               <SelectItem value='all'>{t('All Statuses')}</SelectItem>

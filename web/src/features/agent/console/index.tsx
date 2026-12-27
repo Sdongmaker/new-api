@@ -17,13 +17,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useNavigate } from '@tanstack/react-router'
-import { AlertTriangle } from 'lucide-react'
+import { AlertTriangle, ExternalLink } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { CopyButton } from '@/components/copy-button'
 import { SectionPageLayout } from '@/components/layout'
 import { StatusBadge } from '@/components/status-badge'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { Button } from '@/components/ui/button'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -74,7 +75,7 @@ export function AgentConsole(props: AgentConsoleProps) {
   }
 
   return (
-    <SectionPageLayout>
+    <SectionPageLayout stackActionsOnMobile>
       <SectionPageLayout.Title>
         <span className='flex flex-wrap items-center gap-2'>
           {t('Agent Console')}
@@ -101,6 +102,20 @@ export function AgentConsole(props: AgentConsoleProps) {
               tooltip={t('Copy domain')}
             />
           </div>
+          <Button
+            variant='outline'
+            size='sm'
+            render={
+              <a
+                href={agentInfo.subdomain_url}
+                target='_blank'
+                rel='noopener noreferrer'
+              />
+            }
+          >
+            <ExternalLink className='size-3.5' aria-hidden='true' />
+            {t('Open My Site')}
+          </Button>
         </SectionPageLayout.Actions>
       )}
 
@@ -118,24 +133,30 @@ export function AgentConsole(props: AgentConsoleProps) {
             </Alert>
           )}
 
-          <div className='overflow-x-auto pb-1'>
-            <Tabs
-              value={props.activeTab}
-              onValueChange={(nextTab) => {
-                void navigate({
-                  to: '/agent/$tab',
-                  params: { tab: nextTab as AgentConsoleTab },
-                })
-              }}
-            >
-              <TabsList className='w-max min-w-full justify-start sm:min-w-0'>
-                {AGENT_CONSOLE_TABS.map((tabId) => (
-                  <TabsTrigger key={tabId} value={tabId} className='px-3'>
-                    {t(AGENT_CONSOLE_TAB_META[tabId].labelKey)}
-                  </TabsTrigger>
-                ))}
-              </TabsList>
-            </Tabs>
+          <div className='relative'>
+            <div className='overflow-x-auto pb-1 pr-6 sm:pr-0'>
+              <Tabs
+                value={props.activeTab}
+                onValueChange={(nextTab) => {
+                  void navigate({
+                    to: '/agent/$tab',
+                    params: { tab: nextTab as AgentConsoleTab },
+                  })
+                }}
+              >
+                <TabsList className='w-max min-w-full justify-start sm:min-w-0'>
+                  {AGENT_CONSOLE_TABS.map((tabId) => (
+                    <TabsTrigger key={tabId} value={tabId} className='px-3'>
+                      {t(AGENT_CONSOLE_TAB_META[tabId].labelKey)}
+                    </TabsTrigger>
+                  ))}
+                </TabsList>
+              </Tabs>
+            </div>
+            <div
+              aria-hidden='true'
+              className='from-background pointer-events-none absolute inset-y-0 right-0 w-8 bg-gradient-to-l to-transparent sm:hidden'
+            />
           </div>
 
           {renderTabBody()}

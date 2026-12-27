@@ -32,6 +32,13 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
+import {
   Sheet,
   SheetContent,
   SheetDescription,
@@ -44,7 +51,12 @@ import { formatTimestampToDate } from '@/lib/format'
 import { getAdminReservedPrefixes, listAdminAgentAuditLogs } from '../api'
 import { JsonDiffViewer } from '../components/json-diff-viewer'
 import { ServerPagination } from '../components/server-pagination'
-import { AGENT_QUERY_KEYS } from '../constants'
+import { ADMIN_AUDIT_ACTION_KEYS, AGENT_QUERY_KEYS } from '../constants'
+import {
+  formatAuditActionLabel,
+  formatAuditActorRole,
+  formatAuditTargetLabel,
+} from '../lib/helpers'
 import type { AgentAuditLog } from '../types'
 
 interface AdminAuditLogsDrawerProps {
@@ -57,10 +69,17 @@ export function AdminAuditLogsDrawer(props: AdminAuditLogsDrawerProps) {
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
   const [agentIdInput, setAgentIdInput] = useState('')
-  const [actionFilter, setActionFilter] = useState('')
+  const [actionFilter, setActionFilter] = useState('all')
   const debouncedAgentId = useDebounce(agentIdInput, 300)
-  const debouncedActionFilter = useDebounce(actionFilter, 300)
   const [selectedLog, setSelectedLog] = useState<AgentAuditLog | null>(null)
+
+  const actionFilterItems = useMemo<Record<string, string>>(() => {
+    const items: Record<string, string> = { all: t('All Actions') }
+    for (const actionKey of ADMIN_AUDIT_ACTION_KEYS) {
+      items[actionKey] = formatAuditActionLabel(actionKey, t)
+    }
+    return items
+  }, [t])
 
   const parsedAgentId = Number(debouncedAgentId)
   const queryParams = {
@@ -70,7 +89,7 @@ export function AdminAuditLogsDrawer(props: AdminAuditLogsDrawerProps) {
       Number.isInteger(parsedAgentId) && parsedAgentId > 0
         ? parsedAgentId
         : undefined,
-    action: debouncedActionFilter.trim() || undefined,
+    action: actionFilter !== 'all' ? actionFilter : undefined,
   }
 
   const auditQuery = useQuery({
@@ -84,12 +103,14 @@ export function AdminAuditLogsDrawer(props: AdminAuditLogsDrawerProps) {
       {
         id: 'created_at',
         header: t('Time'),
+        className: 'w-32',
         cellClassName: 'text-xs tabular-nums whitespace-nowrap',
         cell: (row) => formatTimestampToDate(row.created_at),
       },
       {
         id: 'agent_id',
-        header: t('Agent ID'),
+        header: t('Agent'),
+        className: 'w-16',
         cellClassName: 'font-mono text-xs',
         cell: (row) => (row.agent_id > 0 ? `#${row.agent_id}` : '-'),
       },
@@ -97,10 +118,10 @@ export function AdminAuditLogsDrawer(props: AdminAuditLogsDrawerProps) {
         id: 'actor',
         header: t('Actor'),
         cell: (row) => (
-          <div className='text-xs'>
-            <span className='font-medium'>{row.actor_username || '-'}</span>{' '}
-            <Badge variant='outline' className='text-[10px]'>
-              {row.actor_role}
+          <div className='flex flex-wrap items-center gap-1 text-xs'>
+            <span className='font-medium'>{row.actor_username || '-'}</span>
+            <Badge variant='outline' className='px-1.5 py-0 text-[10px]'>
+              {formatAuditActorRole(row.actor_role, t)}
             </Badge>
           </div>
         ),
@@ -108,25 +129,32 @@ export function AdminAuditLogsDrawer(props: AdminAuditLogsDrawerProps) {
       {
         id: 'action',
         header: t('Action'),
-        cellClassName: 'font-mono text-xs',
-        cell: (row) => row.action,
+        cellClassName: 'text-xs font-medium',
+        cell: (row) => (
+          <span title={row.action}>{formatAuditActionLabel(row.action, t)}</span>
+        ),
       },
       {
         id: 'target',
         header: t('Target'),
-        cellClassName: 'font-mono text-xs',
-        cell: (row) => `${row.target_type}:${row.target_id || '-'}`,
+        cellClassName: 'text-xs max-w-40 truncate',
+        cell: (row) => (
+          <span title={`${row.target_type}:${row.target_id || '-'}`}>
+            {formatAuditTargetLabel(row, t)}
+          </span>
+        ),
       },
       {
         id: 'ip',
         header: t('IP'),
-        cellClassName: 'font-mono text-xs',
+        className: 'w-28',
+        cellClassName: 'font-mono text-xs max-w-28 truncate',
         cell: (row) => row.ip || '-',
       },
       {
         id: 'diff',
-        header: t('Diff'),
-        className: 'w-16 text-right',
+        header: t('Change Details'),
+        className: 'w-20 text-right whitespace-nowrap',
         cellClassName: 'text-right',
         cell: (row) => (
           <Button
@@ -168,15 +196,29 @@ export function AdminAuditLogsDrawer(props: AdminAuditLogsDrawerProps) {
                 }}
                 placeholder={t('Agent ID')}
               />
-              <Input
-                className='w-56'
+              <Select
                 value={actionFilter}
-                onChange={(e) => {
-                  setActionFilter(e.target.value)
+                items={actionFilterItems}
+                onValueChange={(v) => {
+                  if (!v) return
+                  setActionFilter(v)
                   setPage(1)
                 }}
-                placeholder={t('Action (e.g. agent.fund)')}
-              />
+              >
+                <SelectTrigger className='w-56'>
+                  <SelectValue>
+                    {actionFilterItems[actionFilter] ?? t('All Actions')}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value='all'>{t('All Actions')}</SelectItem>
+                  {ADMIN_AUDIT_ACTION_KEYS.map((actionKey) => (
+                    <SelectItem key={actionKey} value={actionKey}>
+                      {formatAuditActionLabel(actionKey, t)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
 
             {auditQuery.isLoading && <LoadingState />}
@@ -209,10 +251,10 @@ export function AdminAuditLogsDrawer(props: AdminAuditLogsDrawerProps) {
         onOpenChange={(open) => {
           if (!open) setSelectedLog(null)
         }}
-        title={t('Audit Snapshot Diff')}
+        title={t('Change Details')}
         description={
           selectedLog
-            ? `${selectedLog.action} · ${selectedLog.target_type}:${selectedLog.target_id} · ${formatTimestampToDate(selectedLog.created_at)}`
+            ? `${formatAuditActionLabel(selectedLog.action, t)} · ${formatAuditTargetLabel(selectedLog, t)} · ${formatTimestampToDate(selectedLog.created_at)}`
             : ''
         }
         contentClassName='sm:max-w-3xl'
