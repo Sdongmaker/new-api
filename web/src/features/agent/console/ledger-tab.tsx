@@ -39,6 +39,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { useDebounce } from '@/hooks/use-debounce'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatQuotaWithCurrency } from '@/lib/currency'
 import { formatNumber, formatTimestampToDate } from '@/lib/format'
@@ -64,10 +65,11 @@ export function AgentLedgerTab() {
   const [pageSize, setPageSize] = useState(20)
   const [typeFilter, setTypeFilter] = useState('all')
   const [subUserIdInput, setSubUserIdInput] = useState('')
+  const debouncedSubUserId = useDebounce(subUserIdInput, 300)
   const [startDate, setStartDate] = useState('')
   const [endDate, setEndDate] = useState('')
 
-  const parsedSubUserId = Number(subUserIdInput)
+  const parsedSubUserId = Number(debouncedSubUserId)
   const queryParams = {
     p: page,
     page_size: pageSize,

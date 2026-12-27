@@ -63,9 +63,12 @@ interface SystemConfigState {
   config: SystemConfig
   loading: boolean
   loadedLogoUrl: string
+  // FORK-MOUNT: agent — runtime-only flag (not persisted) for 404 AGENT_SITE_UNAVAILABLE
+  agentSiteUnavailable: boolean
   setConfig: (config: Partial<SystemConfig>) => void
   setLoadedLogoUrl: (url: string) => void
   setLoading: (loading: boolean) => void
+  setAgentSiteUnavailable: (unavailable: boolean) => void
 }
 
 /**
@@ -82,6 +85,7 @@ export const useSystemConfigStore = create<SystemConfigState>()(
       },
       loading: true,
       loadedLogoUrl: DEFAULT_LOGO,
+      agentSiteUnavailable: false,
       setConfig: (newConfig) =>
         set((state) => ({
           config: {
@@ -95,6 +99,8 @@ export const useSystemConfigStore = create<SystemConfigState>()(
         })),
       setLoadedLogoUrl: (url) => set({ loadedLogoUrl: url }),
       setLoading: (loading) => set({ loading }),
+      setAgentSiteUnavailable: (agentSiteUnavailable) =>
+        set({ agentSiteUnavailable }),
     }),
     {
       name: 'system-config-storage',

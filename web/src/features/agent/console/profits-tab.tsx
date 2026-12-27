@@ -47,6 +47,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet'
+import { useDebounce } from '@/hooks/use-debounce'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatQuotaWithCurrency } from '@/lib/currency'
 import { formatTimestampToDate } from '@/lib/format'
@@ -73,17 +74,19 @@ export function AgentProfitsTab() {
   const [statusFilter, setStatusFilter] = useState('all')
   const [modelName, setModelName] = useState('')
   const [subUserIdInput, setSubUserIdInput] = useState('')
+  const debouncedModelName = useDebounce(modelName, 300)
+  const debouncedSubUserId = useDebounce(subUserIdInput, 300)
   const [startDate, setStartDate] = useState('')
   const [endDate, setEndDate] = useState('')
   const [selectedProfit, setSelectedProfit] =
     useState<AgentProfitRecord | null>(null)
 
-  const parsedSubUserId = Number(subUserIdInput)
+  const parsedSubUserId = Number(debouncedSubUserId)
   const queryParams = {
     p: page,
     page_size: pageSize,
     status: statusFilter !== 'all' ? statusFilter : undefined,
-    model_name: modelName.trim() || undefined,
+    model_name: debouncedModelName.trim() || undefined,
     sub_user_id:
       Number.isInteger(parsedSubUserId) && parsedSubUserId > 0
         ? parsedSubUserId

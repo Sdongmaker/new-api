@@ -22,27 +22,35 @@ import {
   render,
   renderHook,
   screen,
+  waitFor,
   within,
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, describe, expect, test } from 'vitest'
+import { afterEach, describe, expect, test, vi } from 'vitest'
 
 import { Footer } from '@/components/layout/components/footer'
 import { ApiKeysPrimaryButtons } from '@/features/keys/components/api-keys-primary-buttons'
 import { ApiKeysProvider } from '@/features/keys/components/api-keys-provider'
 import { useSidebarData } from '@/hooks/use-sidebar-data'
+import { createAppQueryClient } from '@/lib/query-client'
 import { STATUS_QUERY_KEY } from '@/lib/status-query'
 import { useAuthStore } from '@/stores/auth-store'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
+import { AgentFundDialog } from '../admin/agent-fund-dialog'
+import * as agentApi from '../api'
 import { AgentContactRechargeCard } from '../components/agent-contact-recharge-card'
 import { AgentSafeFooter } from '../components/agent-safe-footer'
+import { AgentSiteUnavailablePage } from '../components/agent-site-unavailable'
 import { ReconcilePanel } from '../components/reconcile-panel'
-import type { AgentReconcileReport } from '../types'
+import { AgentPricingTab } from '../console/pricing-tab'
+import type { AdminAgentSummary, AgentReconcileReport } from '../types'
 
 afterEach(() => {
   cleanup()
+  vi.restoreAllMocks()
   useAuthStore.getState().auth.reset()
+  useSystemConfigStore.getState().setAgentSiteUnavailable(false)
   useSystemConfigStore.getState().setConfig({
     footerHtml: undefined,
     agentSite: undefined,
@@ -182,6 +190,211 @@ describe('agent UI isolation, white-label XSS defense, and reconciliation panel'
     const dialog = await screen.findByRole('dialog', { name: 'API Addresses' })
     const rows = within(dialog).getAllByRole('listitem')
     expect(rows[0]).toHaveTextContent('https://alice.28.al/v1')
+  })
+
+  test('ApiKeysPrimaryButtons deduplicates agent subdomain URL and hides primary origin when host isolation is enabled', async () => {
+    const user = userEvent.setup()
+    useAuthStore.getState().auth.setUser({
+      id: 99,
+      username: 'sub_customer',
+      role: 1,
+      agent_info: {
+        is_agent: false,
+        is_sub_user: true,
+        agent_subdomain_url: 'https://alice.28.al',
+        enforce_api_host_isolation: true,
+      },
+    })
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { enabled: false, retry: false } },
+    })
+    queryClient.setQueryData(STATUS_QUERY_KEY, {
+      server_address: 'https://new.28.al',
+      api_info_enabled: true,
+      api_info: [
+        { id: 1, route: 'Main', url: 'https://new.28.al/v1' },
+        { id: 2, route: 'Agent Root', url: 'https://alice.28.al' },
+      ],
+    })
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ApiKeysProvider>
+          <ApiKeysPrimaryButtons />
+        </ApiKeysProvider>
+      </QueryClientProvider>
+    )
+
+    await user.click(screen.getByRole('button', { name: 'API Addresses' }))
+    const dialog = await screen.findByRole('dialog', { name: 'API Addresses' })
+    const rows = within(dialog).getAllByRole('listitem')
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toHaveTextContent('https://alice.28.al/v1')
+    expect(dialog).not.toHaveTextContent('https://new.28.al')
+  })
+
+  test('AgentPricingTab blocks saving and renders ErrorState when rules query fails', async () => {
+    vi.spyOn(agentApi, 'listAgentPricingTemplates').mockResolvedValue([
+      {
+        id: 7,
+        agent_id: 1,
+        name: 'Default Retail',
+        description: '',
+        default_markup_ratio: '1.2',
+        is_default: 1,
+        version: 1,
+        created_at: 1700000000,
+        updated_at: 1700000000,
+        bound_sub_users: 2,
+        rule_count: 3,
+      },
+    ])
+    vi.spyOn(agentApi, 'getAgentPricingCatalog').mockResolvedValue({
+      default_wholesale_ratio: '0.8',
+      items: [
+        {
+          model_name: 'gpt-4o',
+          quota_type: 0,
+          platform_model_ratio: 1,
+          platform_model_price: 0,
+          supports_fixed_price: false,
+          wholesale_rule_type: 'default',
+          wholesale_eff_ratio: '0.8',
+        },
+      ],
+    })
+    vi.spyOn(agentApi, 'getAgentPricingTemplateRules').mockRejectedValue(
+      new Error('network error')
+    )
+    const updateSpy = vi.spyOn(agentApi, 'updateAgentPricingTemplateRules')
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentPricingTab readOnly={false} />
+      </QueryClientProvider>
+    )
+
+    const saveButton = await screen.findByRole('button', {
+      name: 'Save Price Book',
+    })
+    await waitFor(() => {
+      expect(saveButton).toBeDisabled()
+    })
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeVisible()
+    expect(updateSpy).not.toHaveBeenCalled()
+  })
+
+  test('AgentFundDialog preserves idempotency_key on identical retry and rotates it when amount or action changes', async () => {
+    const user = userEvent.setup()
+    const capturedKeys: string[] = []
+    vi.spyOn(agentApi, 'fundAdminAgent')
+      .mockImplementationOnce(async (_id, payload) => {
+        capturedKeys.push(payload.idempotency_key)
+        throw new Error('temporary failure')
+      })
+      .mockImplementationOnce(async (_id, payload) => {
+        capturedKeys.push(payload.idempotency_key)
+        throw new Error('still failing')
+      })
+      .mockImplementationOnce(async (_id, payload) => {
+        capturedKeys.push(payload.idempotency_key)
+        return {
+          agent: { wallet_quota: 5000000 },
+          ledger: {} as never,
+          replayed: false,
+        }
+      })
+
+    const mockAgent: AdminAgentSummary = {
+      id: 11,
+      user_id: 22,
+      code: 'AG0011',
+      name: 'Alice',
+      status: 1,
+      subdomain_prefix: 'alice',
+      brand_name: 'Alice AI',
+      logo_url: '',
+      footer_html: '',
+      contact_info: '',
+      allow_self_register: 1,
+      default_template_id: 0,
+      register_welcome_quota: 0,
+      enforce_api_host_isolation: 0,
+      default_wholesale_ratio: '0.8',
+      allowed_models: [],
+      allowed_groups: [],
+      default_sub_user_group: 'default',
+      max_sub_users: 500,
+      remark: '',
+      created_at: 1700000000,
+      updated_at: 1700000000,
+      username: 'alice',
+      wallet_quota: 10000000,
+      initial_wallet_quota: 0,
+      initial_used_quota: 0,
+      sub_user_count: 1,
+      pending_profit_quota: 0,
+      settled_profit_quota: 0,
+      subdomain_url: 'https://alice.28.al',
+    }
+
+    const queryClient = new QueryClient({
+      defaultOptions: { mutations: { retry: false } },
+    })
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentFundDialog
+          open
+          onOpenChange={() => undefined}
+          agent={mockAgent}
+        />
+      </QueryClientProvider>
+    )
+
+    const amountInput = screen.getByLabelText('Amount')
+    await user.type(amountInput, '10')
+    await user.click(screen.getByRole('button', { name: 'Confirm Fund' }))
+    await waitFor(() => expect(capturedKeys).toHaveLength(1))
+
+    // Retrying with unchanged parameters must reuse the same idempotency_key
+    await user.click(screen.getByRole('button', { name: 'Confirm Fund' }))
+    await waitFor(() => expect(capturedKeys).toHaveLength(2))
+    expect(capturedKeys[1]).toBe(capturedKeys[0])
+
+    // Changing amount rotates the idempotency_key so backend won't return 409 conflict
+    await user.clear(amountInput)
+    await user.type(amountInput, '20')
+    await user.click(screen.getByRole('button', { name: 'Confirm Fund' }))
+    await waitFor(() => expect(capturedKeys).toHaveLength(3))
+    expect(capturedKeys[2]).not.toBe(capturedKeys[0])
+  })
+
+  test('createAppQueryClient marks agentSiteUnavailable without retrying on 404 AGENT_SITE_UNAVAILABLE', async () => {
+    const queryClient = createAppQueryClient()
+    const unavailableError = {
+      response: { status: 404, data: { code: 'AGENT_SITE_UNAVAILABLE' } },
+    }
+    const queryFn = vi.fn().mockRejectedValue(unavailableError)
+
+    await expect(
+      queryClient.fetchQuery({
+        queryKey: ['agent-site-unavailable-test'],
+        queryFn,
+      })
+    ).rejects.toEqual(unavailableError)
+
+    expect(queryFn).toHaveBeenCalledTimes(1)
+    expect(useSystemConfigStore.getState().agentSiteUnavailable).toBe(true)
+
+    render(<AgentSiteUnavailablePage />)
+    expect(screen.getByText('Agent site is unavailable')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeVisible()
   })
 
   test('useSidebarData includes Agent Console only for agent accounts', () => {

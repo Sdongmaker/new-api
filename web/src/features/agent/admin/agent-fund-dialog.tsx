@@ -71,39 +71,48 @@ function AgentFundDialogContent(props: {
   const [unit, setUnit] = useState<'usd' | 'quota'>('usd')
   const [amountInput, setAmountInput] = useState('')
   const [remark, setRemark] = useState('')
-  // Generate one idempotency key per open session and reuse it across retries
-  // until the dialog closes or succeeds, preventing accidental double funding.
-  const [idempotencyKey] = useState(() =>
+  // Reuse the same key across retries of identical parameters, and rotate it
+  // immediately whenever the user changes financial intent (action/amount/unit).
+  const [idempotencyKey, setIdempotencyKey] = useState(() =>
     generateIdempotencyKey(`fund-${props.agent.id}`)
   )
+
+  const rotateIdempotencyKey = () => {
+    setIdempotencyKey(generateIdempotencyKey(`fund-${props.agent.id}`))
+  }
 
   const parsedQuota = parseQuotaFromInput(amountInput, unit, quotaPerUnit)
 
   const fundMutation = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (vars: {
+      action: 'fund' | 'deduct'
+      amount: number
+      idempotencyKey: string
+      remark: string
+    }) => {
       if (!props.agent) throw new Error(t('Agent not selected'))
-      if (parsedQuota === null || parsedQuota <= 0) {
+      if (vars.amount <= 0) {
         throw new Error(t('Please enter a positive amount'))
       }
-      if (action === 'deduct' && parsedQuota > props.agent.wallet_quota) {
+      if (vars.action === 'deduct' && vars.amount > props.agent.wallet_quota) {
         throw new Error(t('Deduction amount exceeds agent wallet balance'))
       }
       return fundAdminAgent(props.agent.id, {
-        action,
-        amount: parsedQuota,
-        idempotency_key: idempotencyKey,
-        remark: remark.trim(),
+        action: vars.action,
+        amount: vars.amount,
+        idempotency_key: vars.idempotencyKey,
+        remark: vars.remark.trim(),
       })
     },
     meta: { errorToast: false },
-    onSuccess: (res) => {
+    onSuccess: (res, vars) => {
       if (res.replayed) {
         toast.info(
           t('Request already processed (idempotency replay confirmed)')
         )
       } else {
         toast.success(
-          action === 'fund'
+          vars.action === 'fund'
             ? t('Agent wallet funded successfully')
             : t('Agent wallet deducted successfully')
         )
@@ -143,7 +152,14 @@ function AgentFundDialogContent(props: {
           <Button
             type='button'
             variant={action === 'deduct' ? 'destructive' : 'default'}
-            onClick={() => fundMutation.mutate()}
+            onClick={() =>
+              fundMutation.mutate({
+                action,
+                amount: parsedQuota ?? 0,
+                idempotencyKey,
+                remark,
+              })
+            }
             disabled={
               fundMutation.isPending ||
               parsedQuota === null ||
@@ -173,7 +189,13 @@ function AgentFundDialogContent(props: {
           size='sm'
           className='flex-1'
           variant={action === 'fund' ? 'default' : 'outline'}
-          onClick={() => setAction('fund')}
+          disabled={fundMutation.isPending}
+          onClick={() => {
+            if (action !== 'fund') {
+              setAction('fund')
+              rotateIdempotencyKey()
+            }
+          }}
         >
           {t('Platform Fund (+)')}
         </Button>
@@ -182,7 +204,13 @@ function AgentFundDialogContent(props: {
           size='sm'
           className='flex-1'
           variant={action === 'deduct' ? 'destructive' : 'outline'}
-          onClick={() => setAction('deduct')}
+          disabled={fundMutation.isPending}
+          onClick={() => {
+            if (action !== 'deduct') {
+              setAction('deduct')
+              rotateIdempotencyKey()
+            }
+          }}
         >
           {t('Platform Deduct (-)')}
         </Button>
@@ -197,7 +225,13 @@ function AgentFundDialogContent(props: {
               size='sm'
               variant={unit === 'usd' ? 'secondary' : 'ghost'}
               className='h-6 px-2 text-xs'
-              onClick={() => setUnit('usd')}
+              disabled={fundMutation.isPending}
+              onClick={() => {
+                if (unit !== 'usd') {
+                  setUnit('usd')
+                  rotateIdempotencyKey()
+                }
+              }}
             >
               USD
             </Button>
@@ -206,7 +240,13 @@ function AgentFundDialogContent(props: {
               size='sm'
               variant={unit === 'quota' ? 'secondary' : 'ghost'}
               className='h-6 px-2 text-xs'
-              onClick={() => setUnit('quota')}
+              disabled={fundMutation.isPending}
+              onClick={() => {
+                if (unit !== 'quota') {
+                  setUnit('quota')
+                  rotateIdempotencyKey()
+                }
+              }}
             >
               {t('Quota')}
             </Button>
@@ -217,8 +257,12 @@ function AgentFundDialogContent(props: {
           type='number'
           min='0'
           step={unit === 'usd' ? '0.01' : '1'}
+          disabled={fundMutation.isPending}
           value={amountInput}
-          onChange={(e) => setAmountInput(e.target.value)}
+          onChange={(e) => {
+            setAmountInput(e.target.value)
+            rotateIdempotencyKey()
+          }}
           placeholder={unit === 'usd' ? '100.00' : '50000000'}
         />
         {parsedQuota !== null && parsedQuota > 0 && (
@@ -237,6 +281,7 @@ function AgentFundDialogContent(props: {
         <Textarea
           id='agent-fund-remark'
           rows={2}
+          disabled={fundMutation.isPending}
           value={remark}
           onChange={(e) => setRemark(e.target.value)}
           placeholder={t('Payment reference or reason')}

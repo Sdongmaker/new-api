@@ -31,6 +31,7 @@ import { LoadingState } from '@/components/loading-state'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { useDebounce } from '@/hooks/use-debounce'
 import { formatTimestampToDate } from '@/lib/format'
 
 import { listAgentAuditLogs } from '../api'
@@ -51,6 +52,7 @@ export function AgentAuditLogsTab() {
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
   const [actionFilter, setActionFilter] = useState('')
+  const debouncedActionFilter = useDebounce(actionFilter, 300)
   const [startDate, setStartDate] = useState('')
   const [endDate, setEndDate] = useState('')
   const [selectedLog, setSelectedLog] = useState<AgentAuditLog | null>(null)
@@ -58,7 +60,7 @@ export function AgentAuditLogsTab() {
   const queryParams = {
     p: page,
     page_size: pageSize,
-    action: actionFilter.trim() || undefined,
+    action: debouncedActionFilter.trim() || undefined,
     start_timestamp: parseDateToUnix(startDate, false),
     end_timestamp: parseDateToUnix(endDate, true),
   }

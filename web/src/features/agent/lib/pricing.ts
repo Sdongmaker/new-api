@@ -103,7 +103,7 @@ export function evaluateRetailRule(params: {
 
   if (params.mode === 'default') {
     const retailEff = wholesaleEff * defaultMarkup
-    const isInverted = retailEff + 1e-9 < wholesaleEff
+    const isInverted = retailEff < wholesaleEff
     const marginRatio = retailEff - wholesaleEff
     const marginPercent = retailEff > 0 ? (marginRatio / retailEff) * 100 : 0
     return {
@@ -155,8 +155,8 @@ export function evaluateRetailRule(params: {
     retailEff = checked.value
   }
 
-  // Match backend anti-inversion tolerance (strictly >= wholesaleEff)
-  const isInverted = retailEff + 1e-9 < wholesaleEff
+  // Match backend exact decimal anti-inversion rule (strictly >= wholesaleEff)
+  const isInverted = retailEff < wholesaleEff
   const marginRatio = retailEff - wholesaleEff
   const marginPercent = retailEff > 0 ? (marginRatio / retailEff) * 100 : 0
 
@@ -196,4 +196,14 @@ export function formatRatioNumber(
   const num = Number(value)
   if (!Number.isFinite(num)) return String(value)
   return num.toFixed(digits).replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '')
+}
+
+/**
+ * Round a suggested fixed price UP at 6 decimal places so that dividing by
+ * `platformModelPrice` never undercuts `wholesaleEff` on backend exact decimal check.
+ */
+export function roundUpFixedPrice(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '0'
+  const roundedUp = Math.ceil(value * 1e6 - 1e-12) / 1e6
+  return formatRatioNumber(roundedUp, 6)
 }

@@ -36,7 +36,12 @@ import {
   PopoverTitle,
   PopoverTrigger,
 } from '@/components/ui/popover'
-import { resolvePreferredAgentApiBaseUrl } from '@/features/agent/lib/helpers' // FORK-MOUNT: agent
+import {
+  extractUrlOrigin,
+  normalizeApiUrlForCompare,
+  resolvePreferredAgentApiBaseUrl,
+  resolvePreferredAgentOrigin,
+} from '@/features/agent/lib/helpers' // FORK-MOUNT: agent
 import { useApiInfo } from '@/features/dashboard/hooks/use-status-data'
 import { useStatus } from '@/hooks/use-status'
 import { useAuthStore } from '@/stores/auth-store' // FORK-MOUNT: agent
@@ -51,6 +56,8 @@ export function ApiKeysPrimaryButtons() {
   // FORK-MOUNT: agent — prioritize dedicated agent subdomain API base URL
   const agentInfo = useAuthStore((s) => s.auth.user?.agent_info)
   const agentApiBaseUrl = resolvePreferredAgentApiBaseUrl(agentInfo)
+  const agentOrigin = resolvePreferredAgentOrigin(agentInfo)
+  const enforceHostIsolation = Boolean(agentInfo?.enforce_api_host_isolation)
   const serverAddress =
     (typeof status?.server_address === 'string' &&
       status.server_address.trim()) ||
@@ -64,6 +71,10 @@ export function ApiKeysPrimaryButtons() {
           description: '',
         },
       ]
+  const normalizedAgentUrl = agentApiBaseUrl
+    ? normalizeApiUrlForCompare(agentApiBaseUrl)
+    : ''
+  const normalizedAgentOrigin = agentOrigin ? extractUrlOrigin(agentOrigin) : null
   const addresses = agentApiBaseUrl
     ? [
         {
@@ -71,7 +82,15 @@ export function ApiKeysPrimaryButtons() {
           route: t('Dedicated Agent API Base URL'),
           description: t('Recommended endpoint for your account'),
         },
-        ...baseAddresses.filter((item) => item.url !== agentApiBaseUrl),
+        ...baseAddresses.filter((item) => {
+          if (normalizeApiUrlForCompare(item.url) === normalizedAgentUrl) {
+            return false
+          }
+          if (enforceHostIsolation && normalizedAgentOrigin) {
+            return extractUrlOrigin(item.url) === normalizedAgentOrigin
+          }
+          return true
+        }),
       ]
     : baseAddresses
 

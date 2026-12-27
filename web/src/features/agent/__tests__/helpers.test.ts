@@ -20,8 +20,12 @@ import { describe, expect, test } from 'vitest'
 
 import {
   buildLedgerCsv,
+  escapeCsvCell,
+  extractUrlOrigin,
   generateIdempotencyKey,
+  isAgentSiteUnavailableError,
   isPlatformFundingHidden,
+  normalizeApiUrlForCompare,
   parseQuotaFromInput,
   resolvePreferredAgentApiBaseUrl,
   sanitizeAgentFooterHtml,
@@ -62,6 +66,11 @@ describe('agent helpers and validation', () => {
       '<style>body{display:none}</style><iframe src="https://evil.test"></iframe>' +
       '<img src=x onerror="alert(1)"><script>alert(2)</script>' +
       '<a href="javascript:alert(3)">bad</a>' +
+      '<a href="https:">empty-host</a>' +
+      '<a href="mailto:">empty-mail</a>' +
+      '<a href="//evil.test/x">proto-rel</a>' +
+      '<b>bold</b><i>italic</i><small>fine print</small>' +
+      '<a href="mailto:help@alice.28.al">Mail</a>' +
       '<a href="https://alice.28.al/help">Support</a> <strong>24/7</strong>'
 
     const sanitized = sanitizeAgentFooterHtml(raw)
@@ -71,10 +80,42 @@ describe('agent helpers and validation', () => {
     expect(sanitized).not.toContain('<img')
     expect(sanitized).not.toContain('onerror')
     expect(sanitized).not.toContain('javascript:')
+    expect(sanitized).not.toContain('<b>')
+    expect(sanitized).not.toContain('<i>')
+    expect(sanitized).not.toContain('href="https:"')
+    expect(sanitized).not.toContain('href="mailto:"')
+    expect(sanitized).not.toContain('//evil.test')
+    expect(sanitized).toContain('<small>fine print</small>')
+    expect(sanitized).toContain('href="mailto:help@alice.28.al"')
     expect(sanitized).toContain('href="https://alice.28.al/help"')
     expect(sanitized).toContain('rel="noopener noreferrer"')
     expect(sanitized).toContain('target="_blank"')
     expect(sanitized).toContain('<strong>24/7</strong>')
+  })
+
+  test('detects 404 AGENT_SITE_UNAVAILABLE errors and normalizes API URLs', () => {
+    expect(
+      isAgentSiteUnavailableError({
+        response: { status: 404, data: { code: 'AGENT_SITE_UNAVAILABLE' } },
+      })
+    ).toBe(true)
+    expect(
+      isAgentSiteUnavailableError({
+        response: { status: 404, data: { code: 'OTHER_ERROR' } },
+      })
+    ).toBe(false)
+    expect(
+      isAgentSiteUnavailableError({
+        response: { status: 500, data: { code: 'AGENT_SITE_UNAVAILABLE' } },
+      })
+    ).toBe(false)
+
+    expect(normalizeApiUrlForCompare('https://alice.28.al/v1/')).toBe(
+      normalizeApiUrlForCompare('https://alice.28.al')
+    )
+    expect(extractUrlOrigin('https://alice.28.al/v1')).toBe(
+      'https://alice.28.al'
+    )
   })
 
   test('identifies hidden platform funding and preferred agent API base URL', () => {
@@ -101,7 +142,11 @@ describe('agent helpers and validation', () => {
   test('converts USD and Quota inputs and escapes CSV formulas safely', () => {
     expect(parseQuotaFromInput('2.5', 'usd', 500000)).toBe(1250000)
     expect(parseQuotaFromInput('1000', 'quota', 500000)).toBe(1000)
+    expect(parseQuotaFromInput('1.5', 'quota', 500000)).toBeNull()
     expect(parseQuotaFromInput('-1', 'usd', 500000)).toBeNull()
+
+    expect(escapeCsvCell(-100)).toBe('-100')
+    expect(escapeCsvCell('  =CMD()')).toBe("'\u0020\u0020=CMD()")
 
     const csv = buildLedgerCsv([
       {

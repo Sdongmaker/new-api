@@ -192,7 +192,8 @@ export async function listPlatformPricingModels(): Promise<
   PlatformPricingModelOption[]
 > {
   const res = await api.get('/api/pricing')
-  const items = res.data?.data
+  const checked = requireServerSuccess(res.data)
+  const items = checked?.data
   if (!Array.isArray(items)) return []
   return items
     .filter((item): item is Record<string, unknown> => Boolean(item))
@@ -201,28 +202,31 @@ export async function listPlatformPricingModels(): Promise<
       quota_type: Number(item.quota_type ?? 0),
       model_price: Number(item.model_price ?? 0),
       model_ratio: Number(item.model_ratio ?? 0),
+      billing_mode:
+        typeof item.billing_mode === 'string' ? item.billing_mode : undefined,
     }))
     .filter((item) => item.model_name.length > 0)
 }
 
-export async function listPlatformGroups(): Promise<string[]> {
-  try {
-    const res = await api.get('/api/group')
-    const data = res.data?.data
-    if (Array.isArray(data)) {
-      return data.map((g) => String(g)).filter(Boolean)
-    }
-  } catch {
-    // Fallback to user self groups if admin group endpoint is unavailable
+export async function listAdminPlatformGroups(): Promise<string[]> {
+  const res = await api.get('/api/group/')
+  const checked = requireServerSuccess(res.data)
+  const data = checked?.data
+  if (Array.isArray(data)) {
+    return data.map((g) => String(g)).filter(Boolean)
   }
-  try {
-    const res = await api.get('/api/user/self/groups')
-    const data = res.data?.data
-    if (data && typeof data === 'object') {
-      return Object.keys(data as Record<string, unknown>)
-    }
-  } catch {
-    /* ignore */
+  return ['default']
+}
+
+export async function listAgentUsableGroups(): Promise<string[]> {
+  const res = await api.get('/api/user/self/groups')
+  const checked = requireServerSuccess(res.data)
+  const data = checked?.data
+  if (data && typeof data === 'object' && !Array.isArray(data)) {
+    const groups = Object.keys(data as Record<string, unknown>).filter(
+      (g) => g && g !== 'auto'
+    )
+    return groups.length > 0 ? groups : ['default']
   }
   return ['default']
 }

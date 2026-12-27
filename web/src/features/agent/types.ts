@@ -473,4 +473,5 @@ export interface PlatformPricingModelOption {
   quota_type: number
   model_price: number
   model_ratio: number
+  billing_mode?: string
 }

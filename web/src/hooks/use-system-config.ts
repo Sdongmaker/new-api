@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useCallback } from 'react'
 
+import { isAgentSiteUnavailableError } from '@/features/agent/lib/helpers' // FORK-MOUNT: agent
 import { DEFAULT_LOGO } from '@/lib/constants'
 import { applyFaviconToDom } from '@/lib/dom-utils'
 import { ensureStatus } from '@/lib/status-query'
@@ -60,8 +61,15 @@ function preloadImage(
 export function useSystemConfig(options: UseSystemConfigOptions = {}) {
   const { autoLoad = false } = options
   const queryClient = useQueryClient()
-  const { config, loading, loadedLogoUrl, setLoadedLogoUrl, setLoading } =
-    useSystemConfigStore()
+  const {
+    config,
+    loading,
+    loadedLogoUrl,
+    agentSiteUnavailable,
+    setLoadedLogoUrl,
+    setLoading,
+    setAgentSiteUnavailable,
+  } = useSystemConfigStore()
 
   // Load config from backend via the shared `/api/status` cache.
   // `ensureStatus` writes the mapped config into this store itself, so there is
@@ -71,12 +79,17 @@ export function useSystemConfig(options: UseSystemConfigOptions = {}) {
       setLoading(true)
       await ensureStatus(queryClient)
     } catch (error) {
-      // eslint-disable-next-line no-console
-      console.error('Failed to load system config:', error)
+      // FORK-MOUNT: agent
+      if (isAgentSiteUnavailableError(error)) {
+        setAgentSiteUnavailable(true)
+      } else {
+        // eslint-disable-next-line no-console
+        console.error('Failed to load system config:', error)
+      }
     } finally {
       setLoading(false)
     }
-  }, [queryClient, setLoading])
+  }, [queryClient, setAgentSiteUnavailable, setLoading])
 
   useEffect(() => {
     if (autoLoad) loadConfig()
@@ -111,6 +124,7 @@ export function useSystemConfig(options: UseSystemConfigOptions = {}) {
   return {
     ...config,
     loading,
+    agentSiteUnavailable,
     logoLoaded: config.logo === loadedLogoUrl && !!loadedLogoUrl,
   }
 }

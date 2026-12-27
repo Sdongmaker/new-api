@@ -18,6 +18,9 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { MutationCache, QueryCache, QueryClient } from '@tanstack/react-query'
 
+import { isAgentSiteUnavailableError } from '@/features/agent/lib/helpers' // FORK-MOUNT: agent
+import { useSystemConfigStore } from '@/stores/system-config-store' // FORK-MOUNT: agent
+
 import { handleServerError } from './handle-server-error'
 import { getServerErrorStatus } from './server-error-message'
 
@@ -40,6 +43,8 @@ export function createAppQueryClient(
     defaultOptions: {
       queries: {
         retry: (failureCount, error) => {
+          // FORK-MOUNT: agent — never retry unavailable/disabled agent subdomain 404s
+          if (isAgentSiteUnavailableError(error)) return false
           if (import.meta.env.DEV || failureCount > 3) return false
           return ![401, 403].includes(getServerErrorStatus(error) ?? 0)
         },
@@ -61,6 +66,11 @@ export function createAppQueryClient(
     }),
     queryCache: new QueryCache({
       onError: (error, query) => {
+        // FORK-MOUNT: agent — surface dedicated unavailable page instead of error toasts
+        if (isAgentSiteUnavailableError(error)) {
+          useSystemConfigStore.getState().setAgentSiteUnavailable(true)
+          return
+        }
         if (query.meta?.errorToast !== false) handleServerError(error)
         if (getServerErrorStatus(error) === 500) onInternalServerError?.()
       },

@@ -22,6 +22,7 @@ import {
   evaluateRetailRule,
   formatRatioNumber,
   parsePricingSnapshot,
+  roundUpFixedPrice,
   validatePriceRuleInput,
 } from '../lib/pricing'
 
@@ -130,6 +131,32 @@ describe('agent retail pricing and anti-inversion evaluation', () => {
         supportsFixedPrice: false,
       }).valid
     ).toBe(false)
+  })
+
+  test('strictly rejects retail ratio even 1e-10 below wholesale and rounds fixed price up', () => {
+    const slightlyBelow = evaluateRetailRule({
+      mode: 'ratio',
+      ruleValue: '0.7999999999',
+      platformModelPrice: 0,
+      supportsFixedPrice: false,
+      wholesaleEffRatio: '0.800000',
+      defaultMarkupRatio: '1.200000',
+    })
+    expect(slightlyBelow.valid).toBe(false)
+    expect(slightlyBelow.isInverted).toBe(true)
+
+    const suggested = roundUpFixedPrice(0.03 * 0.777777)
+    expect(Number(suggested)).toBeGreaterThanOrEqual(0.03 * 0.777777)
+    const evaluated = evaluateRetailRule({
+      mode: 'fixed_price',
+      ruleValue: suggested,
+      platformModelPrice: 0.03,
+      supportsFixedPrice: true,
+      wholesaleEffRatio: '0.777777',
+      defaultMarkupRatio: '1.000000',
+    })
+    expect(evaluated.valid).toBe(true)
+    expect(evaluated.isInverted).toBe(false)
   })
 
   test('parses pricing snapshot JSON safely and handles malformed input', () => {

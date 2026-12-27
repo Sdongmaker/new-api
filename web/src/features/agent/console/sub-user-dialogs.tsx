@@ -50,6 +50,7 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet'
 import { Textarea } from '@/components/ui/textarea'
+import { useDebounce } from '@/hooks/use-debounce'
 import { useSystemConfig } from '@/hooks/use-system-config'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatQuotaWithCurrency } from '@/lib/currency'
@@ -60,7 +61,7 @@ import {
   createAgentSubUser,
   getAgentPricingCatalog,
   listAgentSubUserLogs,
-  listPlatformGroups,
+  listAgentUsableGroups,
   recallFromAgentSubUser,
   resetAgentSubUserPassword,
   transferToAgentSubUser,
@@ -127,7 +128,9 @@ function SubUserFormDialogContent(props: SubUserFormDialogProps) {
       : ''
   )
   const [initialTransferUsd, setInitialTransferUsd] = useState('')
-  const [idempotencyKey] = useState(() => generateIdempotencyKey('subinit'))
+  const [idempotencyKey, setIdempotencyKey] = useState(() =>
+    generateIdempotencyKey('subinit')
+  )
   const [remark, setRemark] = useState(() => props.subUser?.remark || '')
 
   const { data: catalog } = useQuery({
@@ -137,9 +140,9 @@ function SubUserFormDialogContent(props: SubUserFormDialogProps) {
     staleTime: 60 * 1000,
   })
 
-  const { data: platformGroups = [] } = useQuery({
-    queryKey: AGENT_QUERY_KEYS.platformGroups,
-    queryFn: listPlatformGroups,
+  const { data: usableGroups = [] } = useQuery({
+    queryKey: AGENT_QUERY_KEYS.agentUsableGroups,
+    queryFn: listAgentUsableGroups,
     enabled: props.open,
     staleTime: 5 * 60 * 1000,
   })
@@ -154,12 +157,14 @@ function SubUserFormDialogContent(props: SubUserFormDialogProps) {
   )
 
   const groupOptions = useMemo<Option[]>(
-    () => platformGroups.map((g) => ({ label: g, value: g })),
-    [platformGroups]
+    () => usableGroups.map((g) => ({ label: g, value: g })),
+    [usableGroups]
   )
 
   const initialTransferQuota =
-    parseQuotaFromInput(initialTransferUsd, 'usd', quotaPerUnit) ?? 0
+    initialTransferUsd.trim() === ''
+      ? 0
+      : (parseQuotaFromInput(initialTransferUsd, 'usd', quotaPerUnit) ?? -1)
 
   const saveMutation = useMutation({
     mutationFn: async () => {
@@ -192,6 +197,11 @@ function SubUserFormDialogContent(props: SubUserFormDialogProps) {
       }
       if (password.length < 8) {
         throw new Error(t('Password must be at least 8 characters'))
+      }
+      if (initialTransferQuota < 0) {
+        throw new Error(
+          t('Initial transfer amount must be a non-negative number')
+        )
       }
       return createAgentSubUser({
         username: username.trim(),
@@ -278,8 +288,12 @@ function SubUserFormDialogContent(props: SubUserFormDialogProps) {
             <Label htmlFor='sub-username'>{t('Username')}</Label>
             <Input
               id='sub-username'
+              disabled={saveMutation.isPending}
               value={username}
-              onChange={(e) => setUsername(e.target.value)}
+              onChange={(e) => {
+                setUsername(e.target.value)
+                setIdempotencyKey(generateIdempotencyKey('subinit'))
+              }}
               placeholder={t('Customer login username')}
             />
           </div>
@@ -289,6 +303,7 @@ function SubUserFormDialogContent(props: SubUserFormDialogProps) {
             </Label>
             <Input
               id='sub-display-name'
+              disabled={saveMutation.isPending}
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
             />
@@ -297,6 +312,7 @@ function SubUserFormDialogContent(props: SubUserFormDialogProps) {
             <Label htmlFor='sub-password'>{t('Password')}</Label>
             <PasswordInput
               id='sub-password'
+              disabled={saveMutation.isPending}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder={t('At least 8 characters')}
@@ -307,6 +323,7 @@ function SubUserFormDialogContent(props: SubUserFormDialogProps) {
             <Input
               id='sub-email'
               type='email'
+              disabled={saveMutation.isPending}
               value={email}
               onChange={(e) => setEmail(e.target.value)}
             />
@@ -320,10 +337,19 @@ function SubUserFormDialogContent(props: SubUserFormDialogProps) {
               type='number'
               min='0'
               step='0.01'
+              disabled={saveMutation.isPending}
               value={initialTransferUsd}
-              onChange={(e) => setInitialTransferUsd(e.target.value)}
+              onChange={(e) => {
+                setInitialTransferUsd(e.target.value)
+                setIdempotencyKey(generateIdempotencyKey('subinit'))
+              }}
               placeholder='0.00'
             />
+            {initialTransferQuota < 0 && (
+              <p className='text-destructive text-xs'>
+                {t('Initial transfer amount must be a non-negative number')}
+              </p>
+            )}
             {initialTransferQuota > 0 && (
               <p className='text-muted-foreground text-xs tabular-nums'>
                 {t('Will transfer {{amount}} ({{quota}} Quota) atomically from your wallet · Key: {{key}}', {
@@ -483,39 +509,50 @@ function SubUserQuotaDialogContent(props: {
   const [unit, setUnit] = useState<'usd' | 'quota'>('usd')
   const [amountInput, setAmountInput] = useState('')
   const [remark, setRemark] = useState('')
-  const [idempotencyKey] = useState(() =>
+  const [idempotencyKey, setIdempotencyKey] = useState(() =>
     generateIdempotencyKey(`${props.mode}-${props.subUser.user_id}`)
   )
+
+  const rotateIdempotencyKey = () => {
+    setIdempotencyKey(
+      generateIdempotencyKey(`${props.mode}-${props.subUser.user_id}`)
+    )
+  }
 
   const parsedQuota = parseQuotaFromInput(amountInput, unit, quotaPerUnit)
 
   const moveMutation = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (vars: {
+      mode: 'transfer' | 'recall'
+      amount: number
+      idempotencyKey: string
+      remark: string
+    }) => {
       if (!props.subUser) throw new Error(t('Customer not selected'))
-      if (parsedQuota === null || parsedQuota <= 0) {
+      if (vars.amount <= 0) {
         throw new Error(t('Please enter a positive amount'))
       }
-      if (props.mode === 'recall' && parsedQuota > props.subUser.quota) {
+      if (vars.mode === 'recall' && vars.amount > props.subUser.quota) {
         throw new Error(t('Recall amount exceeds customer balance'))
       }
       const payload = {
-        amount: parsedQuota,
-        idempotency_key: idempotencyKey,
-        remark: remark.trim(),
+        amount: vars.amount,
+        idempotency_key: vars.idempotencyKey,
+        remark: vars.remark.trim(),
       }
-      return props.mode === 'transfer'
+      return vars.mode === 'transfer'
         ? transferToAgentSubUser(props.subUser.user_id, payload)
         : recallFromAgentSubUser(props.subUser.user_id, payload)
     },
     meta: { errorToast: false },
-    onSuccess: (res) => {
+    onSuccess: (res, vars) => {
       if (res.replayed) {
         toast.info(
           t('Request already processed (idempotency replay confirmed)')
         )
       } else {
         toast.success(
-          props.mode === 'transfer'
+          vars.mode === 'transfer'
             ? t('Quota transferred to customer')
             : t('Quota recalled from customer')
         )
@@ -559,7 +596,14 @@ function SubUserQuotaDialogContent(props: {
           <Button
             type='button'
             variant={props.mode === 'recall' ? 'destructive' : 'default'}
-            onClick={() => moveMutation.mutate()}
+            onClick={() =>
+              moveMutation.mutate({
+                mode: props.mode,
+                amount: parsedQuota ?? 0,
+                idempotencyKey,
+                remark,
+              })
+            }
             disabled={
               moveMutation.isPending ||
               parsedQuota === null ||
@@ -592,7 +636,13 @@ function SubUserQuotaDialogContent(props: {
               size='sm'
               variant={unit === 'usd' ? 'secondary' : 'ghost'}
               className='h-6 px-2 text-xs'
-              onClick={() => setUnit('usd')}
+              disabled={moveMutation.isPending}
+              onClick={() => {
+                if (unit !== 'usd') {
+                  setUnit('usd')
+                  rotateIdempotencyKey()
+                }
+              }}
             >
               USD
             </Button>
@@ -601,7 +651,13 @@ function SubUserQuotaDialogContent(props: {
               size='sm'
               variant={unit === 'quota' ? 'secondary' : 'ghost'}
               className='h-6 px-2 text-xs'
-              onClick={() => setUnit('quota')}
+              disabled={moveMutation.isPending}
+              onClick={() => {
+                if (unit !== 'quota') {
+                  setUnit('quota')
+                  rotateIdempotencyKey()
+                }
+              }}
             >
               {t('Quota')}
             </Button>
@@ -612,8 +668,12 @@ function SubUserQuotaDialogContent(props: {
           type='number'
           min='0'
           step={unit === 'usd' ? '0.01' : '1'}
+          disabled={moveMutation.isPending}
           value={amountInput}
-          onChange={(e) => setAmountInput(e.target.value)}
+          onChange={(e) => {
+            setAmountInput(e.target.value)
+            rotateIdempotencyKey()
+          }}
           placeholder={unit === 'usd' ? '10.00' : '5000000'}
         />
         {parsedQuota !== null && parsedQuota > 0 && (
@@ -632,6 +692,7 @@ function SubUserQuotaDialogContent(props: {
         <Textarea
           id='sub-move-remark'
           rows={2}
+          disabled={moveMutation.isPending}
           value={remark}
           onChange={(e) => setRemark(e.target.value)}
           placeholder={t('Optional transfer note')}
@@ -758,6 +819,7 @@ export function SubUserLogsDrawer(props: SubUserLogsDrawerProps) {
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
   const [modelFilter, setModelFilter] = useState('')
+  const debouncedModelFilter = useDebounce(modelFilter, 300)
   const userId = props.subUser?.user_id ?? 0
 
   const handleOpenChange = (open: boolean) => {
@@ -771,7 +833,7 @@ export function SubUserLogsDrawer(props: SubUserLogsDrawerProps) {
   const params = {
     p: page,
     page_size: pageSize,
-    model_name: modelFilter.trim() || undefined,
+    model_name: debouncedModelFilter.trim() || undefined,
   }
 
   const logsQuery = useQuery({

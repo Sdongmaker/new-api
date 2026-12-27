@@ -18,6 +18,11 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import DOMPurify from 'dompurify'
 
+import {
+  getServerErrorSources,
+  getServerErrorStatus,
+} from '@/lib/server-error-message'
+
 import type { AgentLedger, SelfAgentInfo } from '../types'
 
 const SUBDOMAIN_PREFIX_REGEX = /^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/
@@ -91,7 +96,8 @@ export function parseQuotaFromInput(
   const num = Number(trimmed)
   if (!Number.isFinite(num) || num < 0) return null
   if (unit === 'quota') {
-    return Math.round(num)
+    if (!Number.isInteger(num)) return null
+    return num
   }
   const safePerUnit = quotaPerUnit > 0 ? quotaPerUnit : 500000
   return Math.round(num * safePerUnit)
@@ -106,6 +112,13 @@ export function isPlatformFundingHidden(
   agentInfo?: SelfAgentInfo | null
 ): boolean {
   return Boolean(agentInfo?.is_agent || agentInfo?.is_sub_user)
+}
+
+export function isAgentSiteUnavailableError(error: unknown): boolean {
+  if (getServerErrorStatus(error) !== 404) return false
+  return getServerErrorSources(error).some(
+    (source) => source.code === 'AGENT_SITE_UNAVAILABLE'
+  )
 }
 
 /**
@@ -130,17 +143,51 @@ export function resolvePreferredAgentApiBaseUrl(
 }
 
 /**
- * Strictly sanitize agent white-label footer HTML as defense-in-depth alongside
- * backend sanitization. Allows only plain text, basic inline emphasis, line
- * breaks, and safe https/mailto links. Strips <style>, <iframe>, <script>,
- * <img>, <svg>, inline styles, and event handlers.
+ * Normalize an API endpoint URL for origin/base deduplication by trimming
+ * trailing slashes and an optional trailing `/v1` segment.
+ */
+export function normalizeApiUrlForCompare(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '')
+  return trimmed.replace(/\/v1$/i, '').toLowerCase()
+}
+
+export function extractUrlOrigin(raw: string): string | null {
+  try {
+    return new URL(raw.trim()).origin.toLowerCase()
+  } catch {
+    return null
+  }
+}
+
+function isSafeFooterHref(rawHref: string): boolean {
+  const val = rawHref.trim()
+  if (!val || val.startsWith('//')) return false
+  try {
+    const parsed = new URL(val)
+    if (parsed.protocol === 'https:') {
+      return parsed.hostname.length > 0
+    }
+    if (parsed.protocol === 'mailto:') {
+      return parsed.pathname.trim().length > 0
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Strictly sanitize agent white-label footer HTML as defense-in-depth aligned
+ * with backend `service/agent_sanitize.go`. Allows only plain text,
+ * `<a>`, `<p>`, `<span>`, `<br>`, `<strong>`, `<em>`, `<small>` and valid
+ * `https://` (non-empty host) or `mailto:` (non-empty address) links.
  */
 export function sanitizeAgentFooterHtml(rawHtml: string): string {
   const trimmed = rawHtml.trim()
   if (!trimmed) return ''
 
   const clean = DOMPurify.sanitize(trimmed, {
-    ALLOWED_TAGS: ['a', 'b', 'strong', 'i', 'em', 'br', 'span', 'p'],
+    ALLOWED_TAGS: ['a', 'p', 'span', 'br', 'strong', 'em', 'small'],
     ALLOWED_ATTR: ['href', 'target', 'rel'],
     ALLOWED_URI_REGEXP: /^(?:https:|mailto:)/i,
     FORBID_TAGS: [
@@ -156,6 +203,8 @@ export function sanitizeAgentFooterHtml(rawHtml: string): string {
       'link',
       'meta',
       'base',
+      'b',
+      'i',
     ],
     FORBID_ATTR: ['style', 'onerror', 'onload', 'onclick', 'srcdoc'],
   })
@@ -168,8 +217,10 @@ export function sanitizeAgentFooterHtml(rawHtml: string): string {
   template.innerHTML = clean
   template.content.querySelectorAll('a').forEach((link) => {
     const href = link.getAttribute('href')?.trim() ?? ''
-    if (!/^(?:https:|mailto:)/i.test(href)) {
+    if (!isSafeFooterHref(href)) {
       link.removeAttribute('href')
+      link.removeAttribute('target')
+      link.removeAttribute('rel')
       return
     }
     link.setAttribute('target', '_blank')
@@ -178,10 +229,13 @@ export function sanitizeAgentFooterHtml(rawHtml: string): string {
   return template.innerHTML
 }
 
-function escapeCsvCell(value: string | number): string {
+export function escapeCsvCell(value: string | number): string {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return String(value)
+  }
   const text = String(value ?? '')
-  // Guard against spreadsheet formula injection
-  const guarded = /^[=+\-@\t\r]/.test(text) ? `'${text}` : text
+  // Guard against spreadsheet formula injection including leading whitespace or control chars
+  const guarded = /^[\s]*[=+\-@]|^[\t\r\n]/.test(text) ? `'${text}` : text
   if (/[",\r\n]/.test(guarded)) {
     return `"${guarded.replaceAll('"', '""')}"`
   }

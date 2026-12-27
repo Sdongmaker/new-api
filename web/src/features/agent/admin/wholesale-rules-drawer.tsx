@@ -104,7 +104,10 @@ export function WholesaleRulesDrawer(props: WholesaleRulesDrawerProps) {
     >()
     for (const m of platformModels) {
       map.set(m.model_name, {
-        supportsFixedPrice: m.quota_type === 1 && m.model_price > 0,
+        supportsFixedPrice:
+          m.billing_mode !== 'tiered_expr' &&
+          m.quota_type === 1 &&
+          m.model_price > 0,
         modelPrice: m.model_price,
       })
     }
@@ -425,7 +428,12 @@ export function WholesaleRulesDrawer(props: WholesaleRulesDrawerProps) {
             <Button
               type='button'
               onClick={() => saveMutation.mutate()}
-              disabled={saveMutation.isPending || rulesQuery.isLoading}
+              disabled={
+                saveMutation.isPending ||
+                rulesQuery.isLoading ||
+                rulesQuery.isError ||
+                !rulesQuery.data
+              }
             >
               {saveMutation.isPending
                 ? t('Saving...')

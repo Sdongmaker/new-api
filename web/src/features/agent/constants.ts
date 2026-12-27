@@ -140,7 +140,8 @@ export const AGENT_QUERY_KEYS = {
   adminAuditLogs: (params: Record<string, unknown>) =>
     ['agent', 'admin', 'audit-logs', params] as const,
   platformPricingModels: ['agent', 'platform', 'pricing-models'] as const,
-  platformGroups: ['agent', 'platform', 'groups'] as const,
+  adminPlatformGroups: ['agent', 'admin', 'platform-groups'] as const,
+  agentUsableGroups: ['agent', 'console', 'usable-groups'] as const,
   overview: ['agent', 'console', 'overview'] as const,
   reconcile: ['agent', 'console', 'reconcile'] as const,
   subUsers: (params: Record<string, unknown>) =>

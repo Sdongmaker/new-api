@@ -61,9 +61,11 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { Textarea } from '@/components/ui/textarea'
+import { useDebounce } from '@/hooks/use-debounce'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
+import { getServerErrorStatus } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 
 import {
@@ -77,12 +79,14 @@ import {
   updateAgentPricingTemplate,
   updateAgentPricingTemplateRules,
 } from '../api'
+import { ServerPagination } from '../components/server-pagination'
 import { AGENT_QUERY_KEYS } from '../constants'
 import {
   evaluateRetailRule,
   formatRatioNumber,
   MIN_DEFAULT_MARKUP_RATIO,
   parsePositiveDecimal,
+  roundUpFixedPrice,
   type RetailRuleMode,
 } from '../lib/pricing'
 import type {
@@ -124,6 +128,10 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
   const [bindingTpl, setBindingTpl] =
     useState<AgentPricingTemplateItem | null>(null)
   const [selectedSubUserIds, setSelectedSubUserIds] = useState<number[]>([])
+  const [bindKeyword, setBindKeyword] = useState('')
+  const [bindPage, setBindPage] = useState(1)
+  const [bindPageSize, setBindPageSize] = useState(20)
+  const debouncedBindKeyword = useDebounce(bindKeyword, 300)
 
   const templatesQuery = useQuery({
     queryKey: AGENT_QUERY_KEYS.pricingTemplates,
@@ -159,9 +167,15 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
     enabled: activeTemplateId > 0,
   })
 
+  const bindSubUserParams = {
+    p: bindPage,
+    page_size: bindPageSize,
+    keyword: debouncedBindKeyword.trim() || undefined,
+  }
+
   const subUsersForBindQuery = useQuery({
-    queryKey: AGENT_QUERY_KEYS.subUsers({ p: 1, page_size: 100 }),
-    queryFn: () => listAgentSubUsers({ p: 1, page_size: 100 }),
+    queryKey: AGENT_QUERY_KEYS.subUsers(bindSubUserParams),
+    queryFn: () => listAgentSubUsers(bindSubUserParams),
     enabled: Boolean(bindingTpl),
   })
 
@@ -257,6 +271,11 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
       void queryClient.invalidateQueries({ queryKey: AGENT_QUERY_KEYS.all })
     },
     onError: (err) => {
+      if (getServerErrorStatus(err) === 409) {
+        void queryClient.invalidateQueries({
+          queryKey: AGENT_QUERY_KEYS.pricingTemplates,
+        })
+      }
       handleServerError(err, t('Failed to save pricing template'))
     },
   })
@@ -276,6 +295,11 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
       void queryClient.invalidateQueries({ queryKey: AGENT_QUERY_KEYS.all })
     },
     onError: (err) => {
+      if (getServerErrorStatus(err) === 409) {
+        void queryClient.invalidateQueries({
+          queryKey: AGENT_QUERY_KEYS.pricingTemplates,
+        })
+      }
       handleServerError(err, t('Failed to set default template'))
     },
   })
@@ -355,6 +379,9 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
     mutationFn: async () => {
       if (!selectedTemplate) {
         throw new Error(t('Please select a pricing template'))
+      }
+      if (rulesQuery.isError || !rulesQuery.data) {
+        throw new Error(t('Failed to load pricing rules'))
       }
       if (invalidCount > 0) {
         throw new Error(
@@ -519,6 +546,8 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
                         onClick={() => {
                           setBindingTpl(tpl)
                           setSelectedSubUserIds([])
+                          setBindKeyword('')
+                          setBindPage(1)
                         }}
                       >
                         <Users className='size-3' aria-hidden='true' />
@@ -582,7 +611,9 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
                   props.readOnly ||
                   invalidCount > 0 ||
                   saveRulesMutation.isPending ||
-                  rulesQuery.isLoading
+                  rulesQuery.isLoading ||
+                  rulesQuery.isError ||
+                  !rulesQuery.data
                 }
                 onClick={() => saveRulesMutation.mutate()}
               >
@@ -628,7 +659,13 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
               />
             )}
             {selectedTemplate && rulesQuery.isLoading && <LoadingState />}
-            {selectedTemplate && !rulesQuery.isLoading && (
+            {selectedTemplate && !rulesQuery.isLoading && rulesQuery.isError && (
+              <ErrorState onRetry={() => void rulesQuery.refetch()} />
+            )}
+            {selectedTemplate &&
+              !rulesQuery.isLoading &&
+              !rulesQuery.isError &&
+              rulesQuery.data && (
               <>
                 <div className='relative max-w-xs'>
                   <Search
@@ -675,7 +712,7 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
                         </TableRow>
                       ) : (
                         filteredRows.map(({ item, draft, evaluation }) => {
-                          let inputPlaceholder = 'Ratio'
+                          let inputPlaceholder = t('Ratio')
                           if (draft.mode === 'default') {
                             inputPlaceholder = t('Auto')
                           } else if (draft.mode === 'fixed_price') {
@@ -735,31 +772,34 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
                                         delete copy[item.model_name]
                                         return copy
                                       }
+                                      const defaultMarkup =
+                                        parsePositiveDecimal(
+                                          selectedTemplate.default_markup_ratio
+                                        ) ?? 1.2
                                       const suggested =
                                         mode === 'fixed_price' &&
                                         item.platform_model_price > 0
-                                          ? formatRatioNumber(
+                                          ? roundUpFixedPrice(
                                               item.platform_model_price *
                                                 evaluation.wholesaleEffRatio *
-                                                (parsePositiveDecimal(
-                                                  selectedTemplate.default_markup_ratio
-                                                ) ?? 1.2),
-                                              6
+                                                defaultMarkup
                                             )
                                           : formatRatioNumber(
                                               evaluation.wholesaleEffRatio *
-                                                (parsePositiveDecimal(
-                                                  selectedTemplate.default_markup_ratio
-                                                ) ?? 1.2),
+                                                defaultMarkup,
                                               4
                                             )
+                                      const prevRule = prev[item.model_name]
                                       return {
                                         ...prev,
                                         [item.model_name]: {
                                           mode,
                                           value:
-                                            prev[item.model_name]?.value ||
-                                            suggested,
+                                            prevRule &&
+                                            prevRule.mode === mode &&
+                                            prevRule.value
+                                              ? prevRule.value
+                                              : suggested,
                                         },
                                       }
                                     })
@@ -928,6 +968,7 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
           <Switch
             id='tpl-default'
             checked={tplDefault}
+            disabled={Boolean(editingTpl && editingTpl.is_default !== 0)}
             onCheckedChange={setTplDefault}
           />
         </div>
@@ -936,19 +977,27 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
       <Dialog
         open={Boolean(bindingTpl)}
         onOpenChange={(open) => {
-          if (!open) setBindingTpl(null)
+          if (!open) {
+            setBindingTpl(null)
+            setBindKeyword('')
+            setBindPage(1)
+          }
         }}
         title={t('Batch Bind Customers to Template')}
         description={bindingTpl?.name ?? ''}
         contentClassName='sm:max-w-lg'
-        contentHeight='min(60vh, 460px)'
-        bodyClassName='space-y-2'
+        contentHeight='min(65vh, 520px)'
+        bodyClassName='space-y-3'
         footer={
           <>
             <Button
               type='button'
               variant='outline'
-              onClick={() => setBindingTpl(null)}
+              onClick={() => {
+                setBindingTpl(null)
+                setBindKeyword('')
+                setBindPage(1)
+              }}
               disabled={batchBindMutation.isPending}
             >
               {t('Cancel')}
@@ -969,8 +1018,28 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
           </>
         }
       >
+        <div className='relative'>
+          <Search
+            className='text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2'
+            aria-hidden='true'
+          />
+          <Input
+            className='pl-8'
+            value={bindKeyword}
+            onChange={(e) => {
+              setBindKeyword(e.target.value)
+              setBindPage(1)
+            }}
+            placeholder={t('Search customers by username or remark...')}
+          />
+        </div>
+
         {subUsersForBindQuery.isLoading && <LoadingState />}
+        {!subUsersForBindQuery.isLoading && subUsersForBindQuery.isError && (
+          <ErrorState onRetry={() => void subUsersForBindQuery.refetch()} />
+        )}
         {!subUsersForBindQuery.isLoading &&
+          !subUsersForBindQuery.isError &&
           (subUsersForBindQuery.data?.items ?? []).length === 0 && (
             <EmptyState
               className='min-h-[140px]'
@@ -978,40 +1047,57 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
             />
           )}
         {!subUsersForBindQuery.isLoading &&
-          (subUsersForBindQuery.data?.items ?? []).map((sub) => {
-            const checked = selectedSubUserIds.includes(sub.user_id)
-            return (
-              <label
-                key={sub.user_id}
-                className='hover:bg-muted/40 flex cursor-pointer items-center justify-between gap-3 rounded-lg border px-3 py-2 text-sm'
-              >
-                <div className='flex items-center gap-2.5'>
-                  <Checkbox
-                    checked={checked}
-                    onCheckedChange={(next) => {
-                      setSelectedSubUserIds((prev) =>
-                        next
-                          ? [...prev, sub.user_id]
-                          : prev.filter((id) => id !== sub.user_id)
-                      )
-                    }}
-                  />
-                  <div>
-                    <div className='font-medium'>{sub.username}</div>
-                    <div className='text-muted-foreground text-xs'>
-                      #{sub.user_id}
-                      {sub.remark ? ` · ${sub.remark}` : ''}
-                    </div>
-                  </div>
-                </div>
-                {sub.pricing_template_id === bindingTpl?.id && (
-                  <Badge variant='secondary' className='text-[10px]'>
-                    {t('Current')}
-                  </Badge>
-                )}
-              </label>
-            )
-          })}
+          !subUsersForBindQuery.isError &&
+          (subUsersForBindQuery.data?.items ?? []).length > 0 && (
+            <>
+              <div className='space-y-2'>
+                {(subUsersForBindQuery.data?.items ?? []).map((sub) => {
+                  const checked = selectedSubUserIds.includes(sub.user_id)
+                  return (
+                    <label
+                      key={sub.user_id}
+                      className='hover:bg-muted/40 flex cursor-pointer items-center justify-between gap-3 rounded-lg border px-3 py-2 text-sm'
+                    >
+                      <div className='flex items-center gap-2.5'>
+                        <Checkbox
+                          checked={checked}
+                          onCheckedChange={(next) => {
+                            setSelectedSubUserIds((prev) => {
+                              if (!next) {
+                                return prev.filter((id) => id !== sub.user_id)
+                              }
+                              return prev.includes(sub.user_id)
+                                ? prev
+                                : [...prev, sub.user_id]
+                            })
+                          }}
+                        />
+                        <div>
+                          <div className='font-medium'>{sub.username}</div>
+                          <div className='text-muted-foreground text-xs'>
+                            #{sub.user_id}
+                            {sub.remark ? ` · ${sub.remark}` : ''}
+                          </div>
+                        </div>
+                      </div>
+                      {sub.pricing_template_id === bindingTpl?.id && (
+                        <Badge variant='secondary' className='text-[10px]'>
+                          {t('Current')}
+                        </Badge>
+                      )}
+                    </label>
+                  )
+                })}
+              </div>
+              <ServerPagination
+                page={bindPage}
+                pageSize={bindPageSize}
+                total={subUsersForBindQuery.data?.total ?? 0}
+                onPageChange={setBindPage}
+                onPageSizeChange={setBindPageSize}
+              />
+            </>
+          )}
       </Dialog>
 
       <ConfirmDialog

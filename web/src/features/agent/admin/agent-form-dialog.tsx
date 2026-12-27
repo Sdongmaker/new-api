@@ -41,7 +41,7 @@ import { handleServerError } from '@/lib/handle-server-error'
 import {
   createAdminAgent,
   getAdminReservedPrefixes,
-  listPlatformGroups,
+  listAdminPlatformGroups,
   listPlatformPricingModels,
   updateAdminAgent,
 } from '../api'
@@ -127,8 +127,8 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
   })
 
   const { data: platformGroups = [] } = useQuery({
-    queryKey: AGENT_QUERY_KEYS.platformGroups,
-    queryFn: listPlatformGroups,
+    queryKey: AGENT_QUERY_KEYS.adminPlatformGroups,
+    queryFn: listAdminPlatformGroups,
     enabled: props.open,
     staleTime: 5 * 60 * 1000,
   })
@@ -151,7 +151,7 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
     [platformGroups]
   )
 
-  const rootDomain = reservedData?.root_domain || '28.al'
+  const rootDomain = reservedData?.root_domain ?? ''
   const prefixCheck = validateSubdomainPrefix(
     subdomainPrefix,
     reservedData?.merged ?? []
@@ -421,9 +421,11 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
               onChange={(e) => setSubdomainPrefix(e.target.value.toLowerCase())}
               placeholder='alice'
             />
-            <span className='text-muted-foreground shrink-0 font-mono text-xs'>
-              .{rootDomain}
-            </span>
+            {rootDomain && (
+              <span className='text-muted-foreground shrink-0 font-mono text-xs'>
+                .{rootDomain}
+              </span>
+            )}
           </div>
           {subdomainPrefix.trim() && !prefixCheck.valid && (
             <p className='text-destructive text-xs'>
@@ -433,7 +435,8 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
           <p className='text-muted-foreground text-xs'>
             {t('Dedicated portal URL')}:{' '}
             <code className='font-mono'>
-              https://{prefixCheck.normalized || '<prefix>'}.{rootDomain}
+              https://{prefixCheck.normalized || '<prefix>'}
+              {rootDomain ? `.${rootDomain}` : ''}
             </code>
             {reservedData && reservedData.merged.length > 0 && (
               <>

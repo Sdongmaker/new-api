@@ -38,6 +38,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet'
+import { useDebounce } from '@/hooks/use-debounce'
 import { formatTimestampToDate } from '@/lib/format'
 
 import { getAdminReservedPrefixes, listAdminAgentAuditLogs } from '../api'
@@ -57,9 +58,11 @@ export function AdminAuditLogsDrawer(props: AdminAuditLogsDrawerProps) {
   const [pageSize, setPageSize] = useState(20)
   const [agentIdInput, setAgentIdInput] = useState('')
   const [actionFilter, setActionFilter] = useState('')
+  const debouncedAgentId = useDebounce(agentIdInput, 300)
+  const debouncedActionFilter = useDebounce(actionFilter, 300)
   const [selectedLog, setSelectedLog] = useState<AgentAuditLog | null>(null)
 
-  const parsedAgentId = Number(agentIdInput)
+  const parsedAgentId = Number(debouncedAgentId)
   const queryParams = {
     p: page,
     page_size: pageSize,
@@ -67,7 +70,7 @@ export function AdminAuditLogsDrawer(props: AdminAuditLogsDrawerProps) {
       Number.isInteger(parsedAgentId) && parsedAgentId > 0
         ? parsedAgentId
         : undefined,
-    action: actionFilter.trim() || undefined,
+    action: debouncedActionFilter.trim() || undefined,
   }
 
   const auditQuery = useQuery({

@@ -49,6 +49,7 @@ import { toIntlLocale } from '@/i18n/languages'
 import { formatQuotaWithCurrency } from '@/lib/currency'
 import { formatNumber } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
+import { STATUS_QUERY_KEY } from '@/lib/status-query'
 
 import {
   getAgentSiteConfig,
@@ -112,7 +113,9 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
     (cfgData ? cfgData.enforce_api_host_isolation !== 0 : false)
 
   const parsedWelcomeQuota =
-    parseQuotaFromInput(welcomeQuotaUsd, 'usd', quotaPerUnit) ?? 0
+    welcomeQuotaUsd.trim() === ''
+      ? 0
+      : (parseQuotaFromInput(welcomeQuotaUsd, 'usd', quotaPerUnit) ?? -1)
 
   const saveMutation = useMutation({
     mutationFn: async () => {
@@ -138,6 +141,7 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
       setDraft({})
       toast.success(t('Domain and white-label settings saved'))
       void queryClient.invalidateQueries({ queryKey: AGENT_QUERY_KEYS.siteConfig })
+      void queryClient.invalidateQueries({ queryKey: STATUS_QUERY_KEY })
     },
     onError: (err) => {
       handleServerError(err, t('Failed to save site configuration'))
@@ -396,11 +400,17 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
                 }))
               }
             />
-            <p className='text-muted-foreground text-xs tabular-nums'>
-              {t('Deducted atomically from your wallet on self-registration')}:{' '}
-              {formatQuotaWithCurrency(parsedWelcomeQuota, { locale })} (
-              {formatNumber(parsedWelcomeQuota, locale)} {t('Quota')})
-            </p>
+            {parsedWelcomeQuota < 0 ? (
+              <p className='text-destructive text-xs'>
+                {t('Welcome quota must be non-negative')}
+              </p>
+            ) : (
+              <p className='text-muted-foreground text-xs tabular-nums'>
+                {t('Deducted atomically from your wallet on self-registration')}:{' '}
+                {formatQuotaWithCurrency(parsedWelcomeQuota, { locale })} (
+                {formatNumber(parsedWelcomeQuota, locale)} {t('Quota')})
+              </p>
+            )}
           </div>
         </CardContent>
       </Card>
