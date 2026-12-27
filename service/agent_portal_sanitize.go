@@ -159,20 +159,26 @@ func ValidateAgentHTTPSURL(raw string, errMsgKey string) (string, error) {
 	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
 		return "", common.NewMessage(errMsgKey)
 	}
-	if u.User != nil || strings.ContainsAny(u.Host, "@%") {
+	if u.User != nil || strings.Contains(u.Host, "@") {
 		return "", common.NewMessage(errMsgKey)
 	}
 	rawHostname := u.Hostname()
 	if strings.Contains(rawHostname, "%") {
+		return "", common.NewMessage("URL cannot point to a private, local, or internal network address")
+	}
+	if strings.Contains(u.Host, "%") {
 		return "", common.NewMessage(errMsgKey)
 	}
 	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rawHostname), "."))
-	if host == "" || host == "localhost" {
+	if host == "" {
 		return "", common.NewMessage(errMsgKey)
+	}
+	if host == "localhost" {
+		return "", common.NewMessage("URL cannot point to a private, local, or internal network address")
 	}
 	for _, suffix := range blockedInternalHostSuffixes {
 		if strings.HasSuffix(host, suffix) {
-			return "", common.NewMessage(errMsgKey)
+			return "", common.NewMessage("URL cannot point to a private, local, or internal network address")
 		}
 	}
 	if portStr := u.Port(); portStr != "" {
@@ -183,7 +189,7 @@ func ValidateAgentHTTPSURL(raw string, errMsgKey string) (string, error) {
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
 		if isPrivateOrReservedAgentAddr(addr) {
-			return "", common.NewMessage(errMsgKey)
+			return "", common.NewMessage("URL cannot point to a private, local, or internal network address")
 		}
 		return cleaned, nil
 	}

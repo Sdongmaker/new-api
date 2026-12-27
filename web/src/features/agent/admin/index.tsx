@@ -20,6 +20,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ClipboardList,
   Edit3,
+  MoreHorizontal,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -45,6 +46,13 @@ import { LoadingState } from '@/components/loading-state'
 import { StatusBadge } from '@/components/status-badge'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
 import {
   Select,
@@ -156,6 +164,16 @@ export function AdminAgentsPage() {
   })
   const pendingApplicationsCount = pendingBadgeQuery.data?.pending_count ?? 0
 
+  const statusFilterItems = useMemo<Record<string, string>>(
+    () => ({
+      all: t('All Statuses'),
+      [String(AGENT_STATUS.ACTIVE)]: t('Active'),
+      [String(AGENT_STATUS.SUSPENDED)]: t('Suspended'),
+      [String(AGENT_STATUS.DISABLED)]: t('Disabled'),
+    }),
+    [t]
+  )
+
   const columns = useMemo<StaticDataTableColumn<AdminAgentSummary>[]>(
     () => [
       {
@@ -264,76 +282,88 @@ export function AdminAgentsPage() {
         header: t('Actions'),
         className: 'text-right',
         cellClassName: 'text-right',
-        cell: (row) => (
-          <div className='flex items-center justify-end gap-1'>
-            <Button
-              type='button'
-              size='sm'
-              variant='ghost'
-              disabled={!isRoot}
-              title={
-                isRoot
-                  ? t('Edit Agent')
-                  : t('Requires Root Administrator permission')
-              }
-              onClick={() => {
-                setEditingAgent(row)
-                setFormOpen(true)
-              }}
-            >
-              <Edit3 className='size-3.5' aria-hidden='true' />
-              {t('Edit')}
-            </Button>
-            <Button
-              type='button'
-              size='sm'
-              variant='ghost'
-              disabled={!isRoot}
-              title={
-                isRoot
-                  ? t('Fund / Deduct')
-                  : t('Requires Root Administrator permission')
-              }
-              onClick={() => setFundingAgent(row)}
-            >
-              <Wallet className='size-3.5' aria-hidden='true' />
-              {t('Fund')}
-            </Button>
-            <Button
-              type='button'
-              size='sm'
-              variant='ghost'
-              onClick={() => setWholesaleAgent(row)}
-            >
-              <Tag className='size-3.5' aria-hidden='true' />
-              {t('Wholesale')}
-            </Button>
-            <Button
-              type='button'
-              size='sm'
-              variant='ghost'
-              onClick={() => setReconcileAgent(row)}
-            >
-              <Scale className='size-3.5' aria-hidden='true' />
-              {t('Reconcile')}
-            </Button>
-            <Button
-              type='button'
-              size='sm'
-              variant='ghost'
-              disabled={!isRoot}
-              title={
-                isRoot
-                  ? t('Reset Portal Appearance')
-                  : t('Requires Root Administrator permission')
-              }
-              onClick={() => setResetPortalAgent(row)}
-            >
-              <RotateCcw className='size-3.5' aria-hidden='true' />
-              {t('Reset Portal')}
-            </Button>
-          </div>
-        ),
+        cell: (row) =>
+          isRoot ? (
+            <div className='flex items-center justify-end gap-1'>
+              <Button
+                type='button'
+                size='sm'
+                variant='ghost'
+                title={t('Edit Agent')}
+                onClick={() => {
+                  setEditingAgent(row)
+                  setFormOpen(true)
+                }}
+              >
+                <Edit3 className='size-3.5' aria-hidden='true' />
+                {t('Edit')}
+              </Button>
+              <Button
+                type='button'
+                size='sm'
+                variant='ghost'
+                title={t('Fund / Deduct')}
+                onClick={() => setFundingAgent(row)}
+              >
+                <Wallet className='size-3.5' aria-hidden='true' />
+                {t('Fund')}
+              </Button>
+              <DropdownMenu>
+                <DropdownMenuTrigger
+                  render={
+                    <Button
+                      type='button'
+                      size='icon'
+                      variant='ghost'
+                      aria-label={t('More actions')}
+                      title={t('More actions')}
+                    />
+                  }
+                >
+                  <MoreHorizontal className='size-4' aria-hidden='true' />
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align='end'>
+                  <DropdownMenuItem onClick={() => setWholesaleAgent(row)}>
+                    <Tag className='size-3.5' aria-hidden='true' />
+                    {t('Wholesale')}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onClick={() => setReconcileAgent(row)}>
+                    <Scale className='size-3.5' aria-hidden='true' />
+                    {t('Reconcile')}
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    variant='destructive'
+                    onClick={() => setResetPortalAgent(row)}
+                  >
+                    <RotateCcw className='size-3.5' aria-hidden='true' />
+                    {t('Reset Portal')}
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
+          ) : (
+            <div className='flex items-center justify-end gap-1'>
+              <Button
+                type='button'
+                size='sm'
+                variant='ghost'
+                onClick={() => setWholesaleAgent(row)}
+              >
+                <Tag className='size-3.5' aria-hidden='true' />
+                {t('Wholesale')}
+              </Button>
+              <Button
+                type='button'
+                size='sm'
+                variant='ghost'
+                onClick={() => setReconcileAgent(row)}
+              >
+                <Scale className='size-3.5' aria-hidden='true' />
+                {t('Reconcile')}
+              </Button>
+            </div>
+          ),
       },
     ],
     [isRoot, locale, t]
@@ -341,7 +371,7 @@ export function AdminAgentsPage() {
 
   return (
     <>
-      <SectionPageLayout>
+      <SectionPageLayout stackActionsOnMobile>
         <SectionPageLayout.Title>
           <span className='flex items-center gap-2'>
             {t('Agent Management')}
@@ -437,6 +467,7 @@ export function AdminAgentsPage() {
 
                   <Select
                     value={statusFilter}
+                    items={statusFilterItems}
                     onValueChange={(v) => {
                       if (!v) return
                       setStatusFilter(v)
@@ -444,7 +475,9 @@ export function AdminAgentsPage() {
                     }}
                   >
                     <SelectTrigger className='w-40'>
-                      <SelectValue />
+                      <SelectValue>
+                        {statusFilterItems[statusFilter] ?? t('All Statuses')}
+                      </SelectValue>
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value='all'>{t('All Statuses')}</SelectItem>

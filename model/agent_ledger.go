@@ -376,7 +376,12 @@ type AgentLedgerFilter struct {
 	EndTimestamp   int64
 }
 
-func ListAgentLedgers(agentID int64, filter AgentLedgerFilter, startIdx, num int) ([]*AgentLedger, int64, error) {
+type AgentLedgerRow struct {
+	AgentLedger
+	SubUsername string `json:"sub_username,omitempty"`
+}
+
+func ListAgentLedgers(agentID int64, filter AgentLedgerFilter, startIdx, num int) ([]*AgentLedgerRow, int64, error) {
 	tx := DB.Model(&AgentLedger{}).Where("agent_id = ?", agentID)
 	if filter.Type != "" {
 		tx = tx.Where("type = ?", filter.Type)
@@ -394,9 +399,38 @@ func ListAgentLedgers(agentID int64, filter AgentLedgerFilter, startIdx, num int
 	if err := tx.Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
-	var rows []*AgentLedger
-	if err := tx.Order("id desc").Limit(num).Offset(startIdx).Find(&rows).Error; err != nil {
+	var ledgers []*AgentLedger
+	if err := tx.Order("id desc").Limit(num).Offset(startIdx).Find(&ledgers).Error; err != nil {
 		return nil, 0, err
+	}
+	subIDSet := make(map[int]struct{}, len(ledgers))
+	for _, l := range ledgers {
+		if l != nil && l.SubUserID > 0 {
+			subIDSet[l.SubUserID] = struct{}{}
+		}
+	}
+	usernameMap := make(map[int]string, len(subIDSet))
+	if len(subIDSet) > 0 && DB != nil {
+		subIDs := make([]int, 0, len(subIDSet))
+		for id := range subIDSet {
+			subIDs = append(subIDs, id)
+		}
+		var users []User
+		if err := DB.Unscoped().Select("id, username").Where("id IN ?", subIDs).Find(&users).Error; err == nil {
+			for _, u := range users {
+				usernameMap[u.Id] = u.Username
+			}
+		}
+	}
+	rows := make([]*AgentLedgerRow, 0, len(ledgers))
+	for _, l := range ledgers {
+		if l == nil {
+			continue
+		}
+		rows = append(rows, &AgentLedgerRow{
+			AgentLedger: *l,
+			SubUsername: usernameMap[l.SubUserID],
+		})
 	}
 	return rows, total, nil
 }

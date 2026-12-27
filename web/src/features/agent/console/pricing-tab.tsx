@@ -62,6 +62,7 @@ import {
 } from '@/components/ui/table'
 import { Textarea } from '@/components/ui/textarea'
 import { useDebounce } from '@/hooks/use-debounce'
+import { useSystemConfig } from '@/hooks/use-system-config'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
@@ -81,6 +82,10 @@ import {
 } from '../api'
 import { ServerPagination } from '../components/server-pagination'
 import { AGENT_QUERY_KEYS } from '../constants'
+import {
+  formatTemplateDisplayDescription,
+  formatTemplateDisplayName,
+} from '../lib/helpers'
 import {
   evaluateRetailRule,
   formatRatioNumber,
@@ -107,6 +112,17 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const queryClient = useQueryClient()
+  const { currency } = useSystemConfig()
+  const quotaPerUnit = currency.quotaPerUnit || 500000
+
+  const ruleModeItems = useMemo<Record<string, string>>(
+    () => ({
+      default: t('Default Markup'),
+      ratio: t('Custom Ratio'),
+      fixed_price: t('Fixed Price (USD)'),
+    }),
+    [t]
+  )
 
   const [selectedTemplateId, setSelectedTemplateId] = useState<number>(0)
   const [modelSearch, setModelSearch] = useState('')
@@ -475,7 +491,9 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
                       onClick={() => setSelectedTemplateId(tpl.id)}
                     >
                       <div className='flex items-center justify-between gap-2'>
-                        <span className='truncate font-medium'>{tpl.name}</span>
+                        <span className='truncate font-medium'>
+                          {formatTemplateDisplayName(tpl.name, t)}
+                        </span>
                         <div className='flex shrink-0 items-center gap-1'>
                           {isDefault && (
                             <Badge variant='secondary' className='text-[10px]'>
@@ -489,7 +507,7 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
                       </div>
                       {tpl.description && (
                         <p className='text-muted-foreground mt-1 line-clamp-2 text-xs'>
-                          {tpl.description}
+                          {formatTemplateDisplayDescription(tpl.description, t)}
                         </p>
                       )}
                       <div className='text-muted-foreground mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs tabular-nums'>
@@ -500,8 +518,9 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
                           </strong>
                         </span>
                         <span>
-                          {t('Customers')}:{' '}
-                          {formatNumber(tpl.bound_sub_users, locale)}
+                          {t('Bound Customers: {{count}}', {
+                            count: formatNumber(tpl.bound_sub_users, locale),
+                          })}
                         </span>
                         <span>
                           {t('Overrides')}:{' '}
@@ -583,7 +602,9 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
             <div>
               <CardTitle className='text-base'>
                 {selectedTemplate
-                  ? t('Price Book · {{name}}', { name: selectedTemplate.name })
+                  ? t('Price Book · {{name}}', {
+                      name: formatTemplateDisplayName(selectedTemplate.name, t),
+                    })
                   : t('Model Price Book')}
               </CardTitle>
               <p className='text-muted-foreground mt-0.5 text-xs'>
@@ -628,10 +649,10 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
           <CardContent className='space-y-4'>
             <Alert>
               <Info className='size-4' aria-hidden='true' />
-              <AlertTitle>{t('Stacking & Anti-Inversion Policy')}</AlertTitle>
+              <AlertTitle>{t('Pricing & Profit Protection')}</AlertTitle>
               <AlertDescription>
                 {t(
-                  'Both wholesale and retail ratios stack on top of upstream group_ratio. Retail effective ratio must always be greater than or equal to your wholesale ratio. Fixed price mode is only available for single fixed-price models.'
+                  'Your wholesale price = platform base price × your wholesale ratio. After markup, customer price = your wholesale price × markup ratio. Retail price must always stay at or above your wholesale cost; fixed USD pricing is available for per-call models.'
                 )}
               </AlertDescription>
             </Alert>
@@ -667,17 +688,22 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
               !rulesQuery.isError &&
               rulesQuery.data && (
               <>
-                <div className='relative max-w-xs'>
-                  <Search
-                    className='text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2'
-                    aria-hidden='true'
-                  />
-                  <Input
-                    className='pl-8'
-                    value={modelSearch}
-                    onChange={(e) => setModelSearch(e.target.value)}
-                    placeholder={t('Filter models...')}
-                  />
+                <div className='flex flex-wrap items-center justify-between gap-2'>
+                  <div className='relative w-full max-w-xs'>
+                    <Search
+                      className='text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2'
+                      aria-hidden='true'
+                    />
+                    <Input
+                      className='pl-8'
+                      value={modelSearch}
+                      onChange={(e) => setModelSearch(e.target.value)}
+                      placeholder={t('Filter models...')}
+                    />
+                  </div>
+                  <p className='text-muted-foreground text-xs md:hidden'>
+                    {t('Swipe horizontally to edit rule types and retail prices')}
+                  </p>
                 </div>
 
                 <div className='overflow-x-auto rounded-lg border'>
@@ -763,6 +789,7 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
                                 <Select
                                   disabled={props.readOnly}
                                   value={draft.mode}
+                                  items={ruleModeItems}
                                   onValueChange={(nextMode) => {
                                     if (!nextMode) return
                                     const mode = nextMode as RetailRuleMode
@@ -806,7 +833,10 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
                                   }}
                                 >
                                   <SelectTrigger className='w-full'>
-                                    <SelectValue />
+                                    <SelectValue>
+                                      {ruleModeItems[draft.mode] ??
+                                        t('Default Markup')}
+                                    </SelectValue>
                                   </SelectTrigger>
                                   <SelectContent>
                                     <SelectItem value='default'>
@@ -857,18 +887,82 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
                                 {evaluation.valid &&
                                 evaluation.retailEffRatio !== null &&
                                 evaluation.marginPercent !== null ? (
-                                  <div>
-                                    <div className='font-mono font-medium'>
-                                      {formatRatioNumber(
+                                  (() => {
+                                    const isFixedCall =
+                                      item.quota_type === 1 &&
+                                      item.platform_model_price > 0
+                                    if (isFixedCall) {
+                                      const retailCallUsd =
+                                        item.platform_model_price *
                                         evaluation.retailEffRatio
-                                      )}
-                                      x
-                                    </div>
-                                    <div className='text-success text-[11px]'>
-                                      {t('Margin')}:{' '}
-                                      {evaluation.marginPercent.toFixed(1)}%
-                                    </div>
-                                  </div>
+                                      const wholesaleCallUsd =
+                                        item.platform_model_price *
+                                        evaluation.wholesaleEffRatio
+                                      const netProfitUsd = Math.max(
+                                        0,
+                                        retailCallUsd - wholesaleCallUsd
+                                      )
+                                      return (
+                                        <div className='space-y-0.5'>
+                                          <div className='font-mono text-sm font-semibold'>
+                                            $
+                                            {formatRatioNumber(
+                                              retailCallUsd,
+                                              6
+                                            )}{' '}
+                                            <span className='text-muted-foreground text-[11px] font-normal'>
+                                              / {t('call')}
+                                            </span>
+                                          </div>
+                                          <div className='text-success text-[11px]'>
+                                            +$
+                                            {formatRatioNumber(netProfitUsd, 6)}{' '}
+                                            / {t('call')} ·{' '}
+                                            {evaluation.marginPercent.toFixed(1)}
+                                            % {t('Margin')}
+                                          </div>
+                                          <div className='text-muted-foreground font-mono text-[10px]'>
+                                            {formatRatioNumber(
+                                              evaluation.retailEffRatio
+                                            )}
+                                            x
+                                          </div>
+                                        </div>
+                                      )
+                                    }
+                                    const usdPer1MInput =
+                                      item.platform_model_ratio > 0
+                                        ? (1_000_000 / quotaPerUnit) *
+                                          item.platform_model_ratio *
+                                          evaluation.retailEffRatio
+                                        : null
+                                    return (
+                                      <div className='space-y-0.5'>
+                                        {usdPer1MInput !== null ? (
+                                          <div className='font-mono font-semibold'>
+                                            ~$
+                                            {formatRatioNumber(
+                                              usdPer1MInput,
+                                              4
+                                            )}{' '}
+                                            <span className='text-muted-foreground text-[11px] font-normal'>
+                                              / 1M {t('input tokens')}
+                                            </span>
+                                          </div>
+                                        ) : null}
+                                        <div className='font-mono text-[11px]'>
+                                          {formatRatioNumber(
+                                            evaluation.retailEffRatio
+                                          )}
+                                          x
+                                        </div>
+                                        <div className='text-success text-[11px]'>
+                                          {t('Margin')}:{' '}
+                                          {evaluation.marginPercent.toFixed(1)}%
+                                        </div>
+                                      </div>
+                                    )
+                                  })()
                                 ) : (
                                   <div className='text-destructive font-medium'>
                                     {t(
@@ -901,9 +995,9 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
         }
         description={
           editingTpl
-            ? t('Version v{{version}} optimistic lock will be verified on save.', {
-                version: editingTpl.version,
-              })
+            ? t(
+                'Changes are automatically verified on save to prevent concurrent overwrites.'
+              )
             : t('Define default markup ratio over your wholesale price.')
         }
         contentClassName='sm:max-w-md'
@@ -984,7 +1078,9 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
           }
         }}
         title={t('Batch Bind Customers to Template')}
-        description={bindingTpl?.name ?? ''}
+        description={
+          bindingTpl ? formatTemplateDisplayName(bindingTpl.name, t) : ''
+        }
         contentClassName='sm:max-w-lg'
         contentHeight='min(65vh, 520px)'
         bodyClassName='space-y-3'

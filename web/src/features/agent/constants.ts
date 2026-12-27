@@ -150,7 +150,89 @@ export const AGENT_CONSOLE_TAB_META: Record<
   ledger: { labelKey: 'Transfer Ledger' },
   profits: { labelKey: 'Profit Details' },
   'site-config': { labelKey: 'Domain & White-Label' },
-  'audit-logs': { labelKey: 'Audit Logs' },
+  'audit-logs': { labelKey: 'Activity Logs' },
+}
+
+export const AUDIT_ACTION_LABEL_KEYS: Record<string, string> = {
+  'agent.create': 'Create Agent',
+  'agent.update': 'Update Agent',
+  'agent.fund': 'Fund / Deduct Agent',
+  'agent.deduct': 'Deduct Agent',
+  'agent_application.submit': 'Submit Application',
+  'agent_application.withdraw': 'Withdraw Application',
+  'agent_application.approve': 'Approve Application',
+  'agent_application.reject': 'Reject Application',
+  'domain.update': 'Update Portal & Domain',
+  'pricing.wholesale_update': 'Update Wholesale Rules',
+  'pricing.template_create': 'Create Pricing Template',
+  'pricing.template_update': 'Update Pricing Template',
+  'pricing.template_delete': 'Delete Pricing Template',
+  'pricing.update': 'Update Retail Prices',
+  'pricing.batch_bind': 'Batch Bind Customers',
+  'sub_user.create': 'Create Customer',
+  'sub_user.update': 'Update Customer Policy',
+  'sub_user.reset_password': 'Reset Customer Password',
+  'sub_user.transfer': 'Allocate Quota',
+  'sub_user.recall': 'Recall Quota',
+  'profit.settle_now': 'Settle Due Profit Now',
+}
+
+export const ADMIN_AUDIT_ACTION_KEYS = [
+  'agent.create',
+  'agent.update',
+  'agent.fund',
+  'agent.deduct',
+  'agent_application.submit',
+  'agent_application.withdraw',
+  'agent_application.approve',
+  'agent_application.reject',
+  'pricing.wholesale_update',
+  'profit.settle_now',
+  'domain.update',
+  'pricing.template_create',
+  'pricing.template_update',
+  'pricing.template_delete',
+  'pricing.update',
+  'pricing.batch_bind',
+  'sub_user.create',
+  'sub_user.update',
+  'sub_user.reset_password',
+  'sub_user.transfer',
+  'sub_user.recall',
+] as const
+
+export const AGENT_AUDIT_ACTION_KEYS = [
+  'sub_user.create',
+  'sub_user.update',
+  'sub_user.reset_password',
+  'sub_user.transfer',
+  'sub_user.recall',
+  'pricing.template_create',
+  'pricing.template_update',
+  'pricing.template_delete',
+  'pricing.update',
+  'pricing.batch_bind',
+  'domain.update',
+  'agent.update',
+  'agent.fund',
+  'agent_application.approve',
+] as const
+
+export const AUDIT_TARGET_TYPE_LABEL_KEYS: Record<string, string> = {
+  agent: 'Agent',
+  agent_application: 'Application',
+  sub_user: 'Customer',
+  domain: 'Portal & Domain',
+  pricing_template: 'Pricing Template',
+  price_rule: 'Price Rule',
+}
+
+export const AUDIT_ACTOR_ROLE_LABEL_KEYS: Record<string, string> = {
+  root: 'Root Admin',
+  admin: 'Admin',
+  agent: 'Agent',
+  user: 'User',
+  system: 'System',
 }
 
 export const AGENT_DEFAULT_TAB: AgentConsoleTab = 'overview'

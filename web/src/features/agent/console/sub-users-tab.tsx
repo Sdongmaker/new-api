@@ -68,6 +68,7 @@ import {
   SUB_USER_STATUS,
   SUB_USER_STATUS_META,
 } from '../constants'
+import { formatTemplateDisplayName } from '../lib/helpers'
 import type { AgentSubUserRow } from '../types'
 import {
   SubUserFormDialog,
@@ -110,10 +111,27 @@ export function AgentSubUsersTab(props: AgentSubUsersTabProps) {
   const templateNameMap = useMemo(() => {
     const map = new Map<number, string>()
     for (const tpl of templates) {
-      map.set(tpl.id, tpl.name)
+      map.set(tpl.id, formatTemplateDisplayName(tpl.name, t))
     }
     return map
-  }, [templates])
+  }, [t, templates])
+
+  const statusFilterItems = useMemo<Record<string, string>>(
+    () => ({
+      all: t('All Statuses'),
+      [String(SUB_USER_STATUS.ACTIVE)]: t('Active'),
+      [String(SUB_USER_STATUS.DISABLED)]: t('Frozen'),
+    }),
+    [t]
+  )
+
+  const templateFilterItems = useMemo<Record<string, string>>(() => {
+    const items: Record<string, string> = { all: t('All Templates') }
+    for (const tpl of templates) {
+      items[String(tpl.id)] = formatTemplateDisplayName(tpl.name, t)
+    }
+    return items
+  }, [t, templates])
 
   const queryParams = {
     p: page,
@@ -160,7 +178,7 @@ export function AgentSubUsersTab(props: AgentSubUsersTabProps) {
               <Badge variant='outline' className='text-[10px]'>
                 {row.source === 'self_register'
                   ? t('Self-Reg')
-                  : t('Created')}
+                  : t('Manually Created')}
               </Badge>
             </div>
             <div className='text-muted-foreground truncate text-xs'>
@@ -255,7 +273,7 @@ export function AgentSubUsersTab(props: AgentSubUsersTabProps) {
                 onClick={() => setQuotaTarget({ sub: row, mode: 'transfer' })}
               >
                 <ArrowUpRight className='size-3.5' aria-hidden='true' />
-                {t('Transfer')}
+                {t('Allocate Quota')}
               </Button>
               <Button
                 type='button'
@@ -349,6 +367,7 @@ export function AgentSubUsersTab(props: AgentSubUsersTabProps) {
 
             <Select
               value={statusFilter}
+              items={statusFilterItems}
               onValueChange={(v) => {
                 if (!v) return
                 setStatusFilter(v)
@@ -356,7 +375,9 @@ export function AgentSubUsersTab(props: AgentSubUsersTabProps) {
               }}
             >
               <SelectTrigger className='w-36'>
-                <SelectValue />
+                <SelectValue>
+                  {statusFilterItems[statusFilter] ?? t('All Statuses')}
+                </SelectValue>
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value='all'>{t('All Statuses')}</SelectItem>
@@ -371,6 +392,7 @@ export function AgentSubUsersTab(props: AgentSubUsersTabProps) {
 
             <Select
               value={templateFilter}
+              items={templateFilterItems}
               onValueChange={(v) => {
                 if (!v) return
                 setTemplateFilter(v)
@@ -378,13 +400,15 @@ export function AgentSubUsersTab(props: AgentSubUsersTabProps) {
               }}
             >
               <SelectTrigger className='w-44'>
-                <SelectValue />
+                <SelectValue>
+                  {templateFilterItems[templateFilter] ?? t('All Templates')}
+                </SelectValue>
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value='all'>{t('All Templates')}</SelectItem>
                 {templates.map((tpl) => (
                   <SelectItem key={tpl.id} value={String(tpl.id)}>
-                    {tpl.name}
+                    {formatTemplateDisplayName(tpl.name, t)}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -427,6 +451,9 @@ export function AgentSubUsersTab(props: AgentSubUsersTabProps) {
         )}
         {!subUsersQuery.isLoading && !subUsersQuery.isError && (
           <>
+            <p className='text-muted-foreground text-xs md:hidden'>
+              {t('Swipe horizontally to view limits and customer actions')}
+            </p>
             <StaticDataTable
               columns={columns}
               data={subUsersQuery.data?.items ?? []}

@@ -158,5 +158,29 @@ func ListAgentAuditLogs(filter AgentAuditFilter, startIdx, num int) ([]*AgentAud
 	if err := tx.Order("id desc").Limit(num).Offset(startIdx).Find(&rows).Error; err != nil {
 		return nil, 0, err
 	}
+	missingIDSet := make(map[int]struct{})
+	for _, row := range rows {
+		if row != nil && row.ActorUserID > 0 && strings.TrimSpace(row.ActorUsername) == "" {
+			missingIDSet[row.ActorUserID] = struct{}{}
+		}
+	}
+	if len(missingIDSet) > 0 && DB != nil {
+		missingIDs := make([]int, 0, len(missingIDSet))
+		for id := range missingIDSet {
+			missingIDs = append(missingIDs, id)
+		}
+		var users []User
+		if err := DB.Unscoped().Select("id, username").Where("id IN ?", missingIDs).Find(&users).Error; err == nil {
+			usernameMap := make(map[int]string, len(users))
+			for _, u := range users {
+				usernameMap[u.Id] = u.Username
+			}
+			for _, row := range rows {
+				if row != nil && row.ActorUserID > 0 && strings.TrimSpace(row.ActorUsername) == "" {
+					row.ActorUsername = usernameMap[row.ActorUserID]
+				}
+			}
+		}
+	}
 	return rows, total, nil
 }

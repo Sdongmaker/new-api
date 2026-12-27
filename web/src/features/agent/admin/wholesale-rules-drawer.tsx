@@ -165,11 +165,23 @@ export function WholesaleRulesDrawer(props: WholesaleRulesDrawerProps) {
     setNewModelName('')
   }
 
+  const ruleTypeItems = useMemo<Record<string, string>>(
+    () => ({
+      ratio: t('Ratio'),
+      fixed_price: t('Fixed Price (USD)'),
+    }),
+    [t]
+  )
+
   const saveMutation = useMutation({
     mutationFn: async () => {
       const parsedDefault = parsePositiveDecimal(defaultRatio)
-      if (parsedDefault === null || parsedDefault > 100) {
-        throw new Error(t('Wholesale ratio must be between 0 and 100'))
+      if (
+        parsedDefault === null ||
+        parsedDefault < 0.000001 ||
+        parsedDefault > 100
+      ) {
+        throw new Error(t('Wholesale ratio must be between 0.000001 and 100'))
       }
       for (const row of rows) {
         const meta = modelMetaMap.get(row.model_name)
@@ -271,7 +283,7 @@ export function WholesaleRulesDrawer(props: WholesaleRulesDrawerProps) {
                   id='wholesale-default-ratio'
                   type='number'
                   step='0.01'
-                  min='0.0001'
+                  min='0.000001'
                   max='100'
                   disabled={!props.canEdit}
                   value={defaultRatio}
@@ -338,6 +350,7 @@ export function WholesaleRulesDrawer(props: WholesaleRulesDrawerProps) {
                         <Select
                           disabled={!props.canEdit}
                           value={row.rule_type}
+                          items={ruleTypeItems}
                           onValueChange={(v) => {
                             if (!v) return
                             updateRows((prev) =>
@@ -353,7 +366,9 @@ export function WholesaleRulesDrawer(props: WholesaleRulesDrawerProps) {
                           }}
                         >
                           <SelectTrigger className='w-full'>
-                            <SelectValue />
+                            <SelectValue>
+                              {ruleTypeItems[row.rule_type] ?? t('Ratio')}
+                            </SelectValue>
                           </SelectTrigger>
                           <SelectContent>
                             <SelectItem value='ratio'>{t('Ratio')}</SelectItem>

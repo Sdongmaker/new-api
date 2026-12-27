@@ -126,6 +126,17 @@ func TestAgentDomainResolverNoFallbackToPrimary(t *testing.T) {
 			if tc.wantStatus == http.StatusOK && tc.path == "/api/ping" {
 				assert.Contains(t, rec.Body.String(), fmt.Sprintf(`"agent_id":%d`, tc.wantAgent))
 			}
+			if tc.wantStatus == http.StatusNotFound && tc.path == "/" {
+				body := rec.Body.String()
+				assert.Contains(t, body, "站点暂不可用")
+				assert.Contains(t, body, "Site Unavailable")
+				assert.NotContains(t, body, "agent site")
+				assert.NotContains(t, body, "Agent site")
+				assert.NotContains(t, body, "new.28.al")
+			}
+			if tc.wantStatus == http.StatusNotFound && tc.path == "/api/ping" {
+				assert.Contains(t, rec.Body.String(), `"AGENT_SITE_UNAVAILABLE"`)
+			}
 		})
 	}
 }

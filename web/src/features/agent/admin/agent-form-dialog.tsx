@@ -17,13 +17,16 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { AlertTriangle } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Dialog } from '@/components/dialog'
 import { MultiSelect, type Option } from '@/components/multi-select'
 import { PasswordInput } from '@/components/password-input'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -36,7 +39,7 @@ import {
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
-import { handleServerError } from '@/lib/handle-server-error'
+import { getServerErrorMessage } from '@/lib/server-error-message'
 
 import {
   createAdminAgent,
@@ -114,6 +117,31 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
   )
   const [remark, setRemark] = useState(() => props.agent?.remark || '')
   const [formError, setFormError] = useState<string | null>(null)
+  const [confirmDowngradeOpen, setConfirmDowngradeOpen] = useState(false)
+
+  const statusItems = useMemo<Record<string, string>>(
+    () => ({
+      [String(AGENT_STATUS.ACTIVE)]: t('Active'),
+      [String(AGENT_STATUS.SUSPENDED)]: t('Suspended'),
+      [String(AGENT_STATUS.DISABLED)]: t('Disabled'),
+    }),
+    [t]
+  )
+
+  const isStatusDowngrade =
+    isEdit &&
+    props.agent?.status === AGENT_STATUS.ACTIVE &&
+    Number(status) !== AGENT_STATUS.ACTIVE
+
+  const handleAllowedGroupsChange = (nextGroups: string[]) => {
+    setAllowedGroups(nextGroups)
+    if (
+      nextGroups.length > 0 &&
+      !nextGroups.includes(defaultSubUserGroup.trim() || 'default')
+    ) {
+      setDefaultSubUserGroup(nextGroups[0])
+    }
+  }
 
   const { data: reservedData } = useQuery({
     queryKey: AGENT_QUERY_KEYS.adminReservedPrefixes,
@@ -169,11 +197,20 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
         throw new Error(t(prefixCheck.errorKey ?? 'Invalid subdomain prefix'))
       }
       const parsedRatio = parsePositiveDecimal(defaultWholesaleRatio)
-      if (parsedRatio === null || parsedRatio > 100) {
-        throw new Error(t('Wholesale ratio must be between 0 and 100'))
+      if (parsedRatio === null || parsedRatio < 0.000001 || parsedRatio > 100) {
+        throw new Error(t('Wholesale ratio must be between 0.000001 and 100'))
       }
       if (!validateHttpsLogoUrl(logoUrl)) {
         throw new Error(t('Logo URL must be a valid HTTPS URL'))
+      }
+      const trimmedDefaultGroup = defaultSubUserGroup.trim() || 'default'
+      if (
+        allowedGroups.length > 0 &&
+        !allowedGroups.includes(trimmedDefaultGroup)
+      ) {
+        throw new Error(
+          t('Default sub-user group must be included in allowed groups')
+        )
       }
       const parsedMaxSub = Number(maxSubUsers)
       if (!Number.isInteger(parsedMaxSub) || parsedMaxSub <= 0) {
@@ -188,7 +225,7 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
           default_wholesale_ratio: defaultWholesaleRatio.trim(),
           allowed_models: allowedModels,
           allowed_groups: allowedGroups,
-          default_sub_user_group: defaultSubUserGroup.trim() || 'default',
+          default_sub_user_group: trimmedDefaultGroup,
           max_sub_users: parsedMaxSub,
           brand_name: brandName.trim(),
           logo_url: logoUrl.trim(),
@@ -212,7 +249,7 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
           default_wholesale_ratio: defaultWholesaleRatio.trim(),
           allowed_models: allowedModels,
           allowed_groups: allowedGroups,
-          default_sub_user_group: defaultSubUserGroup.trim() || 'default',
+          default_sub_user_group: trimmedDefaultGroup,
           max_sub_users: parsedMaxSub,
           brand_name: brandName.trim(),
           logo_url: logoUrl.trim(),
@@ -239,7 +276,7 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
         default_wholesale_ratio: defaultWholesaleRatio.trim(),
         allowed_models: allowedModels,
         allowed_groups: allowedGroups,
-        default_sub_user_group: defaultSubUserGroup.trim() || 'default',
+        default_sub_user_group: trimmedDefaultGroup,
         max_sub_users: parsedMaxSub,
         brand_name: brandName.trim(),
         logo_url: logoUrl.trim(),
@@ -252,6 +289,7 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
     },
     meta: { errorToast: false },
     onSuccess: () => {
+      setConfirmDowngradeOpen(false)
       toast.success(
         isEdit
           ? t('Agent updated successfully')
@@ -261,10 +299,19 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
       props.onOpenChange(false)
     },
     onError: (err) => {
-      setFormError(err instanceof Error ? err.message : null)
-      handleServerError(err, t('Failed to save agent'))
+      setConfirmDowngradeOpen(false)
+      setFormError(getServerErrorMessage(err, t('Failed to save agent')))
     },
   })
+
+  const handleSubmitClick = () => {
+    setFormError(null)
+    if (isStatusDowngrade) {
+      setConfirmDowngradeOpen(true)
+      return
+    }
+    saveMutation.mutate()
+  }
 
   let submitLabel = isEdit ? t('Save Changes') : t('Create Agent')
   if (saveMutation.isPending) {
@@ -272,6 +319,7 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
   }
 
   return (
+    <>
     <Dialog
       open={props.open}
       onOpenChange={props.onOpenChange}
@@ -298,7 +346,8 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
           </Button>
           <Button
             type='button'
-            onClick={() => saveMutation.mutate()}
+            variant={isStatusDowngrade ? 'destructive' : 'default'}
+            onClick={handleSubmitClick}
             disabled={saveMutation.isPending}
           >
             {submitLabel}
@@ -399,9 +448,15 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
         {isEdit && (
           <div className='space-y-1.5'>
             <Label>{t('Status')}</Label>
-            <Select value={status} onValueChange={(v) => v && setStatus(v)}>
+            <Select
+              value={status}
+              items={statusItems}
+              onValueChange={(v) => v && setStatus(v)}
+            >
               <SelectTrigger className='w-full'>
-                <SelectValue />
+                <SelectValue>
+                  {statusItems[status] ?? t('Active')}
+                </SelectValue>
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value={String(AGENT_STATUS.ACTIVE)}>
@@ -416,6 +471,26 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
               </SelectContent>
             </Select>
           </div>
+        )}
+
+        {isStatusDowngrade && (
+          <Alert variant='destructive' className='sm:col-span-2'>
+            <AlertTriangle className='size-4' aria-hidden='true' />
+            <AlertTitle>
+              {Number(status) === AGENT_STATUS.DISABLED
+                ? t('Disabling this agent takes effect immediately')
+                : t('Suspending this agent takes effect immediately')}
+            </AlertTitle>
+            <AlertDescription>
+              {Number(status) === AGENT_STATUS.DISABLED
+                ? t(
+                    'The agent subdomain will immediately return 404 and all active sessions for the agent and its customers will be revoked.'
+                  )
+                : t(
+                    'The agent subdomain will immediately return 404 and all API/write operations will be paused until reactivated.'
+                  )}
+            </AlertDescription>
+          </Alert>
         )}
 
         <div className='space-y-1.5 sm:col-span-2'>
@@ -464,7 +539,7 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
             id='agent-wholesale-ratio'
             type='number'
             step='0.01'
-            min='0.0001'
+            min='0.000001'
             max='100'
             value={defaultWholesaleRatio}
             onChange={(e) => setDefaultWholesaleRatio(e.target.value)}
@@ -502,7 +577,7 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
           <MultiSelect
             options={groupOptions}
             selected={allowedGroups}
-            onChange={setAllowedGroups}
+            onChange={handleAllowedGroupsChange}
             allowCreate
             placeholder={t('Select allowed groups...')}
           />
@@ -610,5 +685,35 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
         </div>
       </div>
     </Dialog>
+
+    <ConfirmDialog
+      open={confirmDowngradeOpen}
+      onOpenChange={setConfirmDowngradeOpen}
+      title={
+        Number(status) === AGENT_STATUS.DISABLED
+          ? t('Confirm Disable Agent')
+          : t('Confirm Suspend Agent')
+      }
+      desc={
+        Number(status) === AGENT_STATUS.DISABLED
+          ? t(
+              'Disabling "{{name}}" will immediately block subdomain access and revoke all active sessions for the agent and its customers. Continue?',
+              { name: props.agent?.name ?? '' }
+            )
+          : t(
+              'Suspending "{{name}}" will immediately take the agent subdomain offline and block customer API calls. Continue?',
+              { name: props.agent?.name ?? '' }
+            )
+      }
+      confirmText={
+        Number(status) === AGENT_STATUS.DISABLED
+          ? t('Disable Agent')
+          : t('Suspend Agent')
+      }
+      destructive
+      isLoading={saveMutation.isPending}
+      handleConfirm={() => saveMutation.mutate()}
+    />
+    </>
   )
 }

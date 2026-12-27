@@ -46,6 +46,7 @@ import { handleServerError } from '@/lib/handle-server-error'
 import { getAdminAgentReconcile, settleAdminAgentProfitNow } from '../api'
 import { ReconcilePanel } from '../components/reconcile-panel'
 import { AGENT_QUERY_KEYS, LEDGER_TYPE_META } from '../constants'
+import { formatAgentLedgerRemark } from '../lib/helpers'
 import type { AdminAgentSummary, AgentLedger } from '../types'
 
 interface AdminReconcileDrawerProps {
@@ -112,14 +113,17 @@ export function AdminReconcileDrawer(props: AdminReconcileDrawerProps) {
       {
         id: 'agent_balance',
         header: t('Agent Balance'),
-        cellClassName: 'text-xs tabular-nums',
+        cellClassName: 'text-xs tabular-nums whitespace-nowrap',
         cell: (row) =>
-          `${formatQuotaWithCurrency(row.agent_quota_before, { locale })} -> ${formatQuotaWithCurrency(row.agent_quota_after, { locale })}`,
+          row.type === 'sub_online_topup'
+            ? '-'
+            : `${formatQuotaWithCurrency(row.agent_quota_before, { locale })} -> ${formatQuotaWithCurrency(row.agent_quota_after, { locale })}`,
       },
       {
         id: 'remark',
         header: t('Remark'),
-        cell: (row) => row.remark || '-',
+        cellClassName: 'text-xs',
+        cell: (row) => formatAgentLedgerRemark(row.remark, t),
       },
       {
         id: 'created_at',

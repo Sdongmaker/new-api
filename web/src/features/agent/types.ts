@@ -234,6 +234,7 @@ export interface AgentLedger {
   idempotency_key: string
   agent_id: number
   sub_user_id: number
+  sub_username?: string
   type: string
   amount: number
   agent_quota_before: number
@@ -608,6 +609,7 @@ export interface AgentApplicationRow extends AgentApplication {
   reviewer_username: string
   approved_agent_code: string
   approved_subdomain_url: string
+  cooldown_until?: number
 }
 
 export interface AgentApplicationEligibility {
@@ -644,6 +646,7 @@ export interface AdminApproveAgentApplicationPayload {
   allowed_groups?: string[]
   default_sub_user_group?: string
   allow_self_register?: number
+  allow_sub_online_topup?: boolean
   enforce_api_host_isolation?: number
   register_welcome_quota?: number
   max_sub_users?: number

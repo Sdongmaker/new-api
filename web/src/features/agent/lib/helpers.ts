@@ -23,8 +23,13 @@ import {
   getServerErrorStatus,
 } from '@/lib/server-error-message'
 
-import { AGENT_STATUS } from '../constants'
-import type { AgentLedger, SelfAgentInfo } from '../types'
+import {
+  AGENT_STATUS,
+  AUDIT_ACTION_LABEL_KEYS,
+  AUDIT_ACTOR_ROLE_LABEL_KEYS,
+  AUDIT_TARGET_TYPE_LABEL_KEYS,
+} from '../constants'
+import type { AgentAuditLog, AgentLedger, SelfAgentInfo } from '../types'
 
 const SUBDOMAIN_PREFIX_REGEX = /^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/
 const DIGITS_ONLY_REGEX = /^\d+$/
@@ -322,4 +327,144 @@ export function downloadTextFile(
   link.click()
   document.body.removeChild(link)
   URL.revokeObjectURL(url)
+}
+
+type TranslateFn = (key: string, options?: Record<string, unknown>) => string
+
+const SUB_TOPUP_REMARK_RE = /^Sub-user online top-up \(([^)]+)\)$/i
+const AGENT_TOPUP_REMARK_RE = /^Agent online self top-up \(([^)]+)\)$/i
+const SETTLED_PROFITS_REMARK_RE = /^Settled (\d+) profit records$/i
+
+function localizeProviderLabel(provider: string, t: TranslateFn): string {
+  const normalized = provider.trim().toLowerCase()
+  switch (normalized) {
+    case 'epay':
+      return t('Epay')
+    case 'stripe':
+      return t('Stripe')
+    case 'waffo':
+      return t('Waffo')
+    case 'online':
+      return t('Online')
+    default:
+      return provider.trim()
+  }
+}
+
+export function formatAgentLedgerRemark(
+  remark: string | null | undefined,
+  t: TranslateFn
+): string {
+  const trimmed = (remark ?? '').trim()
+  if (!trimmed) return '-'
+  if (trimmed === 'Initial platform fund upon agent application approval') {
+    return t('Initial platform fund upon application approval')
+  }
+  if (trimmed === 'Initial wallet balance carried into agent account') {
+    return t('Initial balance carried into agent account')
+  }
+  if (trimmed === 'Self-registered on agent subdomain') {
+    return t('Self-registered on agent subdomain')
+  }
+  if (trimmed === 'Async task recalculation profit adjustment') {
+    return t('Async task recalculation profit adjustment')
+  }
+  const subMatch = SUB_TOPUP_REMARK_RE.exec(trimmed)
+  if (subMatch) {
+    return t('Customer online top-up ({{provider}})', {
+      provider: localizeProviderLabel(subMatch[1], t),
+    })
+  }
+  const agentMatch = AGENT_TOPUP_REMARK_RE.exec(trimmed)
+  if (agentMatch) {
+    return t('Agent online self-funding ({{provider}})', {
+      provider: localizeProviderLabel(agentMatch[1], t),
+    })
+  }
+  const settleMatch = SETTLED_PROFITS_REMARK_RE.exec(trimmed)
+  if (settleMatch) {
+    return t('Settled {{count}} profit records', {
+      count: Number(settleMatch[1]),
+    })
+  }
+  return trimmed
+}
+
+export function formatAuditActionLabel(action: string, t: TranslateFn): string {
+  const key = AUDIT_ACTION_LABEL_KEYS[action]
+  return key ? t(key) : action
+}
+
+export function formatAuditActorRole(role: string, t: TranslateFn): string {
+  const key = AUDIT_ACTOR_ROLE_LABEL_KEYS[role]
+  return key ? t(key) : role
+}
+
+function extractReadableTargetName(jsonText?: string): string | null {
+  if (!jsonText) return null
+  try {
+    const parsed = JSON.parse(jsonText) as Record<string, unknown>
+    if (!parsed || typeof parsed !== 'object') return null
+    for (const field of ['username', 'name', 'desired_name', 'code']) {
+      const val = parsed[field]
+      if (typeof val === 'string' && val.trim()) {
+        return val.trim()
+      }
+    }
+    const nestedAgent = parsed.agent as Record<string, unknown> | undefined
+    if (nestedAgent && typeof nestedAgent.name === 'string' && nestedAgent.name.trim()) {
+      return nestedAgent.name.trim()
+    }
+    const nestedApp = parsed.application as Record<string, unknown> | undefined
+    if (
+      nestedApp &&
+      typeof nestedApp.desired_name === 'string' &&
+      nestedApp.desired_name.trim()
+    ) {
+      return nestedApp.desired_name.trim()
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
+export function formatAuditTargetLabel(
+  row: Pick<AgentAuditLog, 'target_type' | 'target_id' | 'after_json' | 'before_json'>,
+  t: TranslateFn
+): string {
+  const typeKey = AUDIT_TARGET_TYPE_LABEL_KEYS[row.target_type]
+  const typeLabel = typeKey ? t(typeKey) : row.target_type
+  const idPart = row.target_id ? `#${row.target_id}` : ''
+  const readableName =
+    extractReadableTargetName(row.after_json) ??
+    extractReadableTargetName(row.before_json)
+  if (readableName && idPart) {
+    return `${typeLabel} · ${readableName} (${idPart})`
+  }
+  if (readableName) {
+    return `${typeLabel} · ${readableName}`
+  }
+  return idPart ? `${typeLabel} ${idPart}` : typeLabel
+}
+
+export function formatTemplateDisplayName(
+  name: string,
+  t: TranslateFn
+): string {
+  if (name === 'Default') {
+    return t('Default Template')
+  }
+  return name
+}
+
+export function formatTemplateDisplayDescription(
+  description: string | null | undefined,
+  t: TranslateFn
+): string {
+  const trimmed = (description ?? '').trim()
+  if (trimmed === 'Default retail pricing template') {
+    return t('Default retail pricing template')
+  }
+  return trimmed
 }

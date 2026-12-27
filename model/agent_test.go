@@ -279,7 +279,7 @@ func TestAgentCreationGuardsSubsetWhitelistAndDisableRevokesSessions(t *testing.
 	// P0-2: sub-user allowed models/groups must be subset of agent whitelist.
 	agent, agentUser, err := CreateAgentTx(CreateAgentParams{
 		Username: "subset_agent", Password: "StrongPass123!", Name: "Subset", SubdomainPrefix: "subset",
-		AllowedModels: []string{"gpt-4o-mini"}, AllowedGroups: []string{"cheap"},
+		AllowedModels: []string{"gpt-4o-mini"}, AllowedGroups: []string{"cheap"}, DefaultSubUserGroup: "cheap",
 	})
 	require.NoError(t, err)
 	_, _, _, err = CreateAgentSubUserTx(CreateAgentSubUserParams{

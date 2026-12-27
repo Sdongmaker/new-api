@@ -19,7 +19,10 @@ For commercial licensing, please contact support@quantumnous.com
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Check,
+  ChevronDown,
+  ChevronUp,
   Compass,
+  ExternalLink,
   Globe,
   LayoutTemplate,
   Palette,
@@ -47,6 +50,11 @@ import {
   CardTitle,
 } from '@/components/ui/card'
 import { Checkbox } from '@/components/ui/checkbox'
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from '@/components/ui/collapsible'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import {
@@ -77,7 +85,7 @@ import { AgentPortalPreviewCard } from '../components/agent-portal-preview-card'
 import { AgentSafeFooter } from '../components/agent-safe-footer'
 import { AgentSafeMarkdown } from '../components/agent-safe-markdown'
 import { AGENT_QUERY_KEYS } from '../constants'
-import { parseQuotaFromInput } from '../lib/helpers'
+import { formatTemplateDisplayName, parseQuotaFromInput } from '../lib/helpers'
 import {
   AGENT_PORTAL_OPTIONAL_SIDEBAR_MODULES,
   getContrastRatio,
@@ -148,6 +156,8 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
 
   const [draft, setDraft] = useState<SiteConfigFormDraft>({})
   const [resetDialogOpen, setResetDialogOpen] = useState(false)
+  const [advancedBrandOpen, setAdvancedBrandOpen] = useState(false)
+  const [advancedNavOpen, setAdvancedNavOpen] = useState(false)
 
   const configQuery = useQuery({
     queryKey: AGENT_QUERY_KEYS.siteConfig,
@@ -158,6 +168,64 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
     queryKey: AGENT_QUERY_KEYS.pricingTemplates,
     queryFn: listAgentPricingTemplates,
   })
+
+  const templateItems = useMemo<Record<string, string>>(() => {
+    const items: Record<string, string> = {
+      '0': t('None (Default Markup)'),
+    }
+    for (const tpl of templates) {
+      const displayName = formatTemplateDisplayName(tpl.name, t)
+      items[String(tpl.id)] = tpl.is_default
+        ? `${displayName} (${t('Default')})`
+        : displayName
+    }
+    return items
+  }, [t, templates])
+
+  const colorModeItems = useMemo<Record<string, string>>(
+    () => ({
+      system: t('System'),
+      light: t('Light'),
+      dark: t('Dark'),
+    }),
+    [t]
+  )
+
+  const radiusItems = useMemo<Record<string, string>>(() => {
+    const items: Record<string, string> = {}
+    for (const opt of RADIUS_OPTIONS) {
+      items[opt.value] =
+        opt.value === 'default' ? t('System default') : opt.labelKey
+    }
+    return items
+  }, [t])
+
+  const homeModeItems = useMemo<Record<string, string>>(
+    () => ({
+      default_branded: t('Default Branded Landing Page'),
+      structured: t('Structured Agent Portal Home'),
+      redirect_login: t('Redirect Visitors Directly to Sign-In'),
+    }),
+    [t]
+  )
+
+  const sidebarPresetItems = useMemo<Record<string, string>>(
+    () => ({
+      standard: t('Standard'),
+      image_focus: t('Image Distribution Focus'),
+      minimal: t('Minimal API Only'),
+    }),
+    [t]
+  )
+
+  const scenarioItems = useMemo<Record<string, string>>(
+    () => ({
+      general: t('General'),
+      image: t('Image Generation'),
+      chat: t('Chat'),
+    }),
+    [t]
+  )
 
   const cfgData = configQuery.data
   const basePortalConfig = useMemo(
@@ -274,11 +342,25 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
     meta: { errorToast: false },
     onSuccess: () => {
       setDraft({})
-      toast.success(t('Domain and portal branding settings saved'))
+      const siteUrl = configQuery.data?.subdomain_url
+      toast.success(
+        t('Domain and portal branding settings saved'),
+        siteUrl
+          ? {
+              action: {
+                label: t('Open My Site'),
+                onClick: () =>
+                  window.open(siteUrl, '_blank', 'noopener,noreferrer'),
+              },
+            }
+          : undefined
+      )
       void queryClient.invalidateQueries({
         queryKey: AGENT_QUERY_KEYS.siteConfig,
       })
       void queryClient.invalidateQueries({ queryKey: STATUS_QUERY_KEY })
+      void queryClient.invalidateQueries({ queryKey: ['notice'] })
+      void queryClient.invalidateQueries({ queryKey: ['about-content'] })
     },
     onError: (err) => {
       handleServerError(err, t('Failed to save site configuration'))
@@ -300,6 +382,8 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
         queryKey: AGENT_QUERY_KEYS.siteConfig,
       })
       void queryClient.invalidateQueries({ queryKey: STATUS_QUERY_KEY })
+      void queryClient.invalidateQueries({ queryKey: ['notice'] })
+      void queryClient.invalidateQueries({ queryKey: ['about-content'] })
     },
     onError: (err) => {
       handleServerError(err, t('Failed to reset portal appearance'))
@@ -353,18 +437,34 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
               )}
             </CardDescription>
           </CardHeader>
-          <CardContent className='flex items-center justify-between gap-2'>
+          <CardContent className='flex flex-wrap items-center justify-between gap-2'>
             <code className='bg-muted rounded px-2 py-1 text-sm break-all'>
               {cfg.subdomain_url}
             </code>
-            <CopyButton
-              value={cfg.subdomain_url}
-              variant='outline'
-              size='sm'
-              tooltip={t('Copy portal URL')}
-            >
-              <span className='ml-1'>{t('Copy')}</span>
-            </CopyButton>
+            <div className='flex shrink-0 items-center gap-1.5'>
+              <CopyButton
+                value={cfg.subdomain_url}
+                variant='outline'
+                size='sm'
+                tooltip={t('Copy portal URL')}
+              >
+                <span className='ml-1'>{t('Copy')}</span>
+              </CopyButton>
+              <Button
+                variant='outline'
+                size='sm'
+                render={
+                  <a
+                    href={cfg.subdomain_url}
+                    target='_blank'
+                    rel='noopener noreferrer'
+                  />
+                }
+              >
+                <ExternalLink className='size-3.5' aria-hidden='true' />
+                {t('Open My Site')}
+              </Button>
+            </div>
           </CardContent>
         </Card>
 
@@ -395,7 +495,7 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
       </div>
 
       {/* Sticky action bar */}
-      <div className='bg-background/95 border-border sticky top-2 z-10 flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-2.5 backdrop-blur-xs'>
+      <div className='bg-background/95 border-border sticky top-0 z-20 flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-2.5 shadow-xs backdrop-blur-xs'>
         <div className='flex items-center gap-2'>
           <span className='text-sm font-medium'>
             {t('Portal Branding & Appearance')}
@@ -444,279 +544,322 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
                 )}
               </CardDescription>
             </CardHeader>
-            <CardContent className='grid gap-4 sm:grid-cols-2'>
-              <div className='space-y-1.5'>
-                <Label htmlFor='site-brand-name'>{t('Brand Name')}</Label>
-                <Input
-                  id='site-brand-name'
-                  disabled={props.readOnly}
-                  value={brandName}
-                  onChange={(e) =>
-                    setDraft((prev) => ({ ...prev, brandName: e.target.value }))
-                  }
-                  placeholder={t('Shown as site title on your subdomain')}
-                />
-              </div>
-
-              <div className='space-y-1.5'>
-                <Label htmlFor='site-title-suffix'>
-                  {t('Site Title Suffix')}
-                </Label>
-                <Input
-                  id='site-title-suffix'
-                  maxLength={60}
-                  disabled={props.readOnly}
-                  value={portalConfig.branding.site_title_suffix}
-                  onChange={(e) =>
-                    updatePortal((prev) => ({
-                      ...prev,
-                      branding: {
-                        ...prev.branding,
-                        site_title_suffix: e.target.value,
-                      },
-                    }))
-                  }
-                  placeholder={t('e.g. AI Creative Studio')}
-                />
-              </div>
-
-              <div className='space-y-1.5'>
-                <Label htmlFor='site-logo-url'>{t('Logo URL (HTTPS)')}</Label>
-                <Input
-                  id='site-logo-url'
-                  disabled={props.readOnly}
-                  value={logoUrl}
-                  onChange={(e) =>
-                    setDraft((prev) => ({ ...prev, logoUrl: e.target.value }))
-                  }
-                  placeholder='https://example.com/logo.png'
-                />
-                {logoUrl.trim() && !validateHttpsPortalUrl(logoUrl) && (
-                  <p className='text-destructive text-xs'>
-                    {t('Logo URL must be a valid HTTPS URL')}
-                  </p>
-                )}
-              </div>
-
-              <div className='space-y-1.5'>
-                <Label htmlFor='site-favicon-url'>
-                  {t('Favicon URL (HTTPS)')}
-                </Label>
-                <Input
-                  id='site-favicon-url'
-                  disabled={props.readOnly}
-                  value={portalConfig.branding.favicon_url}
-                  onChange={(e) =>
-                    updatePortal((prev) => ({
-                      ...prev,
-                      branding: {
-                        ...prev.branding,
-                        favicon_url: e.target.value,
-                      },
-                    }))
-                  }
-                  placeholder='https://example.com/favicon.png'
-                />
-                {portalConfig.branding.favicon_url.trim() &&
-                  !validateHttpsPortalUrl(
-                    portalConfig.branding.favicon_url
-                  ) && (
-                    <p className='text-destructive text-xs'>
-                      {t('Favicon URL must be a valid HTTPS URL')}
-                    </p>
-                  )}
-              </div>
-
-              <div className='space-y-1.5'>
-                <Label htmlFor='site-docs-url'>
-                  {t('Documentation URL (HTTPS)')}
-                </Label>
-                <Input
-                  id='site-docs-url'
-                  disabled={props.readOnly}
-                  value={portalConfig.branding.docs_url}
-                  onChange={(e) =>
-                    updatePortal((prev) => ({
-                      ...prev,
-                      branding: {
-                        ...prev.branding,
-                        docs_url: e.target.value,
-                      },
-                    }))
-                  }
-                  placeholder='https://docs.example.com'
-                />
-                {portalConfig.branding.docs_url.trim() &&
-                  !validateHttpsPortalUrl(portalConfig.branding.docs_url) && (
-                    <p className='text-destructive text-xs'>
-                      {t('Documentation URL must be a valid HTTPS URL')}
-                    </p>
-                  )}
-                <p className='text-muted-foreground text-xs'>
-                  {t(
-                    'Leave empty to hide the Docs button on your subdomain.'
-                  )}
-                </p>
-              </div>
-
-              <div className='space-y-1.5'>
-                <Label htmlFor='site-contact-info'>{t('Contact Info')}</Label>
-                <Input
-                  id='site-contact-info'
-                  disabled={props.readOnly}
-                  value={contactInfo}
-                  onChange={(e) =>
-                    setDraft((prev) => ({
-                      ...prev,
-                      contactInfo: e.target.value,
-                    }))
-                  }
-                  placeholder={t(
-                    'WeChat / Telegram / Email shown on customer wallet page for top-ups'
-                  )}
-                />
-              </div>
-
-              <div className='space-y-1.5 sm:col-span-2'>
-                <Label htmlFor='site-footer-html'>{t('Footer HTML')}</Label>
-                <Textarea
-                  id='site-footer-html'
-                  rows={3}
-                  disabled={props.readOnly}
-                  value={footerHtml}
-                  onChange={(e) =>
-                    setDraft((prev) => ({
-                      ...prev,
-                      footerHtml: e.target.value,
-                    }))
-                  }
-                  placeholder={t(
-                    'Plain text or safe links (e.g. <a href="https://example.com">Support</a>)'
-                  )}
-                />
-                <p className='text-muted-foreground text-xs'>
-                  {t(
-                    'Strictly sanitized on both backend and frontend. Only plain text, basic emphasis, and https/mailto links are permitted; scripts, styles, and iframes are stripped.'
-                  )}
-                </p>
-                {footerHtml.trim() && (
-                  <div className='bg-muted/30 rounded-md border p-3'>
-                    <div className='text-muted-foreground mb-1 text-[11px] font-medium uppercase'>
-                      {t('Sanitized Preview')}
-                    </div>
-                    <AgentSafeFooter html={footerHtml} />
-                  </div>
-                )}
-              </div>
-
-              <div className='flex items-center justify-between rounded-lg border px-3 py-2.5'>
-                <div>
-                  <Label htmlFor='site-self-register'>
-                    {t('Allow Self-Registration')}
-                  </Label>
-                  <p className='text-muted-foreground text-xs'>
-                    {t(
-                      'Customers signing up on your subdomain are automatically bound to you.'
-                    )}
-                  </p>
-                </div>
-                <Switch
-                  id='site-self-register'
-                  disabled={props.readOnly}
-                  checked={allowSelfRegister}
-                  onCheckedChange={(checked) =>
-                    setDraft((prev) => ({
-                      ...prev,
-                      allowSelfRegister: checked,
-                    }))
-                  }
-                />
-              </div>
-
-              <div className='flex items-center justify-between rounded-lg border px-3 py-2.5'>
-                <div>
-                  <Label htmlFor='site-host-isolation'>
-                    {t('Enforce API Host Isolation')}
-                  </Label>
-                  <p className='text-muted-foreground text-xs'>
-                    {t(
-                      'Reject customer API key calls sent to the primary platform domain.'
-                    )}
-                  </p>
-                </div>
-                <Switch
-                  id='site-host-isolation'
-                  disabled={props.readOnly}
-                  checked={enforceApiHostIsolation}
-                  onCheckedChange={(checked) =>
-                    setDraft((prev) => ({
-                      ...prev,
-                      enforceApiHostIsolation: checked,
-                    }))
-                  }
-                />
-              </div>
-
-              <div className='space-y-1.5'>
-                <Label>{t('Default Registration Template')}</Label>
-                <Select
-                  disabled={props.readOnly}
-                  value={defaultTemplateId}
-                  onValueChange={(v) => {
-                    if (v) {
-                      setDraft((prev) => ({ ...prev, defaultTemplateId: v }))
+            <CardContent className='space-y-4'>
+              <div className='grid gap-4 sm:grid-cols-2'>
+                <div className='space-y-1.5'>
+                  <Label htmlFor='site-brand-name'>{t('Brand Name')}</Label>
+                  <Input
+                    id='site-brand-name'
+                    disabled={props.readOnly}
+                    value={brandName}
+                    onChange={(e) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        brandName: e.target.value,
+                      }))
                     }
-                  }}
-                >
-                  <SelectTrigger className='w-full'>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value='0'>
-                      {t('None (Default Markup)')}
-                    </SelectItem>
-                    {templates.map((tpl) => (
-                      <SelectItem key={tpl.id} value={String(tpl.id)}>
-                        {tpl.name}
-                        {tpl.is_default ? ` (${t('Default')})` : ''}
+                    placeholder={t('Shown as site title on your subdomain')}
+                  />
+                </div>
+
+                <div className='space-y-1.5'>
+                  <Label htmlFor='site-contact-info'>{t('Contact Info')}</Label>
+                  <Input
+                    id='site-contact-info'
+                    disabled={props.readOnly}
+                    value={contactInfo}
+                    onChange={(e) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        contactInfo: e.target.value,
+                      }))
+                    }
+                    placeholder={t(
+                      'WeChat / Telegram / Email shown on customer wallet page for top-ups'
+                    )}
+                  />
+                </div>
+
+                <div className='space-y-1.5 sm:col-span-2'>
+                  <Label htmlFor='site-logo-url'>{t('Logo URL (HTTPS)')}</Label>
+                  <Input
+                    id='site-logo-url'
+                    disabled={props.readOnly}
+                    value={logoUrl}
+                    onChange={(e) =>
+                      setDraft((prev) => ({ ...prev, logoUrl: e.target.value }))
+                    }
+                    placeholder='https://example.com/logo.png'
+                  />
+                  {logoUrl.trim() && !validateHttpsPortalUrl(logoUrl) && (
+                    <p className='text-destructive text-xs'>
+                      {t('Logo URL must be a valid HTTPS URL')}
+                    </p>
+                  )}
+                </div>
+
+                <div className='flex items-center justify-between rounded-lg border px-3 py-2.5 sm:col-span-2'>
+                  <div>
+                    <Label htmlFor='site-self-register'>
+                      {t('Allow Self-Registration')}
+                    </Label>
+                    <p className='text-muted-foreground text-xs'>
+                      {t(
+                        'Customers signing up on your subdomain are automatically bound to you.'
+                      )}
+                    </p>
+                  </div>
+                  <Switch
+                    id='site-self-register'
+                    disabled={props.readOnly}
+                    checked={allowSelfRegister}
+                    onCheckedChange={(checked) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        allowSelfRegister: checked,
+                      }))
+                    }
+                  />
+                </div>
+
+                <div className='space-y-1.5'>
+                  <Label>{t('Default Registration Template')}</Label>
+                  <Select
+                    disabled={props.readOnly}
+                    value={defaultTemplateId}
+                    items={templateItems}
+                    onValueChange={(v) => {
+                      if (v) {
+                        setDraft((prev) => ({ ...prev, defaultTemplateId: v }))
+                      }
+                    }}
+                  >
+                    <SelectTrigger className='w-full'>
+                      <SelectValue>
+                        {templateItems[defaultTemplateId] ??
+                          t('None (Default Markup)')}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value='0'>
+                        {t('None (Default Markup)')}
                       </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                      {templates.map((tpl) => {
+                        const displayName = formatTemplateDisplayName(
+                          tpl.name,
+                          t
+                        )
+                        return (
+                          <SelectItem key={tpl.id} value={String(tpl.id)}>
+                            {displayName}
+                            {tpl.is_default ? ` (${t('Default')})` : ''}
+                          </SelectItem>
+                        )
+                      })}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className='space-y-1.5'>
+                  <Label htmlFor='site-welcome-quota'>
+                    {t('Registration Welcome Bonus (USD)')}
+                  </Label>
+                  <Input
+                    id='site-welcome-quota'
+                    type='number'
+                    min='0'
+                    step='0.01'
+                    disabled={props.readOnly}
+                    value={welcomeQuotaUsd}
+                    onChange={(e) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        welcomeQuotaUsd: e.target.value,
+                      }))
+                    }
+                  />
+                  {parsedWelcomeQuota < 0 ? (
+                    <p className='text-destructive text-xs'>
+                      {t('Welcome quota must be non-negative')}
+                    </p>
+                  ) : (
+                    <p className='text-muted-foreground text-xs tabular-nums'>
+                      {t(
+                        'Immediately transferred from your wallet when a customer self-registers'
+                      )}
+                      : {formatQuotaWithCurrency(parsedWelcomeQuota, { locale })}{' '}
+                      ({formatNumber(parsedWelcomeQuota, locale)} {t('Quota')})
+                    </p>
+                  )}
+                </div>
               </div>
 
-              <div className='space-y-1.5'>
-                <Label htmlFor='site-welcome-quota'>
-                  {t('Registration Welcome Bonus (USD)')}
-                </Label>
-                <Input
-                  id='site-welcome-quota'
-                  type='number'
-                  min='0'
-                  step='0.01'
-                  disabled={props.readOnly}
-                  value={welcomeQuotaUsd}
-                  onChange={(e) =>
-                    setDraft((prev) => ({
-                      ...prev,
-                      welcomeQuotaUsd: e.target.value,
-                    }))
+              <Collapsible
+                open={advancedBrandOpen}
+                onOpenChange={setAdvancedBrandOpen}
+              >
+                <CollapsibleTrigger
+                  render={
+                    <Button
+                      type='button'
+                      variant='outline'
+                      size='sm'
+                      className='w-full justify-between'
+                    />
                   }
-                />
-                {parsedWelcomeQuota < 0 ? (
-                  <p className='text-destructive text-xs'>
-                    {t('Welcome quota must be non-negative')}
-                  </p>
-                ) : (
-                  <p className='text-muted-foreground text-xs tabular-nums'>
-                    {t(
-                      'Deducted atomically from your wallet on self-registration'
+                >
+                  <span>
+                    {t('Advanced Brand & Technical Settings')}
+                  </span>
+                  {advancedBrandOpen ? (
+                    <ChevronUp className='size-4' aria-hidden='true' />
+                  ) : (
+                    <ChevronDown className='size-4' aria-hidden='true' />
+                  )}
+                </CollapsibleTrigger>
+                <CollapsibleContent className='mt-3 grid gap-4 rounded-lg border p-3 sm:grid-cols-2'>
+                  <div className='space-y-1.5'>
+                    <Label htmlFor='site-title-suffix'>
+                      {t('Site Title Suffix')}
+                    </Label>
+                    <Input
+                      id='site-title-suffix'
+                      maxLength={60}
+                      disabled={props.readOnly}
+                      value={portalConfig.branding.site_title_suffix}
+                      onChange={(e) =>
+                        updatePortal((prev) => ({
+                          ...prev,
+                          branding: {
+                            ...prev.branding,
+                            site_title_suffix: e.target.value,
+                          },
+                        }))
+                      }
+                      placeholder={t('e.g. AI Creative Studio')}
+                    />
+                  </div>
+
+                  <div className='space-y-1.5'>
+                    <Label htmlFor='site-favicon-url'>
+                      {t('Favicon URL (HTTPS)')}
+                    </Label>
+                    <Input
+                      id='site-favicon-url'
+                      disabled={props.readOnly}
+                      value={portalConfig.branding.favicon_url}
+                      onChange={(e) =>
+                        updatePortal((prev) => ({
+                          ...prev,
+                          branding: {
+                            ...prev.branding,
+                            favicon_url: e.target.value,
+                          },
+                        }))
+                      }
+                      placeholder='https://example.com/favicon.png'
+                    />
+                    {portalConfig.branding.favicon_url.trim() &&
+                      !validateHttpsPortalUrl(
+                        portalConfig.branding.favicon_url
+                      ) && (
+                        <p className='text-destructive text-xs'>
+                          {t('Favicon URL must be a valid HTTPS URL')}
+                        </p>
+                      )}
+                  </div>
+
+                  <div className='space-y-1.5 sm:col-span-2'>
+                    <Label htmlFor='site-docs-url'>
+                      {t('Documentation URL (HTTPS)')}
+                    </Label>
+                    <Input
+                      id='site-docs-url'
+                      disabled={props.readOnly}
+                      value={portalConfig.branding.docs_url}
+                      onChange={(e) =>
+                        updatePortal((prev) => ({
+                          ...prev,
+                          branding: {
+                            ...prev.branding,
+                            docs_url: e.target.value,
+                          },
+                        }))
+                      }
+                      placeholder='https://docs.example.com'
+                    />
+                    {portalConfig.branding.docs_url.trim() &&
+                      !validateHttpsPortalUrl(
+                        portalConfig.branding.docs_url
+                      ) && (
+                        <p className='text-destructive text-xs'>
+                          {t('Documentation URL must be a valid HTTPS URL')}
+                        </p>
+                      )}
+                    <p className='text-muted-foreground text-xs'>
+                      {t(
+                        'Leave empty to hide the Docs button on your subdomain.'
+                      )}
+                    </p>
+                  </div>
+
+                  <div className='space-y-1.5 sm:col-span-2'>
+                    <Label htmlFor='site-footer-html'>{t('Footer HTML')}</Label>
+                    <Textarea
+                      id='site-footer-html'
+                      rows={3}
+                      disabled={props.readOnly}
+                      value={footerHtml}
+                      onChange={(e) =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          footerHtml: e.target.value,
+                        }))
+                      }
+                      placeholder={t(
+                        'Plain text or safe links (e.g. <a href="https://example.com">Support</a>)'
+                      )}
+                    />
+                    <p className='text-muted-foreground text-xs'>
+                      {t(
+                        'Only plain text, basic emphasis, and https/mailto links are permitted; scripts and embeds are removed automatically.'
+                      )}
+                    </p>
+                    {footerHtml.trim() && (
+                      <div className='bg-muted/30 rounded-md border p-3'>
+                        <div className='text-muted-foreground mb-1 text-[11px] font-medium uppercase'>
+                          {t('Sanitized Preview')}
+                        </div>
+                        <AgentSafeFooter html={footerHtml} />
+                      </div>
                     )}
-                    : {formatQuotaWithCurrency(parsedWelcomeQuota, { locale })}{' '}
-                    ({formatNumber(parsedWelcomeQuota, locale)} {t('Quota')})
-                  </p>
-                )}
-              </div>
+                  </div>
+
+                  <div className='flex items-center justify-between rounded-lg border px-3 py-2.5 sm:col-span-2'>
+                    <div>
+                      <Label htmlFor='site-host-isolation'>
+                        {t('Enforce API Host Isolation')}
+                      </Label>
+                      <p className='text-muted-foreground text-xs'>
+                        {t(
+                          'Reject customer API key calls sent to the primary platform domain.'
+                        )}
+                      </p>
+                    </div>
+                    <Switch
+                      id='site-host-isolation'
+                      disabled={props.readOnly}
+                      checked={enforceApiHostIsolation}
+                      onCheckedChange={(checked) =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          enforceApiHostIsolation: checked,
+                        }))
+                      }
+                    />
+                  </div>
+                </CollapsibleContent>
+              </Collapsible>
             </CardContent>
           </Card>
 
@@ -872,6 +1015,7 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
                   <Select
                     disabled={props.readOnly}
                     value={portalConfig.theme.default_color_mode}
+                    items={colorModeItems}
                     onValueChange={(v) => {
                       if (!v) return
                       updatePortal((prev) => ({
@@ -884,7 +1028,10 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
                     }}
                   >
                     <SelectTrigger className='w-full'>
-                      <SelectValue />
+                      <SelectValue>
+                        {colorModeItems[portalConfig.theme.default_color_mode] ??
+                          t('System')}
+                      </SelectValue>
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value='system'>{t('System')}</SelectItem>
@@ -899,6 +1046,7 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
                   <Select
                     disabled={props.readOnly}
                     value={portalConfig.theme.radius}
+                    items={radiusItems}
                     onValueChange={(v) => {
                       if (!v) return
                       updatePortal((prev) => ({
@@ -908,7 +1056,10 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
                     }}
                   >
                     <SelectTrigger className='w-full'>
-                      <SelectValue />
+                      <SelectValue>
+                        {radiusItems[portalConfig.theme.radius] ??
+                          t('System default')}
+                      </SelectValue>
                     </SelectTrigger>
                     <SelectContent>
                       {RADIUS_OPTIONS.map((opt) => (
@@ -945,6 +1096,7 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
                   <Select
                     disabled={props.readOnly}
                     value={portalConfig.content.home_mode}
+                    items={homeModeItems}
                     onValueChange={(v) => {
                       if (!v) return
                       updatePortal((prev) => ({
@@ -957,7 +1109,10 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
                     }}
                   >
                     <SelectTrigger className='w-full'>
-                      <SelectValue />
+                      <SelectValue>
+                        {homeModeItems[portalConfig.content.home_mode] ??
+                          t('Default Branded Landing Page')}
+                      </SelectValue>
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value='default_branded'>
@@ -1300,20 +1455,41 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
             </CardContent>
           </Card>
 
-          {/* Group 4: Navigation & API Guide Preferences */}
+          {/* Group 4: Navigation & API Guide Preferences (Collapsible advanced section) */}
           <Card>
-            <CardHeader>
-              <CardTitle className='flex items-center gap-2 text-base'>
-                <Compass className='size-4' aria-hidden='true' />
-                {t('Navigation & API Guide')}
-              </CardTitle>
-              <CardDescription>
-                {t(
-                  'Tailor top navigation, sidebar presets, and quick-start examples for your customers.'
-                )}
-              </CardDescription>
-            </CardHeader>
-            <CardContent className='space-y-5'>
+            <Collapsible
+              open={advancedNavOpen}
+              onOpenChange={setAdvancedNavOpen}
+            >
+              <CardHeader className='flex flex-row items-center justify-between gap-2'>
+                <div>
+                  <CardTitle className='flex items-center gap-2 text-base'>
+                    <Compass className='size-4' aria-hidden='true' />
+                    {t('Navigation & API Guide')}
+                  </CardTitle>
+                  <CardDescription>
+                    {t(
+                      'Tailor top navigation, sidebar presets, and quick-start examples for your customers.'
+                    )}
+                  </CardDescription>
+                </div>
+                <CollapsibleTrigger
+                  render={
+                    <Button type='button' size='sm' variant='outline' />
+                  }
+                >
+                  <span>
+                    {advancedNavOpen ? t('Collapse') : t('Configure')}
+                  </span>
+                  {advancedNavOpen ? (
+                    <ChevronUp className='size-3.5' aria-hidden='true' />
+                  ) : (
+                    <ChevronDown className='size-3.5' aria-hidden='true' />
+                  )}
+                </CollapsibleTrigger>
+              </CardHeader>
+              <CollapsibleContent>
+                <CardContent className='space-y-5'>
               {/* Header nav switches */}
               <div className='space-y-2'>
                 <Label>{t('Top Navigation Links')}</Label>
@@ -1390,6 +1566,7 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
                   <Select
                     disabled={props.readOnly}
                     value={portalConfig.navigation.sidebar_preset}
+                    items={sidebarPresetItems}
                     onValueChange={(v) => {
                       if (!v) return
                       updatePortal((prev) => ({
@@ -1402,7 +1579,11 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
                     }}
                   >
                     <SelectTrigger className='w-full'>
-                      <SelectValue />
+                      <SelectValue>
+                        {sidebarPresetItems[
+                          portalConfig.navigation.sidebar_preset
+                        ] ?? t('Standard')}
+                      </SelectValue>
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value='standard'>{t('Standard')}</SelectItem>
@@ -1421,6 +1602,7 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
                   <Select
                     disabled={props.readOnly}
                     value={portalConfig.api_guide.preferred_scenario}
+                    items={scenarioItems}
                     onValueChange={(v) => {
                       if (!v) return
                       updatePortal((prev) => ({
@@ -1433,7 +1615,11 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
                     }}
                   >
                     <SelectTrigger className='w-full'>
-                      <SelectValue />
+                      <SelectValue>
+                        {scenarioItems[
+                          portalConfig.api_guide.preferred_scenario
+                        ] ?? t('General')}
+                      </SelectValue>
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value='general'>{t('General')}</SelectItem>
@@ -1570,6 +1756,8 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
                 </div>
               </div>
             </CardContent>
+              </CollapsibleContent>
+            </Collapsible>
           </Card>
         </div>
 

@@ -21,6 +21,7 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { CopyButton } from '@/components/copy-button'
 import { Dialog } from '@/components/dialog'
 import { Button } from '@/components/ui/button'
@@ -71,6 +72,7 @@ function AgentFundDialogContent(props: {
   const [unit, setUnit] = useState<'usd' | 'quota'>('usd')
   const [amountInput, setAmountInput] = useState('')
   const [remark, setRemark] = useState('')
+  const [confirmDeductOpen, setConfirmDeductOpen] = useState(false)
   // Reuse the same key across retries of identical parameters, and rotate it
   // immediately whenever the user changes financial intent (action/amount/unit).
   const [idempotencyKey, setIdempotencyKey] = useState(() =>
@@ -106,6 +108,7 @@ function AgentFundDialogContent(props: {
     },
     meta: { errorToast: false },
     onSuccess: (res, vars) => {
+      setConfirmDeductOpen(false)
       if (res.replayed) {
         toast.info(
           t('Request already processed (idempotency replay confirmed)')
@@ -121,9 +124,27 @@ function AgentFundDialogContent(props: {
       props.onOpenChange(false)
     },
     onError: (err) => {
+      setConfirmDeductOpen(false)
       handleServerError(err, t('Failed to process wallet adjustment'))
     },
   })
+
+  const executeFundOrDeduct = () => {
+    fundMutation.mutate({
+      action,
+      amount: parsedQuota ?? 0,
+      idempotencyKey,
+      remark,
+    })
+  }
+
+  const handleSubmit = () => {
+    if (action === 'deduct') {
+      setConfirmDeductOpen(true)
+      return
+    }
+    executeFundOrDeduct()
+  }
 
   let confirmLabel =
     action === 'fund' ? t('Confirm Fund') : t('Confirm Deduct')
@@ -132,6 +153,7 @@ function AgentFundDialogContent(props: {
   }
 
   return (
+    <>
     <Dialog
       open={props.open}
       onOpenChange={props.onOpenChange}
@@ -152,14 +174,7 @@ function AgentFundDialogContent(props: {
           <Button
             type='button'
             variant={action === 'deduct' ? 'destructive' : 'default'}
-            onClick={() =>
-              fundMutation.mutate({
-                action,
-                amount: parsedQuota ?? 0,
-                idempotencyKey,
-                remark,
-              })
-            }
+            onClick={handleSubmit}
             disabled={
               fundMutation.isPending ||
               parsedQuota === null ||
@@ -296,5 +311,27 @@ function AgentFundDialogContent(props: {
         <CopyButton value={idempotencyKey} size='sm' tooltip={t('Copy')} />
       </div>
     </Dialog>
+
+    <ConfirmDialog
+      open={confirmDeductOpen}
+      onOpenChange={setConfirmDeductOpen}
+      title={t('Confirm Platform Deduction')}
+      desc={t(
+        'Deduct {{amount}} from agent "{{name}}" ({{code}})? This immediately reduces the agent prepaid wallet balance.',
+        {
+          amount:
+            parsedQuota !== null
+              ? formatQuotaWithCurrency(parsedQuota, { locale })
+              : '',
+          name: props.agent.name,
+          code: props.agent.code,
+        }
+      )}
+      confirmText={t('Confirm Deduct')}
+      destructive
+      isLoading={fundMutation.isPending}
+      handleConfirm={executeFundOrDeduct}
+    />
+    </>
   )
 }

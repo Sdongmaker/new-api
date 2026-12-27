@@ -10,10 +10,15 @@ import (
 )
 
 const agentUnavailableHTML = `<!doctype html>
-<html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>404 - Site Unavailable</title></head>
-<body style="font-family:system-ui,-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;background:#f8fafc;color:#0f172a">
-<div style="text-align:center;max-width:420px;padding:24px"><h1 style="margin:0 0 8px;font-size:24px">404</h1><p style="margin:0;color:#475569">This agent site is unavailable or has been disabled.</p></div>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>404 - 站点暂不可用 / Site Unavailable</title></head>
+<body style="font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'PingFang SC','Microsoft YaHei',sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;background:#f8fafc;color:#0f172a">
+<div style="text-align:center;max-width:460px;padding:32px 24px">
+<h1 style="margin:0 0 8px;font-size:32px;font-weight:700;letter-spacing:-0.02em">404</h1>
+<p style="margin:0 0 16px;font-size:16px;font-weight:600;color:#1e293b">站点暂不可用 · Site Unavailable</p>
+<p style="margin:0 0 10px;font-size:14px;line-height:1.6;color:#475569">该站点暂不可用或网址有误，请检查链接拼写或联系向您提供链接的服务方确认。</p>
+<p style="margin:0;font-size:13px;line-height:1.6;color:#64748b">This site is currently unavailable or does not exist. Please check the URL or contact your service provider.</p>
+</div>
 </body>
 </html>`
 

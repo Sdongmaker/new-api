@@ -47,7 +47,11 @@ import { formatNumber, formatTimestampToDate } from '@/lib/format'
 import { listAgentLedger } from '../api'
 import { ServerPagination } from '../components/server-pagination'
 import { AGENT_QUERY_KEYS, LEDGER_TYPE_META } from '../constants'
-import { buildLedgerCsv, downloadTextFile } from '../lib/helpers'
+import {
+  buildLedgerCsv,
+  downloadTextFile,
+  formatAgentLedgerRemark,
+} from '../lib/helpers'
 import type { AgentLedger } from '../types'
 
 function parseDateToUnix(value: string, endOfDay: boolean): number | undefined {
@@ -68,6 +72,14 @@ export function AgentLedgerTab() {
   const debouncedSubUserId = useDebounce(subUserIdInput, 300)
   const [startDate, setStartDate] = useState('')
   const [endDate, setEndDate] = useState('')
+
+  const typeFilterItems = useMemo<Record<string, string>>(() => {
+    const items: Record<string, string> = { all: t('All Ledger Types') }
+    for (const [key, meta] of Object.entries(LEDGER_TYPE_META)) {
+      items[key] = t(meta.labelKey)
+    }
+    return items
+  }, [t])
 
   const parsedSubUserId = Number(debouncedSubUserId)
   const queryParams = {
@@ -125,9 +137,22 @@ export function AgentLedgerTab() {
       },
       {
         id: 'sub_user',
-        header: t('Customer ID'),
-        cellClassName: 'font-mono text-xs',
-        cell: (row) => (row.sub_user_id > 0 ? `#${row.sub_user_id}` : '-'),
+        header: t('Customer'),
+        cellClassName: 'text-xs',
+        cell: (row) => {
+          if (row.sub_user_id <= 0) return '-'
+          if (row.sub_username) {
+            return (
+              <span>
+                <span className='font-medium'>{row.sub_username}</span>{' '}
+                <span className='text-muted-foreground font-mono'>
+                  (#{row.sub_user_id})
+                </span>
+              </span>
+            )
+          }
+          return <span className='font-mono'>#{row.sub_user_id}</span>
+        },
       },
       {
         id: 'amount',
@@ -165,7 +190,7 @@ export function AgentLedgerTab() {
       },
       {
         id: 'idempotency_key',
-        header: t('Idempotency Key'),
+        header: t('Reference No.'),
         cell: (row) => (
           <div className='flex items-center gap-1'>
             <code className='max-w-36 truncate font-mono text-xs'>
@@ -183,7 +208,7 @@ export function AgentLedgerTab() {
         id: 'remark',
         header: t('Remark'),
         cellClassName: 'text-xs',
-        cell: (row) => row.remark || '-',
+        cell: (row) => formatAgentLedgerRemark(row.remark, t),
       },
     ],
     [locale, t]
@@ -195,6 +220,7 @@ export function AgentLedgerTab() {
         <div className='flex flex-wrap items-center gap-2'>
           <Select
             value={typeFilter}
+            items={typeFilterItems}
             onValueChange={(v) => {
               if (!v) return
               setTypeFilter(v)
@@ -202,7 +228,9 @@ export function AgentLedgerTab() {
             }}
           >
             <SelectTrigger className='w-48'>
-              <SelectValue />
+              <SelectValue>
+                {typeFilterItems[typeFilter] ?? t('All Ledger Types')}
+              </SelectValue>
             </SelectTrigger>
             <SelectContent>
               <SelectItem value='all'>{t('All Ledger Types')}</SelectItem>

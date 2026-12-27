@@ -357,6 +357,10 @@ func RequestEpay(c *gin.Context) {
 	returnPath := paymentReturnPath("/usage-logs")
 	if service.IsAgentSubdomainRequest(c) {
 		returnPath = paymentReturnPathForRequest(c, "/wallet")
+	} else if forceBaseRate {
+		if ag, agErr := model.GetAgentByUserID(id); agErr == nil && ag != nil && ag.Status == model.AgentStatusActive {
+			returnPath = paymentReturnPath("/wallet")
+		}
 	}
 	returnUrl, _ := url.Parse(returnPath)
 	notifyUrl, _ := url.Parse(callBackAddress + "/api/user/epay/notify")
