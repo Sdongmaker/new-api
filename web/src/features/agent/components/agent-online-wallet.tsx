@@ -55,6 +55,7 @@ import { getSelf } from '@/lib/api'
 import { parseHeaderNavModulesFromStatus } from '@/lib/nav-modules'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
+import { AGENT_STATUS } from '../constants'
 import { resolveWalletPayableCurrencySymbol } from '../lib/helpers'
 import type { SelfAgentInfo } from '../types'
 import { AgentContactRechargeCard } from './agent-contact-recharge-card'
@@ -228,6 +229,36 @@ export function AgentOnlineWallet(props: AgentOnlineWalletProps) {
   }
 
   const isAgent = props.agentInfo.is_agent
+  const isSubLevelAgent = isAgent && (props.agentInfo.level ?? 1) > 1
+  const effectiveStatus =
+    props.agentInfo.effective_status ??
+    props.agentInfo.agent_status ??
+    AGENT_STATUS.ACTIVE
+  const isAgentRestricted =
+    isAgent &&
+    (effectiveStatus !== AGENT_STATUS.ACTIVE ||
+      props.agentInfo.effective_allow_self_online_topup === false ||
+      props.agentInfo.allow_self_online_topup === false)
+  let agentOnlineNotice = t(
+    'Online self-funding credits your agent wallet directly at the platform base rate (identical to administrator funding). Wholesale profit margins settle automatically into your wallet as customers consume API quota.'
+  )
+  if (isSubLevelAgent) {
+    agentOnlineNotice = t(
+      'Online self-funding credits your agent wallet directly at your current wholesale rate. Profit margins from your customers and sub-agents settle automatically into your wallet.'
+    )
+  }
+  let unavailableTopupMessage = t(
+    'Online top-up is currently unavailable. Please use the agent contact information below to recharge.'
+  )
+  if (isSubLevelAgent) {
+    unavailableTopupMessage = t(
+      'Online top-up is currently unavailable. Please contact your parent agent for quota allocation.'
+    )
+  } else if (isAgent) {
+    unavailableTopupMessage = t(
+      'Online top-up is currently unavailable. Please contact the platform operator to fund your agent wallet.'
+    )
+  }
   const headerNav = parseHeaderNavModulesFromStatus(
     status as Record<string, unknown> | null
   )
@@ -265,111 +296,107 @@ export function AgentOnlineWallet(props: AgentOnlineWalletProps) {
               />
             )}
 
-            <Alert>
-              <Info className='size-4' aria-hidden='true' />
-              <AlertTitle>
-                {isAgent
-                  ? t('Agent Online Self-Funding')
-                  : t('Online Top-Up Notice')}
-              </AlertTitle>
-              <AlertDescription className='flex flex-wrap items-center gap-x-2 gap-y-1'>
-                {isAgent ? (
-                  <span>
-                    {t(
-                      'Online self-funding credits your agent wallet directly at the platform base rate (identical to administrator funding). Wholesale profit margins settle automatically into your wallet as customers consume API quota.'
-                    )}
-                  </span>
-                ) : (
-                  <>
-                    <span>
-                      {t(
-                        'Online top-up credits your wallet balance at 1:1 with no group or tiered discount. API usage is billed according to this site model pricing.'
-                      )}
-                    </span>
-                    {showPricingLink && (
-                      <Link
-                        to='/pricing'
-                        className='text-foreground font-medium underline underline-offset-4'
-                      >
-                        {t('View Model Pricing')}
-                      </Link>
-                    )}
-                  </>
-                )}
-              </AlertDescription>
-            </Alert>
-
-            <div id='wallet-add-funds' className='scroll-mt-4'>
-              {onlineTopupAvailable ? (
-                <RechargeFormCard
-                  topupInfo={topupInfo}
-                  presetAmounts={presetAmounts}
-                  selectedPreset={selectedPreset}
-                  onSelectPreset={handleSelectPreset}
-                  topupAmount={topupAmount}
-                  onTopupAmountChange={handleTopupAmountChange}
-                  paymentAmount={paymentAmount}
-                  calculating={calculating}
-                  onPaymentMethodSelect={handlePaymentMethodSelect}
-                  paymentLoading={paymentLoading}
-                  redemptionCode=''
-                  onRedemptionCodeChange={noopStringChange}
-                  onRedeem={noopRedeem}
-                  redeeming={false}
-                  hideRedemption
-                  loading={topupLoading}
-                  priceRatio={(status?.price as number) || 1}
-                  usdExchangeRate={effectiveUsdExchangeRate}
-                  onOpenBilling={() => setBillingDialogOpen(true)}
-                  enableCreemTopup={false}
-                  enableWaffoTopup={topupInfo?.enable_waffo_topup}
-                  waffoPayMethods={topupInfo?.waffo_pay_methods}
-                  waffoMinTopup={topupInfo?.waffo_min_topup}
-                  onWaffoMethodSelect={handleWaffoMethodSelect}
-                  enableWaffoPancakeTopup={
-                    topupInfo?.enable_waffo_pancake_topup
-                  }
-                  payableCurrencySymbol={formPayableCurrencySymbol}
-                />
-              ) : (
-                <TitledCard
-                  title={t('Add Funds')}
-                  description={t('Choose an amount and payment method')}
-                  icon={<WalletCards className='h-4 w-4' />}
-                  iconTone='success'
-                  disableHoverEffect
-                  action={
-                    <Button
-                      variant='outline'
-                      size='sm'
-                      onClick={() => setBillingDialogOpen(true)}
-                      className='w-full gap-2 sm:w-auto'
-                    >
-                      <Receipt className='h-4 w-4' />
-                      {t('Order History')}
-                    </Button>
-                  }
-                >
-                  <Alert>
-                    <AlertDescription>
-                      {isAgent
-                        ? t(
-                            'Online top-up is currently unavailable. Please contact the platform operator to fund your agent wallet.'
-                          )
-                        : t(
-                            'Online top-up is currently unavailable. Please use the agent contact information below to recharge.'
+            {isAgentRestricted ? (
+              <AgentContactRechargeCard agentInfo={props.agentInfo} />
+            ) : (
+              <>
+                <Alert>
+                  <Info className='size-4' aria-hidden='true' />
+                  <AlertTitle>
+                    {isAgent
+                      ? t('Agent Online Self-Funding')
+                      : t('Online Top-Up Notice')}
+                  </AlertTitle>
+                  <AlertDescription className='flex flex-wrap items-center gap-x-2 gap-y-1'>
+                    {isAgent ? (
+                      <span>{agentOnlineNotice}</span>
+                    ) : (
+                      <>
+                        <span>
+                          {t(
+                            'Online top-up credits your wallet balance at 1:1 with no group or tiered discount. API usage is billed according to this site model pricing.'
                           )}
-                    </AlertDescription>
-                  </Alert>
-                </TitledCard>
-              )}
-            </div>
+                        </span>
+                        {showPricingLink && (
+                          <Link
+                            to='/pricing'
+                            className='text-foreground font-medium underline underline-offset-4'
+                          >
+                            {t('View Model Pricing')}
+                          </Link>
+                        )}
+                      </>
+                    )}
+                  </AlertDescription>
+                </Alert>
 
-            {props.agentInfo.is_sub_user && (
-              <AgentContactRechargeCard
-                agentInfo={props.agentInfo}
-                onlineTopUpEnabled={onlineTopupAvailable}
-              />
+                <div id='wallet-add-funds' className='scroll-mt-4'>
+                  {onlineTopupAvailable ? (
+                    <RechargeFormCard
+                      topupInfo={topupInfo}
+                      presetAmounts={presetAmounts}
+                      selectedPreset={selectedPreset}
+                      onSelectPreset={handleSelectPreset}
+                      topupAmount={topupAmount}
+                      onTopupAmountChange={handleTopupAmountChange}
+                      paymentAmount={paymentAmount}
+                      calculating={calculating}
+                      onPaymentMethodSelect={handlePaymentMethodSelect}
+                      paymentLoading={paymentLoading}
+                      redemptionCode=''
+                      onRedemptionCodeChange={noopStringChange}
+                      onRedeem={noopRedeem}
+                      redeeming={false}
+                      hideRedemption
+                      loading={topupLoading}
+                      priceRatio={(status?.price as number) || 1}
+                      usdExchangeRate={effectiveUsdExchangeRate}
+                      onOpenBilling={() => setBillingDialogOpen(true)}
+                      enableCreemTopup={false}
+                      enableWaffoTopup={topupInfo?.enable_waffo_topup}
+                      waffoPayMethods={topupInfo?.waffo_pay_methods}
+                      waffoMinTopup={topupInfo?.waffo_min_topup}
+                      onWaffoMethodSelect={handleWaffoMethodSelect}
+                      enableWaffoPancakeTopup={
+                        topupInfo?.enable_waffo_pancake_topup
+                      }
+                      payableCurrencySymbol={formPayableCurrencySymbol}
+                    />
+                  ) : (
+                    <TitledCard
+                      title={t('Add Funds')}
+                      description={t('Choose an amount and payment method')}
+                      icon={<WalletCards className='h-4 w-4' />}
+                      iconTone='success'
+                      disableHoverEffect
+                      action={
+                        <Button
+                          variant='outline'
+                          size='sm'
+                          onClick={() => setBillingDialogOpen(true)}
+                          className='w-full gap-2 sm:w-auto'
+                        >
+                          <Receipt className='h-4 w-4' />
+                          {t('Order History')}
+                        </Button>
+                      }
+                    >
+                      <Alert>
+                        <AlertDescription>
+                          {unavailableTopupMessage}
+                        </AlertDescription>
+                      </Alert>
+                    </TitledCard>
+                  )}
+                </div>
+
+                {props.agentInfo.is_sub_user && (
+                  <AgentContactRechargeCard
+                    agentInfo={props.agentInfo}
+                    onlineTopUpEnabled={onlineTopupAvailable}
+                  />
+                )}
+              </>
             )}
           </div>
         </SectionPageLayout.Content>

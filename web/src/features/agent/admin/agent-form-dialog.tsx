@@ -48,7 +48,7 @@ import {
   listPlatformPricingModels,
   updateAdminAgent,
 } from '../api'
-import { AGENT_QUERY_KEYS, AGENT_STATUS } from '../constants'
+import { AGENT_LEVEL, AGENT_QUERY_KEYS, AGENT_STATUS } from '../constants'
 import { validateHttpsLogoUrl, validateSubdomainPrefix } from '../lib/helpers'
 import { parsePositiveDecimal } from '../lib/pricing'
 import type { AdminAgentSummary } from '../types'
@@ -112,9 +112,20 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
   const [allowSubOnlineTopUp, setAllowSubOnlineTopUp] = useState(() =>
     props.agent ? props.agent.allow_sub_online_topup !== false : true
   )
+  const [allowSelfOnlineTopUp, setAllowSelfOnlineTopUp] = useState(() =>
+    props.agent ? props.agent.allow_self_online_topup !== false : true
+  )
+  const [allowCreateSubAgent, setAllowCreateSubAgent] = useState(() =>
+    props.agent ? (props.agent.allow_create_sub_agent ?? 0) !== 0 : false
+  )
+  const [maxSubAgents, setMaxSubAgents] = useState(() =>
+    String(props.agent?.max_sub_agents ?? 0)
+  )
   const [enforceApiHostIsolation, setEnforceApiHostIsolation] = useState(() =>
     props.agent ? props.agent.enforce_api_host_isolation !== 0 : false
   )
+  const agentLevel = props.agent?.level ?? AGENT_LEVEL.L1
+  const canHaveSubAgents = agentLevel < AGENT_LEVEL.L3
   const [remark, setRemark] = useState(() => props.agent?.remark || '')
   const [formError, setFormError] = useState<string | null>(null)
   const [confirmDowngradeOpen, setConfirmDowngradeOpen] = useState(false)
@@ -216,6 +227,15 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
       if (!Number.isInteger(parsedMaxSub) || parsedMaxSub <= 0) {
         throw new Error(t('Max sub-users must be a positive integer'))
       }
+      const grantSubAgents = canHaveSubAgents && allowCreateSubAgent
+      let resolvedMaxSubAgents = 0
+      if (grantSubAgents) {
+        const parsedMaxSubAgents = Number(maxSubAgents)
+        if (!Number.isInteger(parsedMaxSubAgents) || parsedMaxSubAgents < 1) {
+          throw new Error(t('Max sub-agents must be a positive integer'))
+        }
+        resolvedMaxSubAgents = parsedMaxSubAgents
+      }
 
       if (props.agent) {
         return updateAdminAgent(props.agent.id, {
@@ -227,11 +247,14 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
           allowed_groups: allowedGroups,
           default_sub_user_group: trimmedDefaultGroup,
           max_sub_users: parsedMaxSub,
+          allow_create_sub_agent: grantSubAgents ? 1 : 0,
+          max_sub_agents: resolvedMaxSubAgents,
           brand_name: brandName.trim(),
           logo_url: logoUrl.trim(),
           contact_info: contactInfo.trim(),
           allow_self_register: allowSelfRegister ? 1 : 0,
           allow_sub_online_topup: allowSubOnlineTopUp,
+          allow_self_online_topup: allowSelfOnlineTopUp,
           enforce_api_host_isolation: enforceApiHostIsolation ? 1 : 0,
           remark: remark.trim(),
         })
@@ -251,11 +274,14 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
           allowed_groups: allowedGroups,
           default_sub_user_group: trimmedDefaultGroup,
           max_sub_users: parsedMaxSub,
+          allow_create_sub_agent: grantSubAgents ? 1 : 0,
+          max_sub_agents: resolvedMaxSubAgents,
           brand_name: brandName.trim(),
           logo_url: logoUrl.trim(),
           contact_info: contactInfo.trim(),
           allow_self_register: allowSelfRegister ? 1 : 0,
           allow_sub_online_topup: allowSubOnlineTopUp,
+          allow_self_online_topup: allowSelfOnlineTopUp,
           enforce_api_host_isolation: enforceApiHostIsolation ? 1 : 0,
           remark: remark.trim(),
         })
@@ -278,23 +304,35 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
         allowed_groups: allowedGroups,
         default_sub_user_group: trimmedDefaultGroup,
         max_sub_users: parsedMaxSub,
+        allow_create_sub_agent: grantSubAgents ? 1 : 0,
+        max_sub_agents: resolvedMaxSubAgents,
         brand_name: brandName.trim(),
         logo_url: logoUrl.trim(),
         contact_info: contactInfo.trim(),
         allow_self_register: allowSelfRegister ? 1 : 0,
         allow_sub_online_topup: allowSubOnlineTopUp,
+        allow_self_online_topup: allowSelfOnlineTopUp,
         enforce_api_host_isolation: enforceApiHostIsolation ? 1 : 0,
         remark: remark.trim(),
       })
     },
     meta: { errorToast: false },
-    onSuccess: () => {
+    onSuccess: (saved) => {
       setConfirmDowngradeOpen(false)
       toast.success(
         isEdit
           ? t('Agent updated successfully')
           : t('Agent created successfully')
       )
+      const warningsCount = saved?.inversion_warnings?.length ?? 0
+      if (warningsCount > 0) {
+        toast.warning(
+          t(
+            '{{count}} downstream pricing rule(s) hit the cost floor (0% margin) due to the wholesale increase.',
+            { count: warningsCount }
+          )
+        )
+      }
       void queryClient.invalidateQueries({ queryKey: AGENT_QUERY_KEYS.all })
       props.onOpenChange(false)
     },
@@ -655,7 +693,7 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
           />
         </div>
 
-        <div className='flex items-center justify-between rounded-lg border px-3 py-2 sm:col-span-2'>
+        <div className='flex items-center justify-between rounded-lg border px-3 py-2'>
           <div>
             <Label htmlFor='agent-sub-online-topup'>
               {t('Allow Customer Online Top-Up')}
@@ -672,6 +710,64 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
             onCheckedChange={setAllowSubOnlineTopUp}
           />
         </div>
+
+        <div className='flex items-center justify-between rounded-lg border px-3 py-2'>
+          <div>
+            <Label htmlFor='agent-self-online-topup'>
+              {t('Allow Agent Online Self-Funding')}
+            </Label>
+            <p className='text-muted-foreground text-xs'>
+              {t(
+                'Allow this agent to fund their own wallet online via platform payment channels.'
+              )}
+            </p>
+          </div>
+          <Switch
+            id='agent-self-online-topup'
+            checked={allowSelfOnlineTopUp}
+            onCheckedChange={setAllowSelfOnlineTopUp}
+          />
+        </div>
+
+        {canHaveSubAgents && (
+          <div className='grid gap-3 rounded-lg border p-3 sm:col-span-2 sm:grid-cols-2 sm:items-center'>
+            <div className='flex items-center justify-between gap-2'>
+              <div>
+                <Label htmlFor='agent-allow-sub-agents'>
+                  {t('Allow Creating Sub-Agents')}
+                </Label>
+                <p className='text-muted-foreground text-xs'>
+                  {t(
+                    'Permit this agent to create and manage direct sub-agents.'
+                  )}
+                </p>
+              </div>
+              <Switch
+                id='agent-allow-sub-agents'
+                checked={allowCreateSubAgent}
+                onCheckedChange={(checked) => {
+                  setAllowCreateSubAgent(checked)
+                  if (checked && Number(maxSubAgents) <= 0) {
+                    setMaxSubAgents('10')
+                  }
+                }}
+              />
+            </div>
+            <div className='space-y-1.5'>
+              <Label htmlFor='agent-max-sub-agents'>
+                {t('Max Direct Sub-Agents')}
+              </Label>
+              <Input
+                id='agent-max-sub-agents'
+                type='number'
+                min={1}
+                disabled={!allowCreateSubAgent}
+                value={maxSubAgents}
+                onChange={(e) => setMaxSubAgents(e.target.value)}
+              />
+            </div>
+          </div>
+        )}
 
         <div className='space-y-1.5 sm:col-span-2'>
           <Label htmlFor='agent-remark'>{t('Admin Remark')}</Label>

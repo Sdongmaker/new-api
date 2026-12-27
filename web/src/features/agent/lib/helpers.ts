@@ -50,6 +50,27 @@ export function generateIdempotencyKey(prefix = 'ag'): string {
 
 const NON_EPAY_PAYMENT_METHODS = new Set(['stripe', 'waffo', 'waffo_pancake'])
 
+export function extractRootDomainFromSubdomainUrl(
+  subdomainUrl?: string,
+  prefix?: string
+): string {
+  if (!subdomainUrl) return '28.al'
+  try {
+    const hostname = new URL(subdomainUrl).hostname.toLowerCase()
+    const cleanPrefix = (prefix ?? '').trim().toLowerCase()
+    if (cleanPrefix && hostname.startsWith(`${cleanPrefix}.`)) {
+      return hostname.slice(cleanPrefix.length + 1)
+    }
+    const dotIdx = hostname.indexOf('.')
+    if (dotIdx > 0 && dotIdx < hostname.length - 1) {
+      return hostname.slice(dotIdx + 1)
+    }
+  } catch {
+    // Fallback to default root domain when URL is unparseable.
+  }
+  return '28.al'
+}
+
 export function normalizeSubdomainPrefixInput(
   raw: string,
   rootDomain?: string
@@ -157,15 +178,21 @@ export function validateSubdomainPrefix(
   return { valid: true, normalized }
 }
 
-export function validateHttpsLogoUrl(raw: string): boolean {
-  const trimmed = raw.trim()
-  if (!trimmed) return true
+export function isSafeHttpsUrl(raw?: string | null): boolean {
+  const trimmed = (raw ?? '').trim()
+  if (!trimmed) return false
   try {
     const parsed = new URL(trimmed)
     return parsed.protocol === 'https:' && parsed.hostname.length > 0
   } catch {
     return false
   }
+}
+
+export function validateHttpsLogoUrl(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed) return true
+  return isSafeHttpsUrl(trimmed)
 }
 
 export function parseQuotaFromInput(
@@ -208,13 +235,21 @@ export function canUseAgentOnlineWallet(
 ): boolean {
   if (!agentInfo) return false
   if (agentInfo.is_agent) {
-    return (
-      agentInfo.agent_status === undefined ||
-      agentInfo.agent_status === AGENT_STATUS.ACTIVE
-    )
+    const effectiveStatus =
+      agentInfo.effective_status ?? agentInfo.agent_status ?? AGENT_STATUS.ACTIVE
+    if (effectiveStatus !== AGENT_STATUS.ACTIVE) {
+      return false
+    }
+    const effectiveSelfOnline =
+      agentInfo.effective_allow_self_online_topup ??
+      agentInfo.allow_self_online_topup
+    return effectiveSelfOnline !== false
   }
   if (agentInfo.is_sub_user) {
-    return agentInfo.allow_sub_online_topup === true
+    return (
+      (agentInfo.effective_allow_sub_online_topup ??
+        agentInfo.allow_sub_online_topup) === true
+    )
   }
   return false
 }
@@ -352,6 +387,7 @@ export function buildLedgerCsv(rows: readonly AgentLedger[]): string {
     'ID',
     'Type',
     'SubUserID',
+    'RelatedAgentID',
     'AmountQuota',
     'AgentQuotaBefore',
     'AgentQuotaAfter',
@@ -365,16 +401,19 @@ export function buildLedgerCsv(rows: readonly AgentLedger[]): string {
   ]
   const lines = [headers.join(',')]
   for (const row of rows) {
+    const isMaskedCounterparty =
+      row.type === 'parent_fund' || row.type === 'parent_recall'
     lines.push(
       [
         row.id,
         row.type,
         row.sub_user_id,
+        row.related_agent_id ?? 0,
         row.amount,
         row.agent_quota_before,
         row.agent_quota_after,
-        row.sub_quota_before,
-        row.sub_quota_after,
+        isMaskedCounterparty ? '' : row.sub_quota_before,
+        isMaskedCounterparty ? '' : row.sub_quota_after,
         row.idempotency_key,
         row.operator_role,
         row.ref_id,
@@ -443,6 +482,21 @@ export function formatAgentLedgerRemark(
   }
   if (trimmed === 'Async task recalculation profit adjustment') {
     return t('Async task recalculation profit adjustment')
+  }
+  if (trimmed === 'Initial transfer on child agent creation') {
+    return t('Initial transfer on child agent creation')
+  }
+  if (trimmed === 'Transfer to sub-agent') {
+    return t('Transfer to sub-agent')
+  }
+  if (trimmed === 'Recall from sub-agent') {
+    return t('Recall from sub-agent')
+  }
+  if (trimmed === 'Parent fund') {
+    return t('Parent agent fund')
+  }
+  if (trimmed === 'Parent recall') {
+    return t('Parent agent recall')
   }
   const subMatch = SUB_TOPUP_REMARK_RE.exec(trimmed)
   if (subMatch) {

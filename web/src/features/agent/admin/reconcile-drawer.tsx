@@ -38,13 +38,21 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet'
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatQuotaWithCurrency } from '@/lib/currency'
 import { formatTimestampToDate } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 
-import { getAdminAgentReconcile, settleAdminAgentProfitNow } from '../api'
-import { ReconcilePanel } from '../components/reconcile-panel'
+import {
+  getAdminAgentReconcile,
+  getAdminAgentTreeReconcile,
+  settleAdminAgentProfitNow,
+} from '../api'
+import {
+  ReconcilePanel,
+  TreeReconcilePanel,
+} from '../components/reconcile-panel'
 import { AGENT_QUERY_KEYS, LEDGER_TYPE_META } from '../constants'
 import { formatAgentLedgerRemark } from '../lib/helpers'
 import type { AdminAgentSummary, AgentLedger } from '../types'
@@ -57,16 +65,35 @@ interface AdminReconcileDrawerProps {
 }
 
 export function AdminReconcileDrawer(props: AdminReconcileDrawerProps) {
+  return (
+    <AdminReconcileDrawerContent
+      key={props.agent?.id ?? 0}
+      {...props}
+    />
+  )
+}
+
+function AdminReconcileDrawerContent(props: AdminReconcileDrawerProps) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const queryClient = useQueryClient()
   const [confirmSettleOpen, setConfirmSettleOpen] = useState(false)
+  const [activeTab, setActiveTab] = useState<'local' | 'tree'>('local')
   const agentId = props.agent?.id ?? 0
+  const agentLevel = props.agent?.level ?? 1
+  const treeRootId =
+    agentLevel === 1 ? agentId : (props.agent?.root_agent_id ?? 0)
 
   const reconcileQuery = useQuery({
     queryKey: AGENT_QUERY_KEYS.adminReconcile(agentId),
     queryFn: () => getAdminAgentReconcile(agentId),
     enabled: props.open && agentId > 0,
+  })
+
+  const treeReconcileQuery = useQuery({
+    queryKey: AGENT_QUERY_KEYS.adminTreeReconcile(treeRootId),
+    queryFn: () => getAdminAgentTreeReconcile(treeRootId),
+    enabled: props.open && activeTab === 'tree' && treeRootId > 0,
   })
 
   const settleMutation = useMutation({
@@ -135,9 +162,16 @@ export function AdminReconcileDrawer(props: AdminReconcileDrawerProps) {
     [locale, t]
   )
 
+  const handleOpenChange = (open: boolean) => {
+    if (!open) {
+      setActiveTab('local')
+    }
+    props.onOpenChange(open)
+  }
+
   return (
     <>
-      <Sheet open={props.open} onOpenChange={props.onOpenChange}>
+      <Sheet open={props.open} onOpenChange={handleOpenChange}>
         <SheetContent side='right' className='w-full sm:max-w-3xl'>
           <SheetHeader>
             <SheetTitle>{t('Agent Reconciliation Report')}</SheetTitle>
@@ -147,28 +181,57 @@ export function AdminReconcileDrawer(props: AdminReconcileDrawerProps) {
           </SheetHeader>
 
           <div className='min-h-0 flex-1 space-y-4 overflow-y-auto px-4 pb-6'>
-            {reconcileQuery.isLoading && <LoadingState />}
-            {!reconcileQuery.isLoading && reconcileQuery.isError && (
-              <ErrorState onRetry={() => void reconcileQuery.refetch()} />
+            {treeRootId > 0 && (
+              <Tabs
+                value={activeTab}
+                onValueChange={(next) => {
+                  if (next === 'local' || next === 'tree') {
+                    setActiveTab(next)
+                  }
+                }}
+              >
+                <TabsList>
+                  <TabsTrigger value='local' className='px-3'>
+                    {t('Local Balance')}
+                  </TabsTrigger>
+                  <TabsTrigger value='tree' className='px-3'>
+                    {t('Whole Tree Balance')}
+                  </TabsTrigger>
+                </TabsList>
+              </Tabs>
             )}
-            {!reconcileQuery.isLoading &&
-              !reconcileQuery.isError &&
-              reconcileQuery.data && (
-                <>
-                  <ReconcilePanel
-                    report={reconcileQuery.data.reconcile}
-                    actions={
-                      <>
+
+            {activeTab === 'tree' && treeRootId > 0 ? (
+              <>
+                {agentLevel > 1 && (
+                  <p className='text-muted-foreground text-xs'>
+                    {t('Showing whole-tree reconciliation for root agent #{{id}}.', {
+                      id: treeRootId,
+                    })}
+                  </p>
+                )}
+                {treeReconcileQuery.isLoading && <LoadingState />}
+                {!treeReconcileQuery.isLoading && treeReconcileQuery.isError && (
+                  <ErrorState
+                    onRetry={() => void treeReconcileQuery.refetch()}
+                  />
+                )}
+                {!treeReconcileQuery.isLoading &&
+                  !treeReconcileQuery.isError &&
+                  treeReconcileQuery.data && (
+                    <TreeReconcilePanel
+                      report={treeReconcileQuery.data}
+                      actions={
                         <Button
                           type='button'
                           size='sm'
                           variant='outline'
-                          onClick={() => void reconcileQuery.refetch()}
-                          disabled={reconcileQuery.isFetching}
+                          onClick={() => void treeReconcileQuery.refetch()}
+                          disabled={treeReconcileQuery.isFetching}
                         >
                           <RefreshCw
                             className={
-                              reconcileQuery.isFetching
+                              treeReconcileQuery.isFetching
                                 ? 'size-3.5 animate-spin'
                                 : 'size-3.5'
                             }
@@ -176,34 +239,71 @@ export function AdminReconcileDrawer(props: AdminReconcileDrawerProps) {
                           />
                           {t('Refresh')}
                         </Button>
-                        {props.canSettle && (
-                          <Button
-                            type='button'
-                            size='sm'
-                            onClick={() => setConfirmSettleOpen(true)}
-                            disabled={settleMutation.isPending}
-                          >
-                            <Zap className='size-3.5' aria-hidden='true' />
-                            {t('Settle Due Profit Now')}
-                          </Button>
-                        )}
-                      </>
-                    }
-                  />
-
-                  <div className='space-y-2'>
-                    <h4 className='text-sm font-semibold'>
-                      {t('Recent Ledger Entries')}
-                    </h4>
-                    <StaticDataTable
-                      columns={ledgerColumns}
-                      data={reconcileQuery.data.recent_ledgers}
-                      getRowKey={(row) => row.id}
-                      emptyContent={t('No ledger entries yet')}
+                      }
                     />
-                  </div>
-                </>
-              )}
+                  )}
+              </>
+            ) : (
+              <>
+                {reconcileQuery.isLoading && <LoadingState />}
+                {!reconcileQuery.isLoading && reconcileQuery.isError && (
+                  <ErrorState onRetry={() => void reconcileQuery.refetch()} />
+                )}
+                {!reconcileQuery.isLoading &&
+                  !reconcileQuery.isError &&
+                  reconcileQuery.data && (
+                    <>
+                      <ReconcilePanel
+                        report={reconcileQuery.data.reconcile}
+                        actions={
+                          <>
+                            <Button
+                              type='button'
+                              size='sm'
+                              variant='outline'
+                              onClick={() => void reconcileQuery.refetch()}
+                              disabled={reconcileQuery.isFetching}
+                            >
+                              <RefreshCw
+                                className={
+                                  reconcileQuery.isFetching
+                                    ? 'size-3.5 animate-spin'
+                                    : 'size-3.5'
+                                }
+                                aria-hidden='true'
+                              />
+                              {t('Refresh')}
+                            </Button>
+                            {props.canSettle && (
+                              <Button
+                                type='button'
+                                size='sm'
+                                onClick={() => setConfirmSettleOpen(true)}
+                                disabled={settleMutation.isPending}
+                              >
+                                <Zap className='size-3.5' aria-hidden='true' />
+                                {t('Settle Due Profit Now')}
+                              </Button>
+                            )}
+                          </>
+                        }
+                      />
+
+                      <div className='space-y-2'>
+                        <h4 className='text-sm font-semibold'>
+                          {t('Recent Ledger Entries')}
+                        </h4>
+                        <StaticDataTable
+                          columns={ledgerColumns}
+                          data={reconcileQuery.data.recent_ledgers}
+                          getRowKey={(row) => row.id}
+                          emptyContent={t('No ledger entries yet')}
+                        />
+                      </div>
+                    </>
+                  )}
+              </>
+            )}
           </div>
         </SheetContent>
       </Sheet>

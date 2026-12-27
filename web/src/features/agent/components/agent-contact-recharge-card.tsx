@@ -32,6 +32,7 @@ import {
 import { toIntlLocale } from '@/i18n/languages'
 import { formatQuotaWithCurrency } from '@/lib/currency'
 
+import { AGENT_STATUS } from '../constants'
 import {
   resolvePreferredAgentApiBaseUrl,
   resolvePreferredAgentOrigin,
@@ -50,6 +51,40 @@ export function AgentContactRechargeCard(props: AgentContactRechargeCardProps) {
   const apiBaseUrl = resolvePreferredAgentApiBaseUrl(props.agentInfo)
 
   if (props.agentInfo.is_agent) {
+    const isSubLevelAgent = (props.agentInfo.level ?? 1) > 1
+    const effectiveStatus =
+      props.agentInfo.effective_status ??
+      props.agentInfo.agent_status ??
+      AGENT_STATUS.ACTIVE
+    const isInactiveOrSuspended = effectiveStatus !== AGENT_STATUS.ACTIVE
+    const isSelfTopUpDisabled =
+      props.agentInfo.effective_allow_self_online_topup === false ||
+      props.agentInfo.allow_self_online_topup === false
+    let description: string
+    if (isInactiveOrSuspended) {
+      description = isSubLevelAgent
+        ? t(
+            'Online self-funding is unavailable while your agent account is inactive or suspended. Please contact your parent agent for assistance.'
+          )
+        : t(
+            'Online self-funding is unavailable while your agent account is inactive or suspended. Platform administrators can still manage wallet funding for your account.'
+          )
+    } else if (isSelfTopUpDisabled) {
+      description = isSubLevelAgent
+        ? t(
+            'Online self-funding is disabled for your agent account. Please contact your parent agent for quota allocation.'
+          )
+        : t(
+            'Online self-funding is disabled for your agent account. Please contact the platform administrator to fund your wallet.'
+          )
+    } else {
+      description = isSubLevelAgent
+        ? t('Please contact your parent agent for quota allocation.')
+        : t(
+            'Platform administrators can manage wallet funding for your account.'
+          )
+    }
+
     return (
       <Card>
         <CardHeader>
@@ -57,11 +92,7 @@ export function AgentContactRechargeCard(props: AgentContactRechargeCardProps) {
             <Building2 className='size-4' aria-hidden='true' />
             {t('Agent Prepaid Wallet Pool')}
           </CardTitle>
-          <CardDescription>
-            {t(
-              'Online self-funding is unavailable while your agent account is inactive or suspended. Platform administrators can still manage wallet funding for your account.'
-            )}
-          </CardDescription>
+          <CardDescription>{description}</CardDescription>
         </CardHeader>
         <CardContent className='flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between'>
           <div className='space-y-1 text-sm'>

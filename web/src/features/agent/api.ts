@@ -35,6 +35,8 @@ import type {
   AgentApplicationEligibility,
   AgentApplicationRow,
   AgentAuditLog,
+  AgentCreateSubAgentPayload,
+  AgentCreateSubAgentResponse,
   AgentCreateSubUserPayload,
   AgentFundResponse,
   AgentLedger,
@@ -54,10 +56,16 @@ import type {
   AgentSubUserLogEntry,
   AgentSubUserRow,
   AgentTransferQuotaPayload,
+  AgentTreeReconcileReport,
   AgentUpdateSiteConfigPayload,
+  AgentUpdateSubAgentPayload,
+  AgentUpdateSubAgentResponse,
   AgentUpdateSubUserPayload,
   PlatformPricingModelOption,
   ReservedPrefixesResponse,
+  SubAgentRow,
+  SubAgentSaveWholesaleRulesResponse,
+  SubAgentWholesaleRulesResponse,
   SubmitAgentApplicationPayload,
 } from './types'
 
@@ -89,6 +97,9 @@ export async function listAdminAgents(params: {
   p?: number
   page_size?: number
   status?: number
+  level?: number
+  parent_agent_id?: number
+  root_agent_id?: number
   keyword?: string
 }): Promise<AgentPageResponse<AdminAgentSummary>> {
   const res = await api.get('/api/admin/agents', { params })
@@ -159,6 +170,17 @@ export async function getAdminAgentReconcile(
     recent_ledgers: Array.isArray(data.recent_ledgers)
       ? data.recent_ledgers
       : [],
+  }
+}
+
+export async function getAdminAgentTreeReconcile(
+  id: number
+): Promise<AgentTreeReconcileReport> {
+  const res = await api.get(`/api/admin/agents/${id}/reconcile-tree`)
+  const data = unwrapData<AgentTreeReconcileReport>(res.data)
+  return {
+    ...data,
+    nodes: Array.isArray(data.nodes) ? data.nodes : [],
   }
 }
 
@@ -331,8 +353,98 @@ export async function getAgentPricingCatalog(): Promise<AgentPricingCatalogRespo
   const data = unwrapData<AgentPricingCatalogResponse>(res.data)
   return {
     default_wholesale_ratio: data.default_wholesale_ratio ?? '1.000000',
+    effective_default_wholesale_ratio: data.effective_default_wholesale_ratio,
     items: Array.isArray(data.items) ? data.items : [],
   }
+}
+
+// ============================================================================
+// Sub-Agent Management APIs (/api/agent/sub-agents/*)
+// ============================================================================
+
+export async function listSubAgents(params: {
+  p?: number
+  page_size?: number
+  status?: number
+  keyword?: string
+}): Promise<AgentPageResponse<SubAgentRow>> {
+  const res = await api.get('/api/agent/sub-agents', { params })
+  return normalizePage(unwrapData<AgentPageResponse<SubAgentRow>>(res.data))
+}
+
+export async function createSubAgent(
+  payload: AgentCreateSubAgentPayload
+): Promise<AgentCreateSubAgentResponse> {
+  const res = await api.post('/api/agent/sub-agents', payload)
+  return unwrapData<AgentCreateSubAgentResponse>(res.data)
+}
+
+export async function updateSubAgent(
+  id: number,
+  payload: AgentUpdateSubAgentPayload
+): Promise<AgentUpdateSubAgentResponse> {
+  const res = await api.put(`/api/agent/sub-agents/${id}`, payload)
+  const data = unwrapData<AgentUpdateSubAgentResponse>(res.data)
+  return {
+    ...data,
+    has_downstream_inversions: Boolean(data.has_downstream_inversions),
+    inversion_warnings: Array.isArray(data.inversion_warnings)
+      ? data.inversion_warnings
+      : [],
+  }
+}
+
+export async function getSubAgentWholesaleRules(
+  id: number
+): Promise<SubAgentWholesaleRulesResponse> {
+  const res = await api.get(`/api/agent/sub-agents/${id}/wholesale-rules`)
+  const data = unwrapData<SubAgentWholesaleRulesResponse>(res.data)
+  return {
+    agent_id: data.agent_id,
+    default_wholesale_ratio: data.default_wholesale_ratio,
+    parent_wholesale_ratio: data.parent_wholesale_ratio ?? '1.000000',
+    rules: Array.isArray(data.rules) ? data.rules : [],
+  }
+}
+
+export async function updateSubAgentWholesaleRules(
+  id: number,
+  payload: AdminSaveWholesaleRulesPayload
+): Promise<SubAgentSaveWholesaleRulesResponse> {
+  const res = await api.put(`/api/agent/sub-agents/${id}/wholesale-rules`, payload)
+  const data = unwrapData<SubAgentSaveWholesaleRulesResponse>(res.data)
+  return {
+    agent_id: data.agent_id,
+    default_wholesale_ratio: data.default_wholesale_ratio,
+    rules: Array.isArray(data.rules) ? data.rules : [],
+    has_downstream_inversions: Boolean(data.has_downstream_inversions),
+    inversion_warnings: Array.isArray(data.inversion_warnings)
+      ? data.inversion_warnings
+      : [],
+  }
+}
+
+export async function transferSubAgentQuota(
+  id: number,
+  payload: AgentTransferQuotaPayload
+): Promise<AgentFundResponse> {
+  const res = await api.post(`/api/agent/sub-agents/${id}/transfer`, payload)
+  return unwrapData<AgentFundResponse>(res.data)
+}
+
+export async function recallSubAgentQuota(
+  id: number,
+  payload: AgentTransferQuotaPayload
+): Promise<AgentFundResponse> {
+  const res = await api.post(`/api/agent/sub-agents/${id}/recall`, payload)
+  return unwrapData<AgentFundResponse>(res.data)
+}
+
+export async function getSubAgentReconcile(
+  id: number
+): Promise<AgentReconcileReport> {
+  const res = await api.get(`/api/agent/sub-agents/${id}/reconcile`)
+  return unwrapData<AgentReconcileReport>(res.data)
 }
 
 export async function listAgentPricingTemplates(): Promise<

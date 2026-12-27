@@ -169,5 +169,31 @@ describe('agent helpers and validation', () => {
     ])
     expect(csv).toContain("'=SUM(A1:A2)")
     expect(csv).toContain('transfer_to_sub')
+    expect(csv).toContain('RelatedAgentID')
+
+    const parentFundCsv = buildLedgerCsv([
+      {
+        id: 2,
+        idempotency_key: 'peer:12345678',
+        agent_id: 2,
+        related_agent_id: 1,
+        sub_user_id: 0,
+        type: 'parent_fund',
+        amount: 500000,
+        agent_quota_before: 0,
+        agent_quota_after: 500000,
+        sub_quota_before: 0,
+        sub_quota_after: 0,
+        operator_user_id: 10,
+        operator_role: 'agent',
+        ref_id: 'parent_agent:1',
+        remark: 'Parent fund',
+        created_at: 1700000000,
+      },
+    ])
+    const dataCols = parentFundCsv.split('\n')[1]?.split(',') ?? []
+    expect(dataCols[3]).toBe('1') // RelatedAgentID
+    expect(dataCols[7]).toBe('') // SubQuotaBefore masked
+    expect(dataCols[8]).toBe('') // SubQuotaAfter masked
   })
 })
