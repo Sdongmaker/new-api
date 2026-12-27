@@ -25,7 +25,7 @@ import {
 } from '@tanstack/react-router'
 import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, describe, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
@@ -39,6 +39,10 @@ import { parseQuotaFromInput } from '../lib/helpers'
 import { parsePositiveDecimal } from '../lib/pricing'
 import type { AgentApplicationRow } from '../types'
 
+beforeEach(() => {
+  useSystemConfigStore.getState().setLoading(false)
+})
+
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
@@ -46,6 +50,7 @@ afterEach(() => {
   useSystemConfigStore.getState().setConfig({
     agentSite: undefined,
   })
+  useSystemConfigStore.getState().setLoading(false)
 })
 
 function createTestQueryClient() {
@@ -55,6 +60,22 @@ function createTestQueryClient() {
       mutations: { retry: false },
     },
   })
+}
+
+async function renderApplyAgentCard(
+  queryClient = createTestQueryClient(),
+  initialPath = '/profile'
+) {
+  const router = createRouter({
+    routeTree: createRootRoute({ component: ApplyAgentCard }),
+    history: createMemoryHistory({ initialEntries: [initialPath] }),
+  })
+  await router.load()
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>
+  )
 }
 
 const samplePendingApp: AgentApplicationRow = {
@@ -100,16 +121,7 @@ describe('self-service agent application UI and root approval workflow', () => {
         subdomain_url: 'https://alice.28.al',
       },
     })
-    const router = createRouter({
-      routeTree: createRootRoute({ component: ApplyAgentCard }),
-      history: createMemoryHistory({ initialEntries: ['/profile'] }),
-    })
-    await router.load()
-    render(
-      <QueryClientProvider client={createTestQueryClient()}>
-        <RouterProvider router={router} />
-      </QueryClientProvider>
-    )
+    await renderApplyAgentCard()
     expect(await screen.findByText('Active Agent Account')).toBeVisible()
     expect(screen.getByText('Alice Studio')).toBeVisible()
     expect(screen.getByText('AG-10001')).toBeVisible()
@@ -130,11 +142,7 @@ describe('self-service agent application UI and root approval workflow', () => {
       role: ROLE.USER,
       agent_info: { is_agent: false, is_sub_user: true, sub_user_agent_id: 1 },
     })
-    const { container: c2 } = render(
-      <QueryClientProvider client={createTestQueryClient()}>
-        <ApplyAgentCard />
-      </QueryClientProvider>
-    )
+    const { container: c2 } = await renderApplyAgentCard()
     expect(c2.firstChild).toBeNull()
     cleanup()
 
@@ -156,11 +164,7 @@ describe('self-service agent application UI and root approval workflow', () => {
         enforce_api_host_isolation: false,
       },
     })
-    const { container: c3 } = render(
-      <QueryClientProvider client={createTestQueryClient()}>
-        <ApplyAgentCard />
-      </QueryClientProvider>
-    )
+    const { container: c3 } = await renderApplyAgentCard()
     expect(c3.firstChild).toBeNull()
     expect(eligSpy).not.toHaveBeenCalled()
   })
@@ -196,11 +200,7 @@ describe('self-service agent application UI and root approval workflow', () => {
       },
     ])
 
-    render(
-      <QueryClientProvider client={createTestQueryClient()}>
-        <ApplyAgentCard />
-      </QueryClientProvider>
-    )
+    await renderApplyAgentCard()
 
     expect(
       await screen.findByText('Previous Application Rejected')
@@ -245,11 +245,7 @@ describe('self-service agent application UI and root approval workflow', () => {
         status: 'withdrawn',
       })
 
-    render(
-      <QueryClientProvider client={createTestQueryClient()}>
-        <ApplyAgentCard />
-      </QueryClientProvider>
-    )
+    await renderApplyAgentCard()
 
     await user.click(
       await screen.findByRole('button', { name: 'Withdraw Application' })
@@ -398,11 +394,7 @@ describe('self-service agent application UI and root approval workflow', () => {
       .mockRejectedValueOnce(new Error('network error'))
       .mockResolvedValueOnce([])
 
-    render(
-      <QueryClientProvider client={createTestQueryClient()}>
-        <ApplyAgentCard />
-      </QueryClientProvider>
-    )
+    await renderApplyAgentCard()
 
     // Even when mineQuery errors, cooldown banner and Retry button are shown (never an empty card).
     expect(

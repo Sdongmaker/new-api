@@ -200,6 +200,7 @@ function NoticeContent({
         icon={<Bell />}
         title={t('Loading...')}
         description={
+          // FORK-MOUNT: agent
           isAgentSubdomain
             ? t('Latest site notices and updates')
             : t('Latest platform updates and notices')

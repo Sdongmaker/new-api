@@ -232,18 +232,22 @@ export function AgentOnlineWallet(props: AgentOnlineWalletProps) {
     status as Record<string, unknown> | null
   )
   const showPricingLink = headerNav.pricing.enabled
+  const activePaymentType =
+    selectedPaymentMethod?.type ??
+    (topupInfo ? getDefaultPaymentType(topupInfo) : undefined)
   const formPayableCurrencySymbol = resolveWalletPayableCurrencySymbol({
+    paymentMethodType: activePaymentType,
     enableOnlineTopup: topupInfo?.enable_online_topup,
     enableStripeTopup: topupInfo?.enable_stripe_topup,
-    quotaDisplayType: currency?.quotaDisplayType,
-    customCurrencySymbol: currency?.customCurrencySymbol,
+    enableWaffoTopup: topupInfo?.enable_waffo_topup,
+    enableWaffoPancakeTopup: topupInfo?.enable_waffo_pancake_topup,
   })
   const confirmPayableCurrencySymbol = resolveWalletPayableCurrencySymbol({
     paymentMethodType: selectedPaymentMethod?.type,
     enableOnlineTopup: topupInfo?.enable_online_topup,
     enableStripeTopup: topupInfo?.enable_stripe_topup,
-    quotaDisplayType: currency?.quotaDisplayType,
-    customCurrencySymbol: currency?.customCurrencySymbol,
+    enableWaffoTopup: topupInfo?.enable_waffo_topup,
+    enableWaffoPancakeTopup: topupInfo?.enable_waffo_pancake_topup,
   })
 
   return (

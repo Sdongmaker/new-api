@@ -23,13 +23,23 @@ import {
   createRouter,
   RouterProvider,
 } from '@tanstack/react-router'
-import { cleanup, render, renderHook, screen } from '@testing-library/react'
+import { act, cleanup, render, renderHook, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import type { ReactNode } from 'react'
 import { toast } from 'sonner'
-import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from 'vitest'
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  test,
+  vi,
+} from 'vitest'
 
 import { PublicHeader } from '@/components/layout/components/public-header'
+import { checkIsActive } from '@/components/layout/lib/url-utils'
 import { NotificationPopover } from '@/components/notification-popover'
 import { ProfileDropdown } from '@/components/profile-dropdown'
 import { SignUp } from '@/features/auth/sign-up'
@@ -39,16 +49,19 @@ import { Wallet } from '@/features/wallet'
 import * as walletApi from '@/features/wallet/api'
 import { useSidebarData } from '@/hooks/use-sidebar-data'
 import { api } from '@/lib/api'
+import { createAppQueryClient } from '@/lib/query-client'
 import { ROLE } from '@/lib/roles'
 import { STATUS_QUERY_KEY } from '@/lib/status-query'
 import { useAuthStore } from '@/stores/auth-store'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import * as agentApi from '../api'
+import { ApplyAgentCard } from '../application/apply-agent-card'
 import { ApplyAgentDialog } from '../application/apply-agent-dialog'
 import { AgentContactRechargeCard } from '../components/agent-contact-recharge-card'
 import { AgentPortalHome } from '../components/agent-portal-home'
-import { AGENT_QUERY_KEYS } from '../constants'
+import { AGENT_QUERY_KEYS, AGENT_STATUS } from '../constants'
+import { useAgentSelfApplyEnabled } from '../hooks/use-agent-self-apply-enabled'
 import {
   normalizeSubdomainPrefixInput,
   resolveWalletPayableCurrencySymbol,
@@ -115,6 +128,10 @@ beforeAll(() => {
     configurable: true,
     value: () => [],
   })
+})
+
+beforeEach(() => {
+  useSystemConfigStore.getState().setLoading(false)
 })
 
 afterAll(() => {
@@ -227,7 +244,7 @@ describe('PR #7 buyer & self-apply UX regressions', () => {
     expect(toastErrorSpy).not.toHaveBeenCalled()
   })
 
-  test('normalizeSubdomainPrefixInput strips scheme, path, and root domain suffix cleanly', () => {
+  test('normalizeSubdomainPrefixInput strips scheme, port, query, hash, and root domain suffix cleanly', () => {
     expect(normalizeSubdomainPrefixInput('https://alice.28.al', '28.al')).toEqual(
       { value: 'alice', stripped: true }
     )
@@ -235,7 +252,37 @@ describe('PR #7 buyer & self-apply UX regressions', () => {
       value: 'alice',
       stripped: true,
     })
-    expect(normalizeSubdomainPrefixInput('MyShop', '28.al')).toEqual({
+    expect(normalizeSubdomainPrefixInput('alice.28.al:8443', '28.al')).toEqual({
+      value: 'alice',
+      stripped: true,
+    })
+    expect(
+      normalizeSubdomainPrefixInput('alice.28.al:8443/sign-in', '28.al')
+    ).toEqual({
+      value: 'alice',
+      stripped: true,
+    })
+    expect(
+      normalizeSubdomainPrefixInput('https://alice.28.al?from=home', '28.al')
+    ).toEqual({
+      value: 'alice',
+      stripped: true,
+    })
+    expect(
+      normalizeSubdomainPrefixInput('https://alice.28.al#apply', '28.al')
+    ).toEqual({
+      value: 'alice',
+      stripped: true,
+    })
+    expect(normalizeSubdomainPrefixInput('sub.alice.28.al', '28.al')).toEqual({
+      value: 'sub.alice',
+      stripped: true,
+    })
+    expect(normalizeSubdomainPrefixInput('alice.com', '28.al')).toEqual({
+      value: 'alice.com',
+      stripped: false,
+    })
+    expect(normalizeSubdomainPrefixInput('  MyShop  ', '28.al')).toEqual({
       value: 'myshop',
       stripped: false,
     })
@@ -455,12 +502,273 @@ describe('PR #7 buyer & self-apply UX regressions', () => {
 
     expect(await screen.findByText('Pay ¥10')).toBeVisible()
     expect(screen.getByText('Offline Top-Up & Billing Support')).toBeVisible()
+  })
+
+  test('resolveWalletPayableCurrencySymbol only emits ¥ for unambiguous Epay and omits symbol for Waffo, Pancake, Stripe, and mixed configs', () => {
+    // Epay-only
     expect(
-      resolveWalletPayableCurrencySymbol({ paymentMethodType: 'stripe' })
-    ).toBe('$')
-    expect(
-      resolveWalletPayableCurrencySymbol({ paymentMethodType: 'alipay' })
+      resolveWalletPayableCurrencySymbol({
+        enableOnlineTopup: true,
+        paymentMethodType: 'alipay',
+      })
     ).toBe('¥')
+    expect(
+      resolveWalletPayableCurrencySymbol({
+        enableOnlineTopup: true,
+      })
+    ).toBe('¥')
+
+    // Waffo + Epay mixed
+    expect(
+      resolveWalletPayableCurrencySymbol({
+        enableOnlineTopup: true,
+        enableWaffoTopup: true,
+        paymentMethodType: 'waffo',
+      })
+    ).toBe('')
+    expect(
+      resolveWalletPayableCurrencySymbol({
+        enableOnlineTopup: true,
+        enableWaffoTopup: true,
+        paymentMethodType: 'alipay',
+      })
+    ).toBe('¥')
+    expect(
+      resolveWalletPayableCurrencySymbol({
+        enableOnlineTopup: true,
+        enableWaffoTopup: true,
+      })
+    ).toBe('')
+
+    // Waffo Pancake + Epay mixed
+    expect(
+      resolveWalletPayableCurrencySymbol({
+        enableOnlineTopup: true,
+        enableWaffoPancakeTopup: true,
+        paymentMethodType: 'waffo_pancake',
+      })
+    ).toBe('')
+    expect(
+      resolveWalletPayableCurrencySymbol({
+        enableOnlineTopup: true,
+        enableWaffoPancakeTopup: true,
+      })
+    ).toBe('')
+
+    // Stripe + Epay mixed & Stripe-only
+    expect(
+      resolveWalletPayableCurrencySymbol({
+        enableOnlineTopup: true,
+        enableStripeTopup: true,
+        paymentMethodType: 'stripe',
+      })
+    ).toBe('')
+    expect(
+      resolveWalletPayableCurrencySymbol({
+        enableOnlineTopup: true,
+        enableStripeTopup: true,
+        paymentMethodType: 'alipay',
+      })
+    ).toBe('¥')
+    expect(
+      resolveWalletPayableCurrencySymbol({
+        enableOnlineTopup: false,
+        enableStripeTopup: true,
+        paymentMethodType: 'stripe',
+      })
+    ).toBe('')
+
+    // Waffo-only (even if display currency is CNY, never emit ¥)
+    expect(
+      resolveWalletPayableCurrencySymbol({
+        enableOnlineTopup: false,
+        enableWaffoTopup: true,
+        paymentMethodType: 'waffo',
+      })
+    ).toBe('')
+    expect(
+      resolveWalletPayableCurrencySymbol({
+        enableOnlineTopup: false,
+        enableWaffoTopup: true,
+      })
+    ).toBe('')
+  })
+
+  test('SignUp renders loading placeholder instead of mounting SignUpForm while /api/status is cold-loading', async () => {
+    // Keep /api/status pending indefinitely to simulate cold start
+    vi.spyOn(api, 'get').mockImplementation(
+      () => new Promise(() => undefined) as never
+    )
+
+    const qc = createQueryClient()
+    await renderInRouter(SignUp, qc, '/sign-up')
+
+    expect(screen.getByLabelText('Loading...')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Create account' })).toBeNull()
+    expect(screen.queryByLabelText('Username')).toBeNull()
+  })
+
+  test('ApplyAgentCard, ProfileHeader, and ProfileDropdown reflect Active, Suspended, and Disabled agent states accurately', async () => {
+    const user = userEvent.setup()
+    const qc = createQueryClient()
+    qc.setQueryData(STATUS_QUERY_KEY, {})
+
+    const baseProfile = {
+      id: 30,
+      username: 'agent_state_user',
+      display_name: 'Agent State',
+      email: 'state@example.com',
+      role: ROLE.USER,
+      status: 1,
+      quota: 0,
+      used_quota: 0,
+      request_count: 0,
+      group: 'default',
+      aff_count: 0,
+      aff_quota: 0,
+      aff_history_quota: 0,
+      created_time: 1700000000,
+    }
+
+    // SUSPENDED: hides Open Site, keeps Open Agent Console, shows Suspended title & warning badge
+    useAuthStore.getState().auth.setUser({
+      id: 30,
+      username: 'agent_state_user',
+      role: ROLE.USER,
+      agent_info: {
+        is_agent: true,
+        is_sub_user: false,
+        agent_id: 8,
+        agent_code: 'AG-10008',
+        agent_status: AGENT_STATUS.SUSPENDED,
+        subdomain_url: 'https://suspended.28.al',
+      },
+    })
+
+    const suspendedView = await renderInRouter(
+      () => <ApplyAgentCard />,
+      qc,
+      '/profile'
+    )
+    expect(await screen.findByText('Agent Account Suspended')).toBeVisible()
+    expect(screen.getByText('Suspended')).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Open Site' })).toBeNull()
+    expect(
+      screen.getByRole('button', { name: 'Open Agent Console' })
+    ).toBeVisible()
+    suspendedView.unmount()
+
+    // DISABLED: hides BOTH Open Site and Open Agent Console, ProfileDropdown hides Agent Console, ProfileHeader uses danger variant
+    useAuthStore.getState().auth.setUser({
+      id: 30,
+      username: 'agent_state_user',
+      role: ROLE.USER,
+      agent_info: {
+        is_agent: true,
+        is_sub_user: false,
+        agent_id: 8,
+        agent_code: 'AG-10008',
+        agent_status: AGENT_STATUS.DISABLED,
+        subdomain_url: 'https://disabled.28.al',
+      },
+    })
+
+    const disabledView = await renderInRouter(
+      () => <ApplyAgentCard />,
+      qc,
+      '/profile'
+    )
+    expect(await screen.findByText('Agent Account Disabled')).toBeVisible()
+    expect(screen.getByText('Disabled')).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Open Site' })).toBeNull()
+    expect(
+      screen.queryByRole('button', { name: 'Open Agent Console' })
+    ).toBeNull()
+    disabledView.unmount()
+
+    const headerView = render(
+      <ProfileHeader loading={false} profile={baseProfile} />
+    )
+    const agentBadge = screen.getByText('Agent').closest('[data-slot="status-badge"]')
+    expect(agentBadge).not.toHaveClass('text-success')
+    headerView.unmount()
+
+    await renderInRouter(ProfileDropdown, qc, '/dashboard')
+    await user.click(screen.getByRole('button'))
+    expect(await screen.findByText('Agent')).toBeVisible()
+    expect(screen.queryByText('Agent Console')).toBeNull()
+  })
+
+  test('useAgentSelfApplyEnabled waits for systemConfigLoading and suppresses global error toasts on eligibility failure', async () => {
+    const toastErrorSpy = vi.spyOn(toast, 'error')
+    const eligSpy = vi
+      .spyOn(agentApi, 'getAgentApplicationEligibility')
+      .mockRejectedValue(new Error('transient error'))
+
+    useAuthStore.getState().auth.setUser({
+      id: 41,
+      username: 'cold_user',
+      role: ROLE.USER,
+      agent_info: { is_agent: false, is_sub_user: false },
+    })
+
+    // While systemConfigStore is loading, eligibility must NOT fire
+    useSystemConfigStore.getState().setLoading(true)
+    const appQc = createAppQueryClient()
+    function Wrapper(props: { children: ReactNode }) {
+      return (
+        <QueryClientProvider client={appQc}>
+          {props.children}
+        </QueryClientProvider>
+      )
+    }
+
+    const hook = renderHook(() => useAgentSelfApplyEnabled(), {
+      wrapper: Wrapper,
+    })
+    expect(hook.result.current).toBe(false)
+    expect(eligSpy).not.toHaveBeenCalled()
+
+    // Once systemConfig finishes loading, failure must NOT trigger global toast.error
+    act(() => {
+      useSystemConfigStore.getState().setLoading(false)
+    })
+    await vi.waitFor(() => {
+      expect(eligSpy).toHaveBeenCalledTimes(1)
+    })
+    expect(toastErrorSpy).not.toHaveBeenCalled()
+    appQc.clear()
+  })
+
+  test('checkIsActive matches hash shortcuts across query params and curl/backdrop helpers escape shell and JS quotes', () => {
+    const hashItem = {
+      title: 'Become an Agent',
+      url: '/profile',
+      hash: 'apply-agent',
+    }
+    expect(checkIsActive('/profile#apply-agent', hashItem)).toBe(true)
+    expect(checkIsActive('/profile?tab=1#apply-agent', hashItem)).toBe(true)
+    expect(checkIsActive('/profile?tab=1', hashItem)).toBe(false)
+    expect(checkIsActive('/profile#other', hashItem)).toBe(false)
+
+    const curl = buildOverviewCurlCommand({
+      endpoint: "https://alice.28.al/v1/chat/completions?x='1'",
+      apiKey: "sk-abc'123",
+      model: "evil'$(id)",
+      scenario: 'chat',
+    })
+    expect(curl).toContain(
+      "curl 'https://alice.28.al/v1/chat/completions?x='\\''1'\\'''"
+    )
+    expect(curl).toContain("'Authorization: Bearer sk-abc'\\''123'")
+    expect(curl).toContain(`"model":"evil'\\''$(id)"`)
+
+    const site = makeImageAgentSite()
+    if (site.portal_config) {
+      site.portal_config.api_guide.recommended_model = "model'\\test"
+    }
+    const backdrop = buildSetupGuideBackdropCode('default', site)
+    expect(backdrop).toContain("model: 'model\\'\\\\test',")
   })
 
   test('overview guide helper generates /v1/images/generations for image scenario and OverviewDashboard hides disabled playground step', async () => {

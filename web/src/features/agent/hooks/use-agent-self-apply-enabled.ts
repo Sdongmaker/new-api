@@ -41,9 +41,11 @@ export function useAgentSelfApplyEnabled(): boolean {
   const queryClient = useContext(QueryClientContext)
   const user = useAuthStore((s) => s.auth.user)
   const agentSite = useSystemConfigStore((s) => s.config.agentSite)
+  const systemConfigLoading = useSystemConfigStore((s) => s.loading)
 
   const isCandidate =
     Boolean(queryClient) &&
+    !systemConfigLoading &&
     !agentSite &&
     user?.role === ROLE.USER &&
     !user?.agent_info?.is_agent &&
@@ -56,6 +58,7 @@ export function useAgentSelfApplyEnabled(): boolean {
       enabled: isCandidate,
       staleTime: 5 * 60 * 1000,
       retry: false,
+      meta: { errorToast: false },
     },
     queryClient ?? noopQueryClient
   )

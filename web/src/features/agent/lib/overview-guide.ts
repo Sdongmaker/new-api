@@ -73,26 +73,44 @@ export function resolveOverviewRequestGuide(args: {
   }
 }
 
+function escapePosixSingleQuoted(value: string): string {
+  return value.replaceAll("'", "'\\''")
+}
+
+function escapeJsSingleQuoted(value: string): string {
+  return value
+    .replaceAll('\\', '\\\\')
+    .replaceAll("'", "\\'")
+    .replaceAll('\n', '\\n')
+    .replaceAll('\r', '\\r')
+}
+
 export function buildOverviewCurlCommand(args: {
   endpoint: string
   apiKey: string
   model: string
   scenario?: AgentPortalScenario
 }): string {
-  if (args.scenario === 'image') {
-    return [
-      `curl ${args.endpoint} \\`,
-      '  -H "Content-Type: application/json" \\',
-      `  -H "Authorization: Bearer ${args.apiKey}" \\`,
-      `  -d '{"model":"${args.model}","prompt":"A serene minimalist studio desk in morning light","size":"1024x1024"}'`,
-    ].join('\n')
-  }
+  const safeEndpoint = `'${escapePosixSingleQuoted(args.endpoint)}'`
+  const safeAuthHeader = `'Authorization: Bearer ${escapePosixSingleQuoted(args.apiKey)}'`
+  const payload =
+    args.scenario === 'image'
+      ? {
+          model: args.model,
+          prompt: 'A serene minimalist studio desk in morning light',
+          size: '1024x1024',
+        }
+      : {
+          model: args.model,
+          messages: [{ role: 'user', content: 'Say hello in one sentence.' }],
+        }
+  const safeBody = `'${escapePosixSingleQuoted(JSON.stringify(payload))}'`
 
   return [
-    `curl ${args.endpoint} \\`,
+    `curl ${safeEndpoint} \\`,
     '  -H "Content-Type: application/json" \\',
-    `  -H "Authorization: Bearer ${args.apiKey}" \\`,
-    `  -d '{"model":"${args.model}","messages":[{"role":"user","content":"Say hello in one sentence."}]}'`,
+    `  -H ${safeAuthHeader} \\`,
+    `  -d ${safeBody}`,
   ].join('\n')
 }
 
@@ -109,11 +127,12 @@ export function buildSetupGuideBackdropCode(
   const scenario = apiGuide?.preferred_scenario ?? 'general'
   const model =
     apiGuide?.recommended_model?.trim() || fallbackModel || 'your-model'
+  const safeModel = escapeJsSingleQuoted(model)
 
   if (scenario === 'image') {
     return [
       'const image = await client.images.generate({',
-      `  model: '${model}',`,
+      `  model: '${safeModel}',`,
       "  prompt: 'Minimalist studio lighting',",
       '})',
       '',
@@ -125,7 +144,7 @@ export function buildSetupGuideBackdropCode(
 
   return [
     'const request = await client.chat.completions.create({',
-    `  model: '${model}',`,
+    `  model: '${safeModel}',`,
     "  messages: [{ role: 'user', content: 'Hello!' }],",
     '})',
     '',

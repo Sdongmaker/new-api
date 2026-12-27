@@ -295,6 +295,7 @@ export function PublicHeader(props: PublicHeaderProps) {
               {showThemeSwitch && <ThemeSwitch />}
               {showNotifications && (
                 <NotificationPopover
+                  // FORK-MOUNT: agent
                   open={notifications.popoverOpen && notifSurface === 'desktop'}
                   onOpenChange={(open) => {
                     setNotifSurface(open ? 'desktop' : null)

@@ -45,37 +45,43 @@ interface AgentPortalHomeProps {
   agentSite: AgentSiteInfo
 }
 
+function escapePosixSingleQuoted(value: string): string {
+  return value.replaceAll("'", "'\\''")
+}
+
 function buildQuickStartSnippet(
   apiBaseUrl: string,
   scenario: 'general' | 'image' | 'chat',
   recommendedModel: string
 ): { endpoint: string; curl: string } {
-  if (scenario === 'image') {
-    const model = recommendedModel || 'gpt-image-1'
-    const endpoint = `${apiBaseUrl}/images/generations`
-    const curl = [
-      `curl -X POST "${endpoint}" \\`,
-      `  -H "Authorization: Bearer sk-your-api-key" \\`,
-      `  -H "Content-Type: application/json" \\`,
-      `  -d '{`,
-      `    "model": "${model}",`,
-      `    "prompt": "A serene minimalist studio desk in morning light",`,
-      `    "size": "1024x1024"`,
-      `  }'`,
-    ].join('\n')
-    return { endpoint, curl }
-  }
+  const isImage = scenario === 'image'
+  const model = recommendedModel || (isImage ? 'gpt-image-1' : 'your-model')
+  const endpoint = isImage
+    ? `${apiBaseUrl}/images/generations`
+    : `${apiBaseUrl}/chat/completions`
+  const payload = isImage
+    ? {
+        model,
+        prompt: 'A serene minimalist studio desk in morning light',
+        size: '1024x1024',
+      }
+    : {
+        model,
+        messages: [{ role: 'user', content: 'Hello!' }],
+      }
 
-  const model = recommendedModel || 'gpt-4o-mini'
-  const endpoint = `${apiBaseUrl}/chat/completions`
+  const safeEndpoint = `'${escapePosixSingleQuoted(endpoint)}'`
+  const formattedJson = JSON.stringify(payload, null, 2)
+    .split('\n')
+    .map((line, idx) => (idx === 0 ? line : `  ${line}`))
+    .join('\n')
+  const safeBody = `'${escapePosixSingleQuoted(formattedJson)}'`
+
   const curl = [
-    `curl -X POST "${endpoint}" \\`,
+    `curl -X POST ${safeEndpoint} \\`,
     `  -H "Authorization: Bearer sk-your-api-key" \\`,
     `  -H "Content-Type: application/json" \\`,
-    `  -d '{`,
-    `    "model": "${model}",`,
-    `    "messages": [{"role": "user", "content": "Hello!"}]`,
-    `  }'`,
+    `  -d ${safeBody}`,
   ].join('\n')
   return { endpoint, curl }
 }

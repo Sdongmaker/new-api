@@ -164,6 +164,7 @@ function formatDisplayKey(key?: string): string {
   return `${key.slice(0, 7)}...${key.slice(-4)}`
 }
 
+// FORK-MOUNT: agent — endpoint/curl helpers delegated to @/features/agent/lib/overview-guide
 function SetupGuideBackdrop(props: { compact?: boolean; codePattern?: string }) {
   return (
     <>
@@ -191,6 +192,7 @@ function SetupGuideBackdrop(props: { compact?: boolean; codePattern?: string }) 
               : 'top-1 text-[11px] leading-5'
           )}
         >
+          {/* FORK-MOUNT: agent */}
           {props.codePattern ?? SETUP_GUIDE_CODE_PATTERN}
         </pre>
       </div>
@@ -665,6 +667,7 @@ export function OverviewDashboard() {
               <CardStaggerContainer className='grid items-stretch gap-4 xl:grid-cols-[minmax(0,1fr)_22rem]'>
                 <CardStaggerItem className='bg-card h-full overflow-hidden rounded-2xl border shadow-xs'>
                   <div className='relative h-full overflow-hidden p-4 sm:p-5'>
+                    {/* FORK-MOUNT: agent */}
                     <SetupGuideBackdrop codePattern={setupGuideBackdropCode} />
                     <div className='relative grid gap-5 lg:grid-cols-[minmax(0,1fr)_21rem]'>
                       <div className='flex min-w-0 flex-col gap-5'>
@@ -748,6 +751,7 @@ export function OverviewDashboard() {
             <CardStaggerContainer>
               <CardStaggerItem className='bg-card overflow-hidden rounded-2xl border shadow-xs'>
                 <div className='relative overflow-hidden px-4 py-3 sm:px-5'>
+                  {/* FORK-MOUNT: agent */}
                   <SetupGuideBackdrop
                     compact
                     codePattern={setupGuideBackdropCode}

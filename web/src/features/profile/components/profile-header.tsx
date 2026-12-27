@@ -24,6 +24,10 @@ import { Avatar, AvatarFallback } from '@/components/ui/avatar'
 import { Card, CardContent } from '@/components/ui/card'
 import { IconBadge, type IconBadgeTone } from '@/components/ui/icon-badge'
 import { Skeleton } from '@/components/ui/skeleton'
+import {
+  AGENT_STATUS,
+  AGENT_STATUS_META,
+} from '@/features/agent/constants' // FORK-MOUNT: agent
 import { getUserAvatarFallback, getUserAvatarStyle } from '@/lib/avatar'
 import { formatCompactNumber, formatQuota } from '@/lib/format'
 import { getRoleLabel } from '@/lib/roles'
@@ -44,7 +48,11 @@ interface ProfileHeaderProps {
 export function ProfileHeader({ profile, loading }: ProfileHeaderProps) {
   const { t } = useTranslation()
   // FORK-MOUNT: agent
-  const isAgent = useAuthStore((s) => Boolean(s.auth.user?.agent_info?.is_agent))
+  const agentInfo = useAuthStore((s) => s.auth.user?.agent_info)
+  const isAgent = Boolean(agentInfo?.is_agent)
+  const agentBadgeVariant =
+    AGENT_STATUS_META[agentInfo?.agent_status ?? AGENT_STATUS.ACTIVE]
+      ?.variant ?? 'success'
 
   if (loading) {
     return (
@@ -144,7 +152,7 @@ export function ProfileHeader({ profile, loading }: ProfileHeaderProps) {
               {isAgent && (
                 <StatusBadge
                   label={t('Agent')}
-                  variant='success'
+                  variant={agentBadgeVariant}
                   copyable={false}
                 />
               )}

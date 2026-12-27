@@ -122,7 +122,7 @@ export function RechargeFormCard({
     payableCurrencySymbol
       ? `${payableCurrencySymbol}${formatCurrency(value)}`
       : formatCurrency(value)
-  // Empty string must survive when cleared, otherwise the field can never be emptied
+  // FORK-MOUNT: agent — derive empty-field state to satisfy react/set-state-in-effect lint without changing behavior
   const [isAmountCleared, setIsAmountCleared] = useState(false)
   const localAmount =
     isAmountCleared && topupAmount === 0 ? '' : topupAmount.toString()

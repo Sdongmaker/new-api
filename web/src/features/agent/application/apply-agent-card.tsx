@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link } from '@tanstack/react-router'
+import { Link, useLocation } from '@tanstack/react-router'
 import {
   AlertCircle,
   CheckCircle2,
@@ -55,6 +55,7 @@ import {
   AGENT_APPLICATION_STATUS_META,
   AGENT_QUERY_KEYS,
   AGENT_STATUS,
+  AGENT_STATUS_META,
 } from '../constants'
 import { resolvePreferredAgentOrigin } from '../lib/helpers'
 import { ApplyAgentDialog } from './apply-agent-dialog'
@@ -80,8 +81,10 @@ function formatCooldownRemaining(
 export function ApplyAgentCard(props: ApplyAgentCardProps) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
+  const locationHash = useLocation({ select: (l) => l.hash })
   const user = useAuthStore((s) => s.auth.user)
   const agentSite = useSystemConfigStore((s) => s.config.agentSite)
+  const systemConfigLoading = useSystemConfigStore((s) => s.loading)
   const cardRef = useRef<HTMLDivElement>(null)
 
   const [applyOpen, setApplyOpen] = useState(false)
@@ -89,6 +92,7 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
 
   const isExistingAgent = !agentSite && Boolean(user?.agent_info?.is_agent)
   const isEligibleCandidate =
+    !systemConfigLoading &&
     !agentSite &&
     user?.role === ROLE.USER &&
     !user?.agent_info?.is_agent &&
@@ -99,6 +103,7 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
     queryFn: getAgentApplicationEligibility,
     enabled: isEligibleCandidate,
     retry: false,
+    meta: { errorToast: false },
   })
 
   const mineQuery = useQuery({
@@ -128,16 +133,14 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
   })
 
   useEffect(() => {
-    if (
-      typeof window !== 'undefined' &&
-      window.location.hash === '#apply-agent'
-    ) {
+    const normalizedHash = locationHash.replace(/^#/, '')
+    if (normalizedHash === 'apply-agent') {
       cardRef.current?.scrollIntoView?.({
         behavior: 'smooth',
         block: 'start',
       })
     }
-  }, [isExistingAgent, eligibilityQuery.data?.enabled])
+  }, [locationHash, isExistingAgent, eligibilityQuery.data?.enabled])
 
   if (isExistingAgent && user?.agent_info) {
     const agentInfo = user.agent_info
@@ -147,19 +150,39 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
         (subdomainUrl.startsWith('https://') ||
           subdomainUrl.startsWith('http://'))
     )
-    const isActive =
-      agentInfo.agent_status === undefined ||
-      agentInfo.agent_status === AGENT_STATUS.ACTIVE
+    const statusCode = agentInfo.agent_status ?? AGENT_STATUS.ACTIVE
+    const statusMeta =
+      AGENT_STATUS_META[statusCode] ?? AGENT_STATUS_META[AGENT_STATUS.ACTIVE]
+    const isActive = statusCode === AGENT_STATUS.ACTIVE
+    const isSuspended = statusCode === AGENT_STATUS.SUSPENDED
+    const isDisabled = statusCode === AGENT_STATUS.DISABLED
+
+    let cardTitle = t('Active Agent Account')
+    let cardDescription = t(
+      'Your agent portal is active. Manage pricing, customers, and branding in the Agent Console.'
+    )
+    let cardIconTone: 'success' | 'warning' | 'destructive' = 'success'
+    if (isSuspended) {
+      cardTitle = t('Agent Account Suspended')
+      cardDescription = t(
+        'Your agent account is currently suspended. Your subdomain is unavailable, and the Agent Console is in read-only mode.'
+      )
+      cardIconTone = 'warning'
+    } else if (isDisabled) {
+      cardTitle = t('Agent Account Disabled')
+      cardDescription = t(
+        'Your agent account has been disabled. Please contact the platform administrator if you need assistance.'
+      )
+      cardIconTone = 'destructive'
+    }
 
     return (
       <div id='apply-agent' ref={cardRef} className='scroll-mt-6'>
         <TitledCard
-          title={t('Active Agent Account')}
-          description={t(
-            'Your agent portal is active. Manage pricing, customers, and branding in the Agent Console.'
-          )}
+          title={cardTitle}
+          description={cardDescription}
           icon={<Store className='h-4 w-4' />}
-          iconTone='success'
+          iconTone={cardIconTone}
           disableHoverEffect
         >
           <div className='space-y-4'>
@@ -177,8 +200,8 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
                 />
               )}
               <StatusBadge
-                variant={isActive ? 'success' : 'warning'}
-                label={isActive ? t('Active') : t('Suspended')}
+                variant={statusMeta.variant}
+                label={t(statusMeta.labelKey)}
                 copyable={false}
               />
             </div>
@@ -200,7 +223,7 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
                     size='sm'
                     tooltip={t('Copy domain')}
                   />
-                  {isSafeSiteLink && (
+                  {isActive && isSafeSiteLink && (
                     <Button
                       variant='outline'
                       size='sm'
@@ -220,17 +243,19 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
               </div>
             )}
 
-            <div className='flex flex-wrap items-center justify-end gap-2'>
-              <Button
-                size='sm'
-                render={
-                  <Link to='/agent/$tab' params={{ tab: 'overview' }} />
-                }
-              >
-                <Store className='size-4' aria-hidden='true' />
-                {t('Open Agent Console')}
-              </Button>
-            </div>
+            {!isDisabled && (
+              <div className='flex flex-wrap items-center justify-end gap-2'>
+                <Button
+                  size='sm'
+                  render={
+                    <Link to='/agent/$tab' params={{ tab: 'overview' }} />
+                  }
+                >
+                  <Store className='size-4' aria-hidden='true' />
+                  {t('Open Agent Console')}
+                </Button>
+              </div>
+            )}
           </div>
         </TitledCard>
       </div>

@@ -40,6 +40,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
+import { AGENT_STATUS } from '@/features/agent/constants' // FORK-MOUNT: agent
 import { useAgentSelfApplyEnabled } from '@/features/agent/hooks/use-agent-self-apply-enabled' // FORK-MOUNT: agent
 import useDialogState from '@/hooks/use-dialog'
 import { useIsSidebarModuleVisible } from '@/hooks/use-sidebar-config'
@@ -59,6 +60,8 @@ export function ProfileDropdown() {
   const isSuperAdmin = user?.role === ROLE.SUPER_ADMIN
   // FORK-MOUNT: agent
   const isAgent = Boolean(user?.agent_info?.is_agent)
+  const agentStatus = user?.agent_info?.agent_status ?? AGENT_STATUS.ACTIVE
+  const canOpenAgentConsole = isAgent && agentStatus !== AGENT_STATUS.DISABLED
   const canSelfApplyAgent = useAgentSelfApplyEnabled()
   const isWalletVisible = useIsSidebarModuleVisible('/wallet')
   const isSecurityVisible = useIsSidebarModuleVisible('/security')
@@ -105,7 +108,11 @@ export function ProfileDropdown() {
                 {/* FORK-MOUNT: agent */}
                 {isAgent && (
                   <Badge
-                    variant='secondary'
+                    variant={
+                      agentStatus === AGENT_STATUS.DISABLED
+                        ? 'destructive'
+                        : 'secondary'
+                    }
                     className='h-4 px-1.5 py-0 text-[10px] leading-none font-medium'
                   >
                     {t('Agent')}
@@ -145,7 +152,7 @@ export function ProfileDropdown() {
           )}
 
           {/* FORK-MOUNT: agent */}
-          {isAgent && (
+          {canOpenAgentConsole && (
             <DropdownMenuItem
               onClick={() =>
                 navigate({ to: '/agent/$tab', params: { tab: 'overview' } })
