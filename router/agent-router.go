@@ -23,6 +23,23 @@ func registerAgentRoutes(apiRouter *gin.RouterGroup) {
 		adminAgentRoute.POST("/:id/profit/settle-now", middleware.RootAuth(), controller.AdminSettleAgentProfitNow)
 	}
 
+	adminAgentAppRoute := apiRouter.Group("/admin/agent-applications")
+	adminAgentAppRoute.Use(middleware.DisableCache())
+	{
+		adminAgentAppRoute.GET("", middleware.AdminAuth(), controller.AdminListAgentApplications)
+		adminAgentAppRoute.POST("/:id/approve", middleware.RootAuth(), controller.AdminApproveAgentApplication)
+		adminAgentAppRoute.POST("/:id/reject", middleware.RootAuth(), controller.AdminRejectAgentApplication)
+	}
+
+	agentAppRoute := apiRouter.Group("/agent/application")
+	agentAppRoute.Use(middleware.DisableCache(), middleware.UserAuth())
+	{
+		agentAppRoute.GET("/eligibility", controller.AgentGetApplicationEligibility)
+		agentAppRoute.GET("/mine", controller.AgentListMyApplications)
+		agentAppRoute.POST("", middleware.UserCriticalRateLimit("agent_apply"), controller.AgentSubmitApplication)
+		agentAppRoute.POST("/:id/withdraw", controller.AgentWithdrawApplication)
+	}
+
 	agentReadRoute := apiRouter.Group("/agent")
 	agentReadRoute.Use(middleware.DisableCache(), middleware.UserAuth(), middleware.AgentAuth(true))
 	{

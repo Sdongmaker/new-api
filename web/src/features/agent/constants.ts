@@ -55,6 +55,23 @@ export const PROFIT_STATUS_META: Record<
   reversed: { labelKey: 'Reversed', variant: 'danger' },
 }
 
+export const AGENT_APPLICATION_STATUS = {
+  PENDING: 'pending',
+  APPROVED: 'approved',
+  REJECTED: 'rejected',
+  WITHDRAWN: 'withdrawn',
+} as const
+
+export const AGENT_APPLICATION_STATUS_META: Record<
+  string,
+  { labelKey: string; variant: StatusVariant }
+> = {
+  pending: { labelKey: 'Pending Review', variant: 'warning' },
+  approved: { labelKey: 'Approved', variant: 'success' },
+  rejected: { labelKey: 'Rejected', variant: 'danger' },
+  withdrawn: { labelKey: 'Withdrawn', variant: 'neutral' },
+}
+
 export const LEDGER_TYPE_META: Record<
   string,
   { labelKey: string; variant: StatusVariant; sign: '+' | '-' | '~' }
@@ -159,4 +176,14 @@ export const AGENT_QUERY_KEYS = {
   siteConfig: ['agent', 'console', 'site-config'] as const,
   auditLogs: (params: Record<string, unknown>) =>
     ['agent', 'console', 'audit-logs', params] as const,
+  applicationEligibility: ['agent', 'application', 'eligibility'] as const,
+  myApplications: ['agent', 'application', 'mine'] as const,
+  adminApplications: (params: Record<string, unknown>) =>
+    ['agent', 'admin', 'applications', params] as const,
+  adminApplicationsPendingCount: [
+    'agent',
+    'admin',
+    'applications',
+    'pending-count',
+  ] as const,
 } as const

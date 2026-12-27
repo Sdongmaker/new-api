@@ -21,6 +21,7 @@ import {
   CardStaggerContainer,
   CardStaggerItem,
 } from '@/components/page-transition'
+import { ApplyAgentCard } from '@/features/agent/application/apply-agent-card' // FORK-MOUNT: agent
 import { isPlatformFundingHidden } from '@/features/agent/lib/helpers' // FORK-MOUNT: agent
 import { useStatus } from '@/hooks/use-status'
 import { useAuthStore } from '@/stores/auth-store'
@@ -72,6 +73,8 @@ export function Profile() {
                   profile={profile}
                   onProfileUpdate={refreshProfile}
                 />
+                {/* FORK-MOUNT: agent */}
+                <ApplyAgentCard />
               </div>
 
               <div className='space-y-4 sm:space-y-6 xl:sticky xl:top-6'>

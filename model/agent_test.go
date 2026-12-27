@@ -53,6 +53,7 @@ func TestAgentMigrationIdempotency(t *testing.T) {
 		"agent_ledger",
 		"agent_profit_records",
 		"agent_audit_logs",
+		"agent_applications",
 	}
 	for _, tbl := range tables {
 		assert.True(t, db.Migrator().HasTable(tbl), "table %s must exist", tbl)
