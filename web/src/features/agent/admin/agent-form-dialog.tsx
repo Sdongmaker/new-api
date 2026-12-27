@@ -106,6 +106,9 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
   const [allowSelfRegister, setAllowSelfRegister] = useState(() =>
     props.agent ? props.agent.allow_self_register !== 0 : true
   )
+  const [allowSubOnlineTopUp, setAllowSubOnlineTopUp] = useState(() =>
+    props.agent ? props.agent.allow_sub_online_topup !== false : true
+  )
   const [enforceApiHostIsolation, setEnforceApiHostIsolation] = useState(() =>
     props.agent ? props.agent.enforce_api_host_isolation !== 0 : false
   )
@@ -191,6 +194,7 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
           logo_url: logoUrl.trim(),
           contact_info: contactInfo.trim(),
           allow_self_register: allowSelfRegister ? 1 : 0,
+          allow_sub_online_topup: allowSubOnlineTopUp,
           enforce_api_host_isolation: enforceApiHostIsolation ? 1 : 0,
           remark: remark.trim(),
         })
@@ -214,6 +218,7 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
           logo_url: logoUrl.trim(),
           contact_info: contactInfo.trim(),
           allow_self_register: allowSelfRegister ? 1 : 0,
+          allow_sub_online_topup: allowSubOnlineTopUp,
           enforce_api_host_isolation: enforceApiHostIsolation ? 1 : 0,
           remark: remark.trim(),
         })
@@ -240,6 +245,7 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
         logo_url: logoUrl.trim(),
         contact_info: contactInfo.trim(),
         allow_self_register: allowSelfRegister ? 1 : 0,
+        allow_sub_online_topup: allowSubOnlineTopUp,
         enforce_api_host_isolation: enforceApiHostIsolation ? 1 : 0,
         remark: remark.trim(),
       })
@@ -571,6 +577,24 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
             id='agent-host-iso'
             checked={enforceApiHostIsolation}
             onCheckedChange={setEnforceApiHostIsolation}
+          />
+        </div>
+
+        <div className='flex items-center justify-between rounded-lg border px-3 py-2 sm:col-span-2'>
+          <div>
+            <Label htmlFor='agent-sub-online-topup'>
+              {t('Allow Customer Online Top-Up')}
+            </Label>
+            <p className='text-muted-foreground text-xs'>
+              {t(
+                'Allow customers on this agent subdomain to top up online via platform payment channels.'
+              )}
+            </p>
+          </div>
+          <Switch
+            id='agent-sub-online-topup'
+            checked={allowSubOnlineTopUp}
+            onCheckedChange={setAllowSubOnlineTopUp}
           />
         </div>
 

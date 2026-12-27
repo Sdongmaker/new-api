@@ -117,6 +117,14 @@ func creditTopUpQuota(tx *gorm.DB, userId int, creditedQuota int, updates map[st
 	return ErrTopUpQuotaLimitExceeded
 }
 
+// FORK-MOUNT: agent — atomically record online top-up ledger entries for agents & sub-users
+func creditTopUpOrderQuota(tx *gorm.DB, topUp *TopUp, creditedQuota int, updates map[string]any, provider string, operatorRole string) error {
+	if err := creditTopUpQuota(tx, topUp.UserId, creditedQuota, updates); err != nil {
+		return err
+	}
+	return RecordAgentOnlineTopUpInTx(tx, topUp.UserId, creditedQuota, provider, topUp.TradeNo, operatorRole)
+}
+
 func (topUp *TopUp) Update() error {
 	var err error
 	err = DB.Save(topUp).Error
@@ -215,7 +223,8 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 		if err := tx.Save(topUp).Error; err != nil {
 			return err
 		}
-		return creditTopUpQuota(tx, topUp.UserId, quotaToAdd, nil)
+		// FORK-MOUNT: agent
+		return creditTopUpOrderQuota(tx, topUp, quotaToAdd, nil, PaymentProviderEpay, "system")
 	})
 	if err != nil {
 		if !errors.Is(err, ErrTopUpNotFound) && !errors.Is(err, ErrPaymentMethodMismatch) && !errors.Is(err, ErrTopUpStatusInvalid) {
@@ -273,9 +282,10 @@ func Recharge(referenceId string, customerId string, callerIp string) (err error
 		if err != nil || quota <= 0 {
 			return ErrInvalidTopUpQuota
 		}
-		return creditTopUpQuota(tx, topUp.UserId, quota, map[string]any{
+		// FORK-MOUNT: agent
+		return creditTopUpOrderQuota(tx, topUp, quota, map[string]any{
 			"stripe_customer": customerId,
-		})
+		}, PaymentProviderStripe, "system")
 	})
 
 	if err != nil {
@@ -503,7 +513,8 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 		}
 
 		// 增加用户额度（立即写库，保持一致性）
-		if err := creditTopUpQuota(tx, topUp.UserId, quotaToAdd, nil); err != nil {
+		// FORK-MOUNT: agent
+		if err := creditTopUpOrderQuota(tx, topUp, quotaToAdd, nil, topUp.PaymentProvider, "admin"); err != nil {
 			return err
 		}
 
@@ -580,7 +591,8 @@ func RechargeCreem(referenceId string, customerEmail string, customerName string
 			}
 		}
 
-		return creditTopUpQuota(tx, topUp.UserId, quota, updateFields)
+		// FORK-MOUNT: agent
+		return creditTopUpOrderQuota(tx, topUp, quota, updateFields, PaymentProviderCreem, "system")
 	})
 
 	if err != nil {
@@ -638,7 +650,8 @@ func RechargeWaffo(tradeNo string, callerIp string) (err error) {
 			return err
 		}
 
-		return creditTopUpQuota(tx, topUp.UserId, quotaToAdd, nil)
+		// FORK-MOUNT: agent
+		return creditTopUpOrderQuota(tx, topUp, quotaToAdd, nil, PaymentProviderWaffo, "system")
 	})
 
 	if err != nil {
@@ -698,7 +711,8 @@ func RechargeWaffoPancake(tradeNo string) (err error) {
 			return err
 		}
 
-		return creditTopUpQuota(tx, topUp.UserId, quotaToAdd, nil)
+		// FORK-MOUNT: agent
+		return creditTopUpOrderQuota(tx, topUp, quotaToAdd, nil, PaymentProviderWaffoPancake, "system")
 	})
 
 	if err != nil {

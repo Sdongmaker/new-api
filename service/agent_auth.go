@@ -114,6 +114,7 @@ func BuildSelfAgentInfo(userID int) map[string]any {
 		info["agent_status"] = agent.Status
 		info["subdomain_prefix"] = agent.SubdomainPrefix
 		info["subdomain_url"] = "https://" + agent.SubdomainPrefix + "." + agent_setting.RootDomain()
+		info["allow_sub_online_topup"] = agent.AllowsSubOnlineTopUp()
 		return info
 	}
 	if sub, err := model.GetAgentSubUserByUserID(userID); err == nil && sub != nil {
@@ -128,6 +129,7 @@ func BuildSelfAgentInfo(userID int) map[string]any {
 			info["agent_subdomain_prefix"] = agent.SubdomainPrefix
 			info["agent_subdomain_url"] = "https://" + agent.SubdomainPrefix + "." + agent_setting.RootDomain()
 			info["enforce_api_host_isolation"] = agent.EnforceAPIHostIsolation != 0
+			info["allow_sub_online_topup"] = agent.AllowsSubOnlineTopUp()
 		}
 	}
 	return info

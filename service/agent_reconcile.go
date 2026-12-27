@@ -7,16 +7,20 @@ import (
 	"github.com/QuantumNous/new-api/model"
 )
 
-// AgentReconcileReport captures the exact 6-term identity equation from strong-consistent
+// AgentReconcileReport captures the exact identity equation from strong-consistent
 // main DB tables:
 //
-//	LHS (PlatformNetFunded) == RHS1 (AgentWallet) + RHS2 (SubUsersWallet) +
-//	                           RHS3 (AgentSelfConsumed) + RHS4 (SubUsersWholesaleConsumed) +
-//	                           RHS5 (PendingProfit)
+//	LHS (PlatformNetFunded + AgentOnlineFunded + SubUsersOnlineTopUp) ==
+//	    RHS1 (AgentWallet) + RHS2 (SubUsersWallet) +
+//	    RHS3 (AgentSelfConsumed) + RHS4 (SubUsersWholesaleConsumed) +
+//	    RHS5 (PendingProfit)
 type AgentReconcileReport struct {
 	AgentID                   int64 `json:"agent_id"`
 	AgentUserID               int   `json:"agent_user_id"`
-	PlatformNetFunded         int64 `json:"platform_net_funded"`          // LHS
+	PlatformNetFunded         int64 `json:"platform_net_funded"`          // LHS-1
+	AgentOnlineFunded         int64 `json:"agent_online_funded"`          // LHS-2
+	SubUsersOnlineTopUp       int64 `json:"sub_users_online_topup"`       // LHS-3
+	LHSTotal                  int64 `json:"lhs_total"`                    // LHS = LHS-1 + LHS-2 + LHS-3
 	AgentWalletQuota          int64 `json:"agent_wallet_quota"`           // RHS-1
 	SubUsersWalletQuota       int64 `json:"sub_users_wallet_quota"`       // RHS-2
 	AgentSelfNetConsumed      int64 `json:"agent_self_net_consumed"`      // RHS-3
@@ -61,7 +65,25 @@ func ReconcileAgent(agentID int64) (*AgentReconcileReport, error) {
 		Scan(&deductedSum).Error; err != nil {
 		return nil, err
 	}
-	lhs := fundedSum - deductedSum
+	platformNetFunded := fundedSum - deductedSum
+
+	var agentOnlineFunded int64
+	if err := model.DB.Model(&model.AgentLedger{}).
+		Where("agent_id = ? AND type = ?", agentID, model.AgentLedgerTypeAgentOnlineFund).
+		Select("COALESCE(SUM(amount), 0)").
+		Scan(&agentOnlineFunded).Error; err != nil {
+		return nil, err
+	}
+
+	var subUsersOnlineTopUp int64
+	if err := model.DB.Model(&model.AgentLedger{}).
+		Where("agent_id = ? AND type = ?", agentID, model.AgentLedgerTypeSubOnlineTopUp).
+		Select("COALESCE(SUM(amount), 0)").
+		Scan(&subUsersOnlineTopUp).Error; err != nil {
+		return nil, err
+	}
+
+	lhsTotal := platformNetFunded + agentOnlineFunded + subUsersOnlineTopUp
 
 	rhs1 := int64(agentUser.Quota)
 
@@ -115,12 +137,15 @@ func ReconcileAgent(agentID int64) (*AgentReconcileReport, error) {
 	}
 
 	rhsTotal := rhs1 + rhs2 + rhs3 + rhs4 + rhs5
-	diff := lhs - rhsTotal
+	diff := lhsTotal - rhsTotal
 
 	return &AgentReconcileReport{
 		AgentID:                   agent.ID,
 		AgentUserID:               agent.UserID,
-		PlatformNetFunded:         lhs,
+		PlatformNetFunded:         platformNetFunded,
+		AgentOnlineFunded:         agentOnlineFunded,
+		SubUsersOnlineTopUp:       subUsersOnlineTopUp,
+		LHSTotal:                  lhsTotal,
 		AgentWalletQuota:          rhs1,
 		SubUsersWalletQuota:       rhs2,
 		AgentSelfNetConsumed:      rhs3,

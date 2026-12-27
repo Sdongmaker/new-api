@@ -520,6 +520,17 @@ function SubUserQuotaDialogContent(props: {
   }
 
   const parsedQuota = parseQuotaFromInput(amountInput, unit, quotaPerUnit)
+  const maxRecallableQuota =
+    props.subUser.max_recallable_quota !== undefined
+      ? Math.max(
+          0,
+          Math.min(props.subUser.quota, props.subUser.max_recallable_quota)
+        )
+      : Math.max(0, props.subUser.quota)
+  const exceedsRecallCap =
+    props.mode === 'recall' &&
+    parsedQuota !== null &&
+    parsedQuota > maxRecallableQuota
 
   const moveMutation = useMutation({
     mutationFn: async (vars: {
@@ -532,8 +543,8 @@ function SubUserQuotaDialogContent(props: {
       if (vars.amount <= 0) {
         throw new Error(t('Please enter a positive amount'))
       }
-      if (vars.mode === 'recall' && vars.amount > props.subUser.quota) {
-        throw new Error(t('Recall amount exceeds customer balance'))
+      if (vars.mode === 'recall' && vars.amount > maxRecallableQuota) {
+        throw new Error(t('Recall amount exceeds maximum recallable quota'))
       }
       const payload = {
         amount: vars.amount,
@@ -607,7 +618,8 @@ function SubUserQuotaDialogContent(props: {
             disabled={
               moveMutation.isPending ||
               parsedQuota === null ||
-              parsedQuota <= 0
+              parsedQuota <= 0 ||
+              exceedsRecallCap
             }
           >
             {confirmLabel}
@@ -615,17 +627,46 @@ function SubUserQuotaDialogContent(props: {
         </>
       }
     >
-      <div className='bg-muted/40 flex items-center justify-between rounded-lg border px-3 py-2.5 text-sm'>
-        <span className='text-muted-foreground'>{t('Customer Balance')}</span>
-        <div className='text-right tabular-nums'>
-          <div className='font-semibold'>
-            {formatQuotaWithCurrency(props.subUser.quota, { locale })}
-          </div>
-          <div className='text-muted-foreground font-mono text-xs'>
-            {formatNumber(props.subUser.quota, locale)} {t('Quota')}
+      <div className='bg-muted/40 space-y-2 rounded-lg border px-3 py-2.5 text-sm'>
+        <div className='flex items-center justify-between'>
+          <span className='text-muted-foreground'>{t('Customer Balance')}</span>
+          <div className='text-right tabular-nums'>
+            <div className='font-semibold'>
+              {formatQuotaWithCurrency(props.subUser.quota, { locale })}
+            </div>
+            <div className='text-muted-foreground font-mono text-xs'>
+              {formatNumber(props.subUser.quota, locale)} {t('Quota')}
+            </div>
           </div>
         </div>
+        {props.mode === 'recall' && (
+          <div className='flex items-center justify-between border-t pt-2'>
+            <span className='text-muted-foreground'>
+              {t('Max Recallable Quota')}
+            </span>
+            <div className='text-right tabular-nums'>
+              <div className='font-semibold'>
+                {formatQuotaWithCurrency(maxRecallableQuota, { locale })}
+              </div>
+              <div className='text-muted-foreground font-mono text-xs'>
+                {formatNumber(maxRecallableQuota, locale)} {t('Quota')}
+              </div>
+            </div>
+          </div>
+        )}
       </div>
+
+      {props.mode === 'recall' &&
+        (maxRecallableQuota < props.subUser.quota ||
+          maxRecallableQuota === 0) && (
+          <Alert>
+            <AlertDescription>
+              {t(
+                'Customer online top-up balance cannot be recalled. Maximum recallable quota is capped at net agent transfers.'
+              )}
+            </AlertDescription>
+          </Alert>
+        )}
 
       <div className='space-y-1.5'>
         <div className='flex items-center justify-between'>
@@ -683,6 +724,11 @@ function SubUserQuotaDialogContent(props: {
               {formatQuotaWithCurrency(parsedQuota, { locale })}
             </strong>{' '}
             ({formatNumber(parsedQuota, locale)} {t('Quota')})
+          </p>
+        )}
+        {exceedsRecallCap && (
+          <p className='text-destructive text-xs'>
+            {t('Recall amount exceeds maximum recallable quota')}
           </p>
         )}
       </div>

@@ -23,6 +23,7 @@ import {
   getServerErrorStatus,
 } from '@/lib/server-error-message'
 
+import { AGENT_STATUS } from '../constants'
 import type { AgentLedger, SelfAgentInfo } from '../types'
 
 const SUBDOMAIN_PREFIX_REGEX = /^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/
@@ -120,6 +121,22 @@ export function isPlatformFundingHidden(
   agentInfo?: SelfAgentInfo | null
 ): boolean {
   return Boolean(agentInfo?.is_agent || agentInfo?.is_sub_user)
+}
+
+export function canUseAgentOnlineWallet(
+  agentInfo?: SelfAgentInfo | null
+): boolean {
+  if (!agentInfo) return false
+  if (agentInfo.is_agent) {
+    return (
+      agentInfo.agent_status === undefined ||
+      agentInfo.agent_status === AGENT_STATUS.ACTIVE
+    )
+  }
+  if (agentInfo.is_sub_user) {
+    return agentInfo.allow_sub_online_topup === true
+  }
+  return false
 }
 
 export function isAgentSiteUnavailableError(error: unknown): boolean {

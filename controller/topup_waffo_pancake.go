@@ -44,7 +44,13 @@ func RequestWaffoPancakeAmount(c *gin.Context) {
 		return
 	}
 
-	payMoney := getWaffoPancakePayMoney(req.Amount, group)
+	// FORK-MOUNT: agent
+	forceBaseRate, err := shouldForceAgentBaseTopUpPricing(id)
+	if err != nil {
+		paymentError(c, common.NewMessage("Database error, please contact the administrator"))
+		return
+	}
+	payMoney := getWaffoPancakePayMoneyWithOptions(req.Amount, group, forceBaseRate)
 	if payMoney <= 0.01 {
 		paymentError(c, common.NewMessage("Payment amount is too low"))
 		return
@@ -54,19 +60,25 @@ func RequestWaffoPancakeAmount(c *gin.Context) {
 }
 
 func getWaffoPancakePayMoney(amount int64, group string) float64 {
+	return getWaffoPancakePayMoneyWithOptions(amount, group, false)
+}
+
+func getWaffoPancakePayMoneyWithOptions(amount int64, group string, forceBaseRate bool) float64 {
 	dAmount := decimal.NewFromInt(amount)
 	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
 		dAmount = dAmount.Div(decimal.NewFromFloat(common.QuotaPerUnit))
 	}
 
-	topupGroupRatio := common.GetTopupGroupRatio(group)
-	if topupGroupRatio == 0 {
-		topupGroupRatio = 1
-	}
-
+	topupGroupRatio := 1.0
 	discount := 1.0
-	if ds, ok := operation_setting.GetPaymentSetting().AmountDiscount[int(amount)]; ok && ds > 0 {
-		discount = ds
+	if !forceBaseRate {
+		topupGroupRatio = common.GetTopupGroupRatio(group)
+		if topupGroupRatio == 0 {
+			topupGroupRatio = 1
+		}
+		if ds, ok := operation_setting.GetPaymentSetting().AmountDiscount[int(amount)]; ok && ds > 0 {
+			discount = ds
+		}
 	}
 
 	payMoney := dAmount.
@@ -371,7 +383,13 @@ func RequestWaffoPancakePay(c *gin.Context) {
 		return
 	}
 
-	payMoney := getWaffoPancakePayMoney(req.Amount, group)
+	// FORK-MOUNT: agent
+	forceBaseRate, err := shouldForceAgentBaseTopUpPricing(id)
+	if err != nil {
+		paymentError(c, common.NewMessage("Database error, please contact the administrator"))
+		return
+	}
+	payMoney := getWaffoPancakePayMoneyWithOptions(req.Amount, group, forceBaseRate)
 	if payMoney < 0.01 {
 		paymentError(c, common.NewMessage("Payment amount is too low"))
 		return
@@ -395,6 +413,11 @@ func RequestWaffoPancakePay(c *gin.Context) {
 	}
 
 	expiresInSeconds := 45 * 60
+	// FORK-MOUNT: agent
+	var successURL string
+	if service.IsAgentSubdomainRequest(c) {
+		successURL = paymentReturnPathForRequest(c, "/wallet?show_history=true")
+	}
 	session, err := service.CreateWaffoPancakeCheckoutSession(c.Request.Context(), &service.WaffoPancakeCreateSessionParams{
 		ProductID:     setting.WaffoPancakeProductID,
 		BuyerIdentity: getWaffoPancakeBuyerIdentity(user),
@@ -403,6 +426,7 @@ func RequestWaffoPancakePay(c *gin.Context) {
 			TaxCategory: "saas",
 		},
 		BuyerEmail:              getWaffoPancakeBuyerEmail(user),
+		SuccessURL:              successURL,
 		ExpiresInSeconds:        &expiresInSeconds,
 		OrderMerchantExternalID: tradeNo,
 	})

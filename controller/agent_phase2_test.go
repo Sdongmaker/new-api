@@ -12,7 +12,10 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/agent_setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/shopspring/decimal"
@@ -59,6 +62,7 @@ func setupAgentPhase2Fixture(t *testing.T) *agentPhase2Fixture {
 	model.DB = db
 	model.LOG_DB = db
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	model.InitAgentDialectCols()
 	common.RedisEnabled = false
 	common.PasswordLoginEnabled = true
 	common.RegisterEnabled = true
@@ -589,15 +593,41 @@ func TestAgentClosedFundingAndDeleteGuards(t *testing.T) {
 		assert.Equal(t, http.StatusForbidden, rec.Code, "user %d must be blocked from platform funding", uid)
 	}
 
-	// P0-5: AdminCompleteTopUp rejects pending order belonging to an agent.
-	require.NoError(t, f.db.Create(&model.TopUp{UserId: f.agentAUser.Id, TradeNo: "AGENT-TOPUP-1", Status: common.TopUpStatusPending}).Error)
-	topupRec := httptest.NewRecorder()
-	topupCtx, _ := gin.CreateTestContext(topupRec)
-	body, _ := common.Marshal(AdminCompleteTopupRequest{TradeNo: "AGENT-TOPUP-1"})
-	topupCtx.Request = httptest.NewRequest(http.MethodPost, "/api/user/topup/complete", bytes.NewReader(body))
-	topupCtx.Request.Header.Set("Content-Type", "application/json")
-	AdminCompleteTopUp(topupCtx)
-	assert.Contains(t, topupRec.Body.String(), "Quota for agents and sub-users must be managed through the agent funding flow")
+	// AdminCompleteTopUp succeeds for both agent and sub-user pending orders and writes ledger entries (Diff == 0).
+	require.NoError(t, f.db.Create(&model.TopUp{
+		UserId:          f.agentAUser.Id,
+		Amount:          10,
+		Money:           10,
+		TradeNo:         "AGENT-TOPUP-1",
+		PaymentMethod:   "alipay",
+		PaymentProvider: model.PaymentProviderEpay,
+		Status:          common.TopUpStatusPending,
+	}).Error)
+	require.NoError(t, f.db.Create(&model.TopUp{
+		UserId:          f.subAUser.Id,
+		Amount:          5,
+		Money:           5,
+		TradeNo:         "SUB-TOPUP-1",
+		PaymentMethod:   "alipay",
+		PaymentProvider: model.PaymentProviderEpay,
+		Status:          common.TopUpStatusPending,
+	}).Error)
+	for _, tradeNo := range []string{"AGENT-TOPUP-1", "SUB-TOPUP-1"} {
+		topupRec := httptest.NewRecorder()
+		topupCtx, _ := gin.CreateTestContext(topupRec)
+		body, _ := common.Marshal(AdminCompleteTopupRequest{TradeNo: tradeNo})
+		topupCtx.Request = httptest.NewRequest(http.MethodPost, "/api/user/topup/complete", bytes.NewReader(body))
+		topupCtx.Request.Header.Set("Content-Type", "application/json")
+		AdminCompleteTopUp(topupCtx)
+		require.Equal(t, http.StatusOK, topupRec.Code)
+		assert.Contains(t, topupRec.Body.String(), `"success":true`)
+	}
+	rep, err := service.ReconcileAgent(f.agentA.ID)
+	require.NoError(t, err)
+	assert.Equal(t, int64(10*common.QuotaPerUnit), rep.AgentOnlineFunded)
+	assert.Equal(t, int64(5*common.QuotaPerUnit), rep.SubUsersOnlineTopUp)
+	assert.Equal(t, int64(0), rep.Diff)
+	assert.True(t, rep.Balanced)
 
 	// P1-8: DeleteUser rejects deleting an agent or sub-user.
 	delRec := httptest.NewRecorder()
@@ -709,4 +739,324 @@ func TestAgentSubdomainInfoIsolationAndReadOnlyAuthGuards(t *testing.T) {
 	verCtx.Request.Host = "alice.28.al"
 	SendEmailVerification(verCtx)
 	assert.Contains(t, verRec.Body.String(), "New user registration has been disabled by administrator")
+}
+
+func TestAgentOnlineTopUpPricingRoutingGuardsAndSwitch(t *testing.T) {
+	f := setupAgentPhase2Fixture(t)
+	require.NoError(t, f.db.AutoMigrate(&model.TopUp{}, &model.UserSubscription{}))
+
+	// Save & restore global payment settings
+	oldServerAddr := system_setting.ServerAddress
+	oldPrice := operation_setting.Price
+	oldMinTopUp := operation_setting.MinTopUp
+	oldPayAddr := operation_setting.PayAddress
+	oldEpayId := operation_setting.EpayId
+	oldEpayKey := operation_setting.EpayKey
+	oldPayMethods := operation_setting.PayMethods
+	oldTopUpLink := common.TopUpLink
+	oldStripeUnit := setting.StripeUnitPrice
+	oldStripeMin := setting.StripeMinTopUp
+	oldWaffoUnit := setting.WaffoUnitPrice
+	oldWaffoMin := setting.WaffoMinTopUp
+	oldWaffoReturn := setting.WaffoReturnUrl
+	oldPancakeUnit := setting.WaffoPancakeUnitPrice
+	oldPancakeMin := setting.WaffoPancakeMinTopUp
+	oldPaymentSetting := *operation_setting.GetPaymentSetting()
+	oldGroupRatioJSON := common.TopupGroupRatio2JSONString()
+	t.Cleanup(func() {
+		system_setting.ServerAddress = oldServerAddr
+		operation_setting.Price = oldPrice
+		operation_setting.MinTopUp = oldMinTopUp
+		operation_setting.PayAddress = oldPayAddr
+		operation_setting.EpayId = oldEpayId
+		operation_setting.EpayKey = oldEpayKey
+		operation_setting.PayMethods = oldPayMethods
+		common.TopUpLink = oldTopUpLink
+		setting.StripeUnitPrice = oldStripeUnit
+		setting.StripeMinTopUp = oldStripeMin
+		setting.WaffoUnitPrice = oldWaffoUnit
+		setting.WaffoMinTopUp = oldWaffoMin
+		setting.WaffoReturnUrl = oldWaffoReturn
+		setting.WaffoPancakeUnitPrice = oldPancakeUnit
+		setting.WaffoPancakeMinTopUp = oldPancakeMin
+		*operation_setting.GetPaymentSetting() = oldPaymentSetting
+		_ = common.UpdateTopupGroupRatioByJSONString(oldGroupRatioJSON)
+	})
+
+	system_setting.ServerAddress = "https://new.28.al"
+	operation_setting.Price = 1
+	operation_setting.MinTopUp = 1
+	operation_setting.PayAddress = "https://pay.example.com"
+	operation_setting.EpayId = "1001"
+	operation_setting.EpayKey = "test-epay-secret"
+	operation_setting.PayMethods = []map[string]string{{"name": "Alipay", "type": "alipay"}}
+	common.TopUpLink = "https://shop.example.com"
+	setting.StripeUnitPrice = 1
+	setting.StripeMinTopUp = 1
+	setting.WaffoUnitPrice = 1
+	setting.WaffoMinTopUp = 1
+	setting.WaffoReturnUrl = "https://new.28.al/custom-waffo-return"
+	setting.WaffoPancakeUnitPrice = 1
+	setting.WaffoPancakeMinTopUp = 1
+	operation_setting.GetPaymentSetting().AmountDiscount = map[int]float64{100: 0.85}
+	operation_setting.GetPaymentSetting().ComplianceConfirmed = true
+	operation_setting.GetPaymentSetting().ComplianceTermsVersion = operation_setting.CurrentComplianceTermsVersion
+	require.NoError(t, common.UpdateTopupGroupRatioByJSONString(`{"default":1,"vip":0.9,"svip":0.8}`))
+
+	// Place directUser, agentAUser, and subAUser all in "svip" (0.8 group ratio) to prove zero-arbitrage parity.
+	require.NoError(t, f.db.Model(&model.User{}).Where("id IN ?", []int{f.directUser.Id, f.agentAUser.Id, f.subAUser.Id}).Update("group", "svip").Error)
+
+	// 1. GET /api/user/topup/info parity
+	callTopUpInfo := func(uid int) map[string]any {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/user/topup/info", nil)
+		c.Set("id", uid)
+		GetTopUpInfo(c)
+		require.Equal(t, http.StatusOK, rec.Code)
+		var resp struct {
+			Success bool           `json:"success"`
+			Data    map[string]any `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &resp))
+		require.True(t, resp.Success)
+		return resp.Data
+	}
+
+	directInfo := callTopUpInfo(f.directUser.Id)
+	assert.Equal(t, true, directInfo["enable_redemption"])
+	assert.NotEmpty(t, directInfo["discount"])
+	assert.Equal(t, "https://shop.example.com", directInfo["topup_link"])
+
+	for _, uid := range []int{f.agentAUser.Id, f.subAUser.Id} {
+		info := callTopUpInfo(uid)
+		assert.Equal(t, false, info["enable_redemption"])
+		assert.Empty(t, info["discount"], "discount must be stripped for agent/sub-user")
+		assert.Empty(t, info["topup_link"])
+	}
+
+	// 2. Payment quoting endpoints force TopupGroupRatio=1.0 & AmountDiscount=1.0 for agents & sub-users.
+	quoteJSON := func(handler gin.HandlerFunc, uid int, host string, body string) string {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/quote", bytes.NewBufferString(body))
+		c.Request.Host = host
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Set("id", uid)
+		handler(c)
+		require.Equal(t, http.StatusOK, rec.Code)
+		var resp struct {
+			Message string `json:"message"`
+			Data    string `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Equal(t, "success", resp.Message, "body=%s", rec.Body.String())
+		return resp.Data
+	}
+
+	// Direct svip user: 100 * 1.0 * 0.8 * 0.85 = 68.00
+	assert.Equal(t, "68.00", quoteJSON(RequestAmount, f.directUser.Id, "new.28.al", `{"amount":100}`))
+	assert.Equal(t, "68.00", quoteJSON(RequestStripeAmount, f.directUser.Id, "new.28.al", `{"amount":100}`))
+	assert.Equal(t, "68.00", quoteJSON(RequestWaffoAmount, f.directUser.Id, "new.28.al", `{"amount":100}`))
+	assert.Equal(t, "68.00", quoteJSON(RequestWaffoPancakeAmount, f.directUser.Id, "new.28.al", `{"amount":100}`))
+
+	// Agent & Sub-user in svip: forced 1.0 ratio & 1.0 discount => 100.00 across ALL gateways!
+	for _, tc := range []struct {
+		uid  int
+		host string
+	}{
+		{f.agentAUser.Id, "new.28.al"},
+		{f.agentAUser.Id, "alice.28.al"},
+		{f.subAUser.Id, "alice.28.al"},
+	} {
+		assert.Equal(t, "100.00", quoteJSON(RequestAmount, tc.uid, tc.host, `{"amount":100}`))
+		assert.Equal(t, "100.00", quoteJSON(RequestStripeAmount, tc.uid, tc.host, `{"amount":100}`))
+		assert.Equal(t, "100.00", quoteJSON(RequestWaffoAmount, tc.uid, tc.host, `{"amount":100}`))
+		assert.Equal(t, "100.00", quoteJSON(RequestWaffoPancakeAmount, tc.uid, tc.host, `{"amount":100}`))
+	}
+	assert.True(t, getStripeCreditedQuotaWithOptions(100, "svip", true).Equal(decimal.NewFromInt(100).Mul(decimal.NewFromFloat(common.QuotaPerUnit))))
+
+	// 3. Epay RequestEpay on agent subdomain: charges 100.00, return_url -> alice.28.al/wallet, notify_url -> new.28.al
+	epayRec := httptest.NewRecorder()
+	epayCtx, _ := gin.CreateTestContext(epayRec)
+	epayCtx.Request = httptest.NewRequest(http.MethodPost, "/api/user/pay", bytes.NewBufferString(`{"amount":100,"payment_method":"alipay"}`))
+	epayCtx.Request.Host = "alice.28.al"
+	epayCtx.Request.Header.Set("Content-Type", "application/json")
+	epayCtx.Set("id", f.subAUser.Id)
+	RequestEpay(epayCtx)
+	require.Equal(t, http.StatusOK, epayRec.Code)
+	var epayResp struct {
+		Message string            `json:"message"`
+		Data    map[string]string `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(epayRec.Body.Bytes(), &epayResp))
+	require.Equal(t, "success", epayResp.Message, "body=%s", epayRec.Body.String())
+	assert.Equal(t, "100.00", epayResp.Data["money"])
+	assert.Equal(t, "https://alice.28.al/wallet", epayResp.Data["return_url"])
+	assert.Equal(t, "https://new.28.al/api/user/epay/notify", epayResp.Data["notify_url"])
+
+	// 4. paymentReturnPathForRequest subdomain routing & anti-Host-Header-injection
+	for _, tc := range []struct {
+		host   string
+		suffix string
+		want   string
+	}{
+		{"alice.28.al", "/wallet", "https://alice.28.al/wallet"},
+		{"alice.28.al:443", "/wallet?show_history=true", "https://alice.28.al/wallet?show_history=true"},
+		{"new.28.al", "/wallet", "https://new.28.al/wallet"},
+		{"evil.com", "/wallet", "https://new.28.al/wallet"},
+		{"unknown-sub.28.al", "/wallet", "https://new.28.al/wallet"},
+		{"a.b.28.al", "/wallet", "https://new.28.al/wallet"},
+	} {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/user/pay", nil)
+		c.Request.Host = tc.host
+		assert.Equal(t, tc.want, paymentReturnPathForRequest(c, tc.suffix), "host=%s", tc.host)
+	}
+
+	// Stripe redirect-injection defense on agent subdomain: malicious client success_url/cancel_url overwritten
+	stripeReq := &StripePayRequest{
+		Amount:        10,
+		PaymentMethod: model.PaymentMethodStripe,
+		SuccessURL:    "https://evil.example/phish",
+		CancelURL:     "https://evil.example/cancel",
+	}
+	setting.StripeApiSecret = "" // stop right before hitting live Stripe API after URL rewrite
+	stripeRec := httptest.NewRecorder()
+	stripeCtx, _ := gin.CreateTestContext(stripeRec)
+	stripeCtx.Request = httptest.NewRequest(http.MethodPost, "/api/user/stripe/pay", nil)
+	stripeCtx.Request.Host = "alice.28.al"
+	stripeCtx.Set("id", f.subAUser.Id)
+	stripeAdaptor.RequestPay(stripeCtx, stripeReq)
+	assert.Equal(t, "https://alice.28.al/wallet", stripeReq.SuccessURL)
+	assert.Equal(t, "https://alice.28.al/wallet", stripeReq.CancelURL)
+
+	// Creem checkout request includes verified agent subdomain success_url
+	var capturedCreemReq CreemCheckoutRequest
+	creemBody, err := common.Marshal(CreemCheckoutRequest{
+		ProductId:  "prod_1",
+		RequestId:  "ref_1",
+		SuccessUrl: "https://alice.28.al/wallet",
+	})
+	require.NoError(t, err)
+	require.NoError(t, common.Unmarshal(creemBody, &capturedCreemReq))
+	assert.Equal(t, "https://alice.28.al/wallet", capturedCreemReq.SuccessUrl)
+
+	// 5. AllowAgentOrSubUserOnlineTopUp middleware matrix + non-online funding still blocked
+	checkOnlineGuard := func(uid int, host string) int {
+		engine := gin.New()
+		engine.POST("/online", func(c *gin.Context) {
+			c.Set("id", uid)
+			c.Next()
+		}, middleware.AllowAgentOrSubUserOnlineTopUp(), func(c *gin.Context) {
+			c.JSON(http.StatusOK, gin.H{"ok": true})
+		})
+		req := httptest.NewRequest(http.MethodPost, "/online", nil)
+		req.Host = host
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	assert.Equal(t, http.StatusOK, checkOnlineGuard(f.directUser.Id, "new.28.al"))
+	assert.Equal(t, http.StatusOK, checkOnlineGuard(f.agentAUser.Id, "new.28.al"))
+	assert.Equal(t, http.StatusOK, checkOnlineGuard(f.agentAUser.Id, "alice.28.al"))
+	assert.Equal(t, http.StatusForbidden, checkOnlineGuard(f.agentAUser.Id, "bob.28.al"))
+	assert.Equal(t, http.StatusOK, checkOnlineGuard(f.subAUser.Id, "alice.28.al"))
+	assert.Equal(t, http.StatusForbidden, checkOnlineGuard(f.subAUser.Id, "new.28.al"))
+	assert.Equal(t, http.StatusForbidden, checkOnlineGuard(f.subAUser.Id, "bob.28.al"))
+
+	// Admin toggles allow_sub_online_topup false -> true via AdminUpdateAgent (audit + cache + enforcement)
+	updateAllow := func(allow bool) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Params = gin.Params{{Key: "id", Value: fmt.Sprintf("%d", f.agentA.ID)}}
+		c.Set("id", f.rootUser.Id)
+		c.Set("username", f.rootUser.Username)
+		c.Set("role", common.RoleRootUser)
+		body, _ := common.Marshal(map[string]any{"allow_sub_online_topup": allow})
+		c.Request = httptest.NewRequest(http.MethodPut, fmt.Sprintf("/api/admin/agents/%d", f.agentA.ID), bytes.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		AdminUpdateAgent(c)
+		require.Equal(t, http.StatusOK, rec.Code)
+		assert.Contains(t, rec.Body.String(), fmt.Sprintf(`"allow_sub_online_topup":%t`, allow))
+	}
+
+	updateAllow(false)
+	assert.Equal(t, http.StatusForbidden, checkOnlineGuard(f.subAUser.Id, "alice.28.al"))
+	// Agent self-topup remains allowed even when sub-user online top-up is off!
+	assert.Equal(t, http.StatusOK, checkOnlineGuard(f.agentAUser.Id, "new.28.al"))
+	assert.Equal(t, false, service.BuildSelfAgentInfo(f.subAUser.Id)["allow_sub_online_topup"])
+
+	// Verify audit log recorded allow_sub_online_topup change
+	var latestAudit model.AgentAuditLog
+	require.NoError(t, f.db.Where("agent_id = ? AND action = ?", f.agentA.ID, "agent.update").Order("id desc").First(&latestAudit).Error)
+	assert.Contains(t, latestAudit.BeforeJSON, `"allow_sub_online_topup":true`)
+	assert.Contains(t, latestAudit.AfterJSON, `"allow_sub_online_topup":false`)
+
+	updateAllow(true)
+	assert.Equal(t, http.StatusOK, checkOnlineGuard(f.subAUser.Id, "alice.28.al"))
+	assert.Equal(t, true, service.BuildSelfAgentInfo(f.subAUser.Id)["allow_sub_online_topup"])
+
+	// Suspended agent is blocked from self online top-up AND blocks sub-user online top-up
+	suspended := model.AgentStatusSuspended
+	_, _, err = model.UpdateAgentTx(f.agentA.ID, model.UpdateAgentParams{Status: &suspended})
+	require.NoError(t, err)
+	_ = service.InvalidateAgentDomainCache(t.Context())
+	assert.Equal(t, http.StatusForbidden, checkOnlineGuard(f.agentAUser.Id, "new.28.al"))
+	assert.Equal(t, http.StatusForbidden, checkOnlineGuard(f.subAUser.Id, "alice.28.al"))
+
+	// Re-activate agent and verify recall anti-cashout HTTP 400 error mapping
+	active := model.AgentStatusActive
+	_, _, err = model.UpdateAgentTx(f.agentA.ID, model.UpdateAgentParams{Status: &active})
+	require.NoError(t, err)
+	_ = service.InvalidateAgentDomainCache(t.Context())
+
+	require.NoError(t, f.db.Create(&model.TopUp{
+		UserId:          f.subAUser.Id,
+		Amount:          20,
+		Money:           20,
+		TradeNo:         "SUB-ONLINE-RECALL-GUARD",
+		PaymentMethod:   "alipay",
+		PaymentProvider: model.PaymentProviderEpay,
+		Status:          common.TopUpStatusPending,
+	}).Error)
+	_, err = model.RechargeEpay("SUB-ONLINE-RECALL-GUARD", "alipay", "127.0.0.1")
+	require.NoError(t, err)
+
+	recallRec := httptest.NewRecorder()
+	recallEngine := gin.New()
+	recallEngine.POST("/api/agent/sub-users/:user_id/recall", func(c *gin.Context) {
+		c.Set("id", f.agentAUser.Id)
+		c.Set("username", f.agentAUser.Username)
+		c.Next()
+	}, middleware.AgentAuth(false), AgentRecallFromSubUser)
+	// f.subAUser received 100,000 initial transfer + 10,000,000 online top-up = 10,100,000 total;
+	// recalling 200,000 exceeds net transferred (100,000) and MUST be rejected with HTTP 400.
+	recallBody, _ := common.Marshal(agentTransferQuotaRequest{
+		Amount:         200000,
+		IdempotencyKey: "recall-over-cap-0001",
+		Remark:         "attempt cashout",
+	})
+	recallReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/agent/sub-users/%d/recall", f.subAUser.Id), bytes.NewReader(recallBody))
+	recallReq.Header.Set("Content-Type", "application/json")
+	recallEngine.ServeHTTP(recallRec, recallReq)
+	assert.Equal(t, http.StatusBadRequest, recallRec.Code)
+	assert.Contains(t, recallRec.Body.String(), "Recall amount exceeds net quota transferred by agent")
+
+	// Non-online funding routes (redemption, checkin, aff_transfer, subscriptions) remain strictly 403
+	for _, uid := range []int{f.agentAUser.Id, f.subAUser.Id} {
+		for _, route := range []string{"/api/user/topup", "/api/user/checkin", "/api/user/aff_transfer", "/api/subscription/epay/pay"} {
+			eng := gin.New()
+			eng.POST(route, func(c *gin.Context) {
+				c.Set("id", uid)
+				c.Next()
+			}, middleware.RejectAgentOrSubUserPlatformFunding(), func(c *gin.Context) {
+				c.JSON(http.StatusOK, gin.H{"ok": true})
+			})
+			rec := httptest.NewRecorder()
+			eng.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, route, nil))
+			assert.Equal(t, http.StatusForbidden, rec.Code, "uid=%d route=%s", uid, route)
+		}
+	}
 }

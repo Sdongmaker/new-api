@@ -87,18 +87,25 @@ func formatWaffoAmount(amount float64, currency string) string {
 // Waffo only accepts USD, so this function handles the conversion from different
 // display types (USD/CNY/TOKENS) to the actual USD amount to charge.
 func getWaffoPayMoney(amount float64, group string) float64 {
+	return getWaffoPayMoneyWithOptions(amount, group, false)
+}
+
+func getWaffoPayMoneyWithOptions(amount float64, group string, forceBaseRate bool) float64 {
 	originalAmount := amount
 	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
 		amount = amount / common.QuotaPerUnit
 	}
-	topupGroupRatio := common.GetTopupGroupRatio(group)
-	if topupGroupRatio == 0 {
-		topupGroupRatio = 1
-	}
+	topupGroupRatio := 1.0
 	discount := 1.0
-	if ds, ok := operation_setting.GetPaymentSetting().AmountDiscount[int(originalAmount)]; ok {
-		if ds > 0 {
-			discount = ds
+	if !forceBaseRate {
+		topupGroupRatio = common.GetTopupGroupRatio(group)
+		if topupGroupRatio == 0 {
+			topupGroupRatio = 1
+		}
+		if ds, ok := operation_setting.GetPaymentSetting().AmountDiscount[int(originalAmount)]; ok {
+			if ds > 0 {
+				discount = ds
+			}
 		}
 	}
 	return amount * setting.WaffoUnitPrice * topupGroupRatio * discount
@@ -134,7 +141,13 @@ func RequestWaffoAmount(c *gin.Context) {
 		return
 	}
 
-	payMoney := getWaffoPayMoney(float64(req.Amount), group)
+	// FORK-MOUNT: agent
+	forceBaseRate, err := shouldForceAgentBaseTopUpPricing(id)
+	if err != nil {
+		paymentError(c, common.NewMessage("Database error, please contact the administrator"))
+		return
+	}
+	payMoney := getWaffoPayMoneyWithOptions(float64(req.Amount), group, forceBaseRate)
 	if payMoney <= 0.01 {
 		paymentError(c, common.NewMessage("Payment amount is too low"))
 		return
@@ -204,7 +217,13 @@ func RequestWaffoPay(c *gin.Context) {
 	// resolvedPayMethodType/Name 为空时，Waffo 自动选择支付方式
 
 	group, _ := model.GetUserGroup(id, true)
-	payMoney := getWaffoPayMoney(float64(req.Amount), group)
+	// FORK-MOUNT: agent
+	forceBaseRate, err := shouldForceAgentBaseTopUpPricing(id)
+	if err != nil {
+		paymentError(c, common.NewMessage("Database error, please contact the administrator"))
+		return
+	}
+	payMoney := getWaffoPayMoneyWithOptions(float64(req.Amount), group, forceBaseRate)
 	if payMoney < 0.01 {
 		paymentError(c, common.NewMessage("Payment amount is too low"))
 		return
@@ -254,6 +273,10 @@ func RequestWaffoPay(c *gin.Context) {
 	returnUrl := paymentReturnPath("/wallet?show_history=true")
 	if setting.WaffoReturnUrl != "" {
 		returnUrl = setting.WaffoReturnUrl
+	}
+	// FORK-MOUNT: agent
+	if service.IsAgentSubdomainRequest(c) {
+		returnUrl = paymentReturnPathForRequest(c, "/wallet?show_history=true")
 	}
 
 	currency := getWaffoCurrency()

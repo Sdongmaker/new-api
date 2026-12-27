@@ -44,6 +44,7 @@ type AgentDomainSnapshot struct {
 	DefaultSubUserGroup     string                  `json:"default_sub_user_group"`
 	DefaultTemplateID       int64                   `json:"default_template_id"`
 	AllowSelfRegister       bool                    `json:"allow_self_register"`
+	AllowSubOnlineTopUp     bool                    `json:"allow_sub_online_topup"`
 	EnforceAPIHostIsolation bool                    `json:"enforce_api_host_isolation"`
 	RegisterWelcomeQuota    int64                   `json:"register_welcome_quota"`
 }
@@ -259,6 +260,7 @@ func agentToDomainSnapshot(agent *model.Agent) *AgentDomainSnapshot {
 		DefaultSubUserGroup:     agent.DefaultSubUserGroup,
 		DefaultTemplateID:       agent.DefaultTemplateID,
 		AllowSelfRegister:       agent.AllowSelfRegister != 0,
+		AllowSubOnlineTopUp:     agent.AllowsSubOnlineTopUp(),
 		EnforceAPIHostIsolation: agent.EnforceAPIHostIsolation != 0,
 		RegisterWelcomeQuota:    agent.RegisterWelcomeQuota,
 	}

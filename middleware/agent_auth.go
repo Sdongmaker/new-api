@@ -6,6 +6,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/agent_setting"
 	"github.com/gin-gonic/gin"
 )
@@ -93,4 +94,82 @@ func RejectAgentOrSubUserPlatformFunding() gin.HandlerFunc {
 // RejectAgentOrSubUserPlatformFunding.
 func RejectAgentSubUserPlatformFunding() gin.HandlerFunc {
 	return RejectAgentOrSubUserPlatformFunding()
+}
+
+// AllowAgentOrSubUserOnlineTopUp gates online payment quoting and initiation
+// routes for agents and agent sub-users:
+//   - Active agent: allowed on primary domain OR own active subdomain.
+//   - Active sub-user: allowed ONLY on own active agent's subdomain when the
+//     agent is active and AllowSubOnlineTopUp is enabled (DisableSubOnlineTopUp == 0).
+//   - Direct platform users: always passed through.
+func AllowAgentOrSubUserOnlineTopUp() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if !agent_setting.IsEnabled() {
+			c.Next()
+			return
+		}
+		userID := c.GetInt("id")
+		if userID <= 0 {
+			c.Next()
+			return
+		}
+
+		// 1. Agent owner self online top-up
+		agent, err := model.GetAgentByUserID(userID)
+		if err != nil && !errors.Is(err, model.ErrAgentNotFound) {
+			abortWithWebMessage(c, http.StatusServiceUnavailable, "AGENT_LOOKUP_FAILED", common.NewMessage("Database error, please contact the administrator"))
+			return
+		}
+		if agent != nil {
+			if agent.Status != model.AgentStatusActive {
+				abortWithWebMessage(c, http.StatusForbidden, "AGENT_ONLINE_TOPUP_DISABLED", common.NewMessage("Online top-up is not available for inactive agent accounts."))
+				return
+			}
+			domainCtx := service.GetAgentDomainContext(c)
+			onPrimary := domainCtx != nil && domainCtx.Kind == service.DomainKindPrimary
+			onOwnSubdomain := domainCtx != nil && domainCtx.Kind == service.DomainKindAgent && domainCtx.AgentID == agent.ID
+			if !onPrimary && !onOwnSubdomain {
+				abortWithWebMessage(c, http.StatusForbidden, "AGENT_ONLINE_TOPUP_DISABLED", common.NewMessage("Online top-up is not allowed on this domain."))
+				return
+			}
+			c.Next()
+			return
+		}
+
+		// 2. Agent sub-user online top-up
+		sub, err := model.GetAgentSubUserByUserID(userID)
+		if err != nil && !errors.Is(err, model.ErrAgentSubUserNotFound) {
+			abortWithWebMessage(c, http.StatusServiceUnavailable, "AGENT_LOOKUP_FAILED", common.NewMessage("Database error, please contact the administrator"))
+			return
+		}
+		if sub != nil {
+			domainCtx := service.GetAgentDomainContext(c)
+			if domainCtx == nil || domainCtx.Kind != service.DomainKindAgent || domainCtx.AgentID != sub.AgentID {
+				abortWithWebMessage(c, http.StatusForbidden, "AGENT_ONLINE_TOPUP_DISABLED", common.NewMessage("Online top-up is not enabled for this account. Please contact your agent."))
+				return
+			}
+			if sub.Status != model.AgentSubUserStatusActive {
+				abortWithWebMessage(c, http.StatusForbidden, "AGENT_ONLINE_TOPUP_DISABLED", common.NewMessage("Online top-up is not enabled for this account. Please contact your agent."))
+				return
+			}
+			ownerAgent, ownerErr := model.GetAgentByID(sub.AgentID)
+			if ownerErr != nil {
+				if errors.Is(ownerErr, model.ErrAgentNotFound) {
+					abortWithWebMessage(c, http.StatusForbidden, "AGENT_ONLINE_TOPUP_DISABLED", common.NewMessage("Online top-up is not enabled for this account. Please contact your agent."))
+					return
+				}
+				abortWithWebMessage(c, http.StatusServiceUnavailable, "AGENT_LOOKUP_FAILED", common.NewMessage("Database error, please contact the administrator"))
+				return
+			}
+			if ownerAgent.Status != model.AgentStatusActive || !ownerAgent.AllowsSubOnlineTopUp() {
+				abortWithWebMessage(c, http.StatusForbidden, "AGENT_ONLINE_TOPUP_DISABLED", common.NewMessage("Online top-up is not enabled for this account. Please contact your agent."))
+				return
+			}
+			c.Next()
+			return
+		}
+
+		// 3. Regular direct platform user
+		c.Next()
+	}
 }

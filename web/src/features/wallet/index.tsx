@@ -23,7 +23,11 @@ import { useTranslation } from 'react-i18next'
 import { ErrorState } from '@/components/error-state' // FORK-MOUNT: agent
 import { SectionPageLayout } from '@/components/layout'
 import { AgentContactRechargeCard } from '@/features/agent/components/agent-contact-recharge-card' // FORK-MOUNT: agent
-import { isPlatformFundingHidden } from '@/features/agent/lib/helpers' // FORK-MOUNT: agent
+import { AgentOnlineWallet } from '@/features/agent/components/agent-online-wallet' // FORK-MOUNT: agent
+import {
+  canUseAgentOnlineWallet,
+  isPlatformFundingHidden,
+} from '@/features/agent/lib/helpers' // FORK-MOUNT: agent
 import type { SelfAgentInfo } from '@/features/agent/types' // FORK-MOUNT: agent
 import { useStatus } from '@/hooks/use-status'
 import { useSystemConfig } from '@/hooks/use-system-config'
@@ -102,6 +106,14 @@ export function Wallet(props: WalletProps) {
   // FORK-MOUNT: agent
   const agentInfo = useAuthStore((s) => s.auth.user?.agent_info)
   if (agentInfo && isPlatformFundingHidden(agentInfo)) {
+    if (canUseAgentOnlineWallet(agentInfo)) {
+      return (
+        <AgentOnlineWallet
+          agentInfo={agentInfo}
+          initialShowHistory={props.initialShowHistory}
+        />
+      )
+    }
     return <AgentRestrictedWallet agentInfo={agentInfo} />
   }
   return <StandardWallet {...props} />

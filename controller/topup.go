@@ -16,7 +16,6 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
-	"github.com/QuantumNous/new-api/setting/agent_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/Calcium-Ion/go-epay/epay"
@@ -124,6 +123,8 @@ func GetTopUpInfo(c *gin.Context) {
 		"discount":                operation_setting.GetPaymentSetting().AmountDiscount,
 		"topup_link":              common.TopUpLink,
 	}
+	// FORK-MOUNT: agent
+	applyAgentTopUpInfoOverrides(c.GetInt("id"), data)
 	common.ApiSuccess(c, data)
 }
 
@@ -173,6 +174,10 @@ func epayCallbackPartnerMatches(client *epay.Client, params map[string]string) b
 }
 
 func getPayMoney(amount int64, group string) float64 {
+	return getPayMoneyWithOptions(amount, group, false)
+}
+
+func getPayMoneyWithOptions(amount int64, group string, forceBaseRate bool) float64 {
 	dAmount := decimal.NewFromInt(amount)
 	// 充值金额以“展示类型”为准：
 	// - USD/CNY: 前端传 amount 为金额单位；TOKENS: 前端传 tokens，需要换成 USD 金额
@@ -181,20 +186,23 @@ func getPayMoney(amount int64, group string) float64 {
 		dAmount = dAmount.Div(dQuotaPerUnit)
 	}
 
-	topupGroupRatio := common.GetTopupGroupRatio(group)
-	if topupGroupRatio == 0 {
-		topupGroupRatio = 1
+	topupGroupRatio := 1.0
+	discount := 1.0
+	if !forceBaseRate {
+		topupGroupRatio = common.GetTopupGroupRatio(group)
+		if topupGroupRatio == 0 {
+			topupGroupRatio = 1
+		}
+		// apply optional preset discount by the original request amount (if configured), default 1.0
+		if ds, ok := operation_setting.GetPaymentSetting().AmountDiscount[int(amount)]; ok {
+			if ds > 0 {
+				discount = ds
+			}
+		}
 	}
 
 	dTopupGroupRatio := decimal.NewFromFloat(topupGroupRatio)
 	dPrice := decimal.NewFromFloat(operation_setting.Price)
-	// apply optional preset discount by the original request amount (if configured), default 1.0
-	discount := 1.0
-	if ds, ok := operation_setting.GetPaymentSetting().AmountDiscount[int(amount)]; ok {
-		if ds > 0 {
-			discount = ds
-		}
-	}
 	dDiscount := decimal.NewFromFloat(discount)
 
 	payMoney := dAmount.Mul(dPrice).Mul(dTopupGroupRatio).Mul(dDiscount)
@@ -326,7 +334,13 @@ func RequestEpay(c *gin.Context) {
 		paymentError(c, common.NewMessage("Failed to get the user group"))
 		return
 	}
-	payMoney := getPayMoney(req.Amount, group)
+	// FORK-MOUNT: agent
+	forceBaseRate, err := shouldForceAgentBaseTopUpPricing(id)
+	if err != nil {
+		paymentError(c, common.NewMessage("Database error, please contact the administrator"))
+		return
+	}
+	payMoney := getPayMoneyWithOptions(req.Amount, group, forceBaseRate)
 	if payMoney < 0.01 {
 		paymentError(c, common.NewMessage("Payment amount is too low"))
 		return
@@ -338,7 +352,12 @@ func RequestEpay(c *gin.Context) {
 	}
 
 	callBackAddress := service.GetCallbackAddress()
-	returnUrl, _ := url.Parse(paymentReturnPath("/usage-logs"))
+	// FORK-MOUNT: agent
+	returnPath := paymentReturnPath("/usage-logs")
+	if service.IsAgentSubdomainRequest(c) {
+		returnPath = paymentReturnPathForRequest(c, "/wallet")
+	}
+	returnUrl, _ := url.Parse(returnPath)
 	notifyUrl, _ := url.Parse(callBackAddress + "/api/user/epay/notify")
 	tradeNo := fmt.Sprintf("%s%d", common.GetRandomString(6), time.Now().Unix())
 	tradeNo = fmt.Sprintf("USR%dNO%s", id, tradeNo)
@@ -549,7 +568,13 @@ func RequestAmount(c *gin.Context) {
 		paymentError(c, common.NewMessage("Failed to get the user group"))
 		return
 	}
-	payMoney := getPayMoney(req.Amount, group)
+	// FORK-MOUNT: agent
+	forceBaseRate, err := shouldForceAgentBaseTopUpPricing(id)
+	if err != nil {
+		paymentError(c, common.NewMessage("Database error, please contact the administrator"))
+		return
+	}
+	payMoney := getPayMoneyWithOptions(req.Amount, group, forceBaseRate)
 	if payMoney <= 0.01 {
 		paymentError(c, common.NewMessage("Payment amount is too low"))
 		return
@@ -622,16 +647,6 @@ func AdminCompleteTopUp(c *gin.Context) {
 	// 订单级互斥，防止并发补单
 	LockOrder(req.TradeNo)
 	defer UnlockOrder(req.TradeNo)
-
-	// FORK-MOUNT: agent — block manual platform top-up completion for agents and sub-users
-	if agent_setting.IsEnabled() {
-		if topUp := model.GetTopUpByTradeNo(req.TradeNo); topUp != nil {
-			if isAgent, isSubUser, checkErr := model.IsUserAgentOrSubUser(topUp.UserId); checkErr == nil && (isAgent || isSubUser) {
-				common.ApiErrorT(c, "Quota for agents and sub-users must be managed through the agent funding flow")
-				return
-			}
-		}
-	}
 
 	if err := model.ManualCompleteTopUp(req.TradeNo, c.ClientIP()); err != nil {
 		common.ApiError(c, err)

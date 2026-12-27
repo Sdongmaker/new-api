@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
@@ -57,10 +58,16 @@ func (*StripeAdaptor) RequestAmount(c *gin.Context, req *StripePayRequest) {
 		paymentError(c, common.NewMessage("Failed to get the user group"))
 		return
 	}
-	if rejectInvalidCreditedQuota(c, id, getStripeCreditedQuota(req.Amount, group)) {
+	// FORK-MOUNT: agent
+	forceBaseRate, err := shouldForceAgentBaseTopUpPricing(id)
+	if err != nil {
+		paymentError(c, common.NewMessage("Database error, please contact the administrator"))
 		return
 	}
-	payMoney := getStripePayMoney(float64(req.Amount), group)
+	if rejectInvalidCreditedQuota(c, id, getStripeCreditedQuotaWithOptions(req.Amount, group, forceBaseRate)) {
+		return
+	}
+	payMoney := getStripePayMoneyWithOptions(float64(req.Amount), group, forceBaseRate)
 	if payMoney <= 0.01 {
 		paymentError(c, common.NewMessage("Payment amount is too low"))
 		return
@@ -82,14 +89,20 @@ func (*StripeAdaptor) RequestPay(c *gin.Context, req *StripePayRequest) {
 		return
 	}
 
-	if req.SuccessURL != "" && common.ValidateRedirectURL(req.SuccessURL) != nil {
-		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Payment success redirect URL is not in the trusted domain list"), gin.H{"data": ""})
-		return
-	}
+	// FORK-MOUNT: agent — force verified subdomain return URLs on agent subdomains
+	if service.IsAgentSubdomainRequest(c) {
+		req.SuccessURL = paymentReturnPathForRequest(c, "/wallet")
+		req.CancelURL = paymentReturnPathForRequest(c, "/wallet")
+	} else {
+		if req.SuccessURL != "" && common.ValidateRedirectURL(req.SuccessURL) != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Payment success redirect URL is not in the trusted domain list"), gin.H{"data": ""})
+			return
+		}
 
-	if req.CancelURL != "" && common.ValidateRedirectURL(req.CancelURL) != nil {
-		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Payment cancel redirect URL is not in the trusted domain list"), gin.H{"data": ""})
-		return
+		if req.CancelURL != "" && common.ValidateRedirectURL(req.CancelURL) != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Payment cancel redirect URL is not in the trusted domain list"), gin.H{"data": ""})
+			return
+		}
 	}
 
 	id := c.GetInt("id")
@@ -98,7 +111,16 @@ func (*StripeAdaptor) RequestPay(c *gin.Context, req *StripePayRequest) {
 		paymentError(c, common.NewMessage("User does not exist"))
 		return
 	}
+	// FORK-MOUNT: agent
+	forceBaseRate, err := shouldForceAgentBaseTopUpPricing(id)
+	if err != nil {
+		paymentError(c, common.NewMessage("Database error, please contact the administrator"))
+		return
+	}
 	chargedMoney := GetChargedAmount(float64(req.Amount), *user)
+	if forceBaseRate {
+		chargedMoney = float64(req.Amount)
+	}
 	if rejectInvalidCreditedQuota(c, id,
 		decimal.NewFromFloat(chargedMoney).Mul(decimal.NewFromFloat(common.QuotaPerUnit)),
 	) {
@@ -413,9 +435,16 @@ func GetChargedAmount(count float64, user model.User) float64 {
 }
 
 func getStripeCreditedQuota(amount int64, group string) decimal.Decimal {
-	topUpGroupRatio := common.GetTopupGroupRatio(group)
-	if topUpGroupRatio == 0 {
-		topUpGroupRatio = 1
+	return getStripeCreditedQuotaWithOptions(amount, group, false)
+}
+
+func getStripeCreditedQuotaWithOptions(amount int64, group string, forceBaseRate bool) decimal.Decimal {
+	topUpGroupRatio := 1.0
+	if !forceBaseRate {
+		topUpGroupRatio = common.GetTopupGroupRatio(group)
+		if topUpGroupRatio == 0 {
+			topUpGroupRatio = 1
+		}
 	}
 	return decimal.NewFromInt(amount).
 		Mul(decimal.NewFromFloat(topUpGroupRatio)).
@@ -423,20 +452,27 @@ func getStripeCreditedQuota(amount int64, group string) decimal.Decimal {
 }
 
 func getStripePayMoney(amount float64, group string) float64 {
+	return getStripePayMoneyWithOptions(amount, group, false)
+}
+
+func getStripePayMoneyWithOptions(amount float64, group string, forceBaseRate bool) float64 {
 	originalAmount := amount
 	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
 		amount = amount / common.QuotaPerUnit
 	}
 	// Using float64 for monetary calculations is acceptable here due to the small amounts involved
-	topupGroupRatio := common.GetTopupGroupRatio(group)
-	if topupGroupRatio == 0 {
-		topupGroupRatio = 1
-	}
-	// apply optional preset discount by the original request amount (if configured), default 1.0
+	topupGroupRatio := 1.0
 	discount := 1.0
-	if ds, ok := operation_setting.GetPaymentSetting().AmountDiscount[int(originalAmount)]; ok {
-		if ds > 0 {
-			discount = ds
+	if !forceBaseRate {
+		topupGroupRatio = common.GetTopupGroupRatio(group)
+		if topupGroupRatio == 0 {
+			topupGroupRatio = 1
+		}
+		// apply optional preset discount by the original request amount (if configured), default 1.0
+		if ds, ok := operation_setting.GetPaymentSetting().AmountDiscount[int(originalAmount)]; ok {
+			if ds > 0 {
+				discount = ds
+			}
 		}
 	}
 	payMoney := amount * setting.StripeUnitPrice * topupGroupRatio * discount
