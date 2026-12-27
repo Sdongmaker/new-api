@@ -16,13 +16,20 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useQuery } from '@tanstack/react-query' // FORK-MOUNT: agent
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { ErrorState } from '@/components/error-state' // FORK-MOUNT: agent
 import { SectionPageLayout } from '@/components/layout'
+import { AgentContactRechargeCard } from '@/features/agent/components/agent-contact-recharge-card' // FORK-MOUNT: agent
+import { isPlatformFundingHidden } from '@/features/agent/lib/helpers' // FORK-MOUNT: agent
+import type { SelfAgentInfo } from '@/features/agent/types' // FORK-MOUNT: agent
 import { useStatus } from '@/hooks/use-status'
 import { useSystemConfig } from '@/hooks/use-system-config'
 import { getSelf } from '@/lib/api'
+import { requireServerSuccess } from '@/lib/server-error-message' // FORK-MOUNT: agent
+import { useAuthStore } from '@/stores/auth-store' // FORK-MOUNT: agent
 
 import { AffiliateRewardsCard } from './components/affiliate-rewards-card'
 import { BillingHistoryDialog } from './components/dialogs/billing-history-dialog'
@@ -59,7 +66,48 @@ interface WalletProps {
   initialShowHistory?: boolean
 }
 
+// FORK-MOUNT: agent — agent & sub-user accounts have platform funding blocked
+function AgentRestrictedWallet(props: { agentInfo: SelfAgentInfo }) {
+  const { t } = useTranslation()
+  const selfQuery = useQuery({
+    queryKey: ['wallet', 'agent-self'],
+    queryFn: async () => {
+      const response = await getSelf()
+      const checked = requireServerSuccess(response)
+      return (checked?.data as UserWalletData | undefined) ?? null
+    },
+  })
+
+  return (
+    <SectionPageLayout>
+      <SectionPageLayout.Title>{t('Wallet')}</SectionPageLayout.Title>
+      <SectionPageLayout.Content>
+        <div className='mx-auto flex w-full max-w-7xl flex-col gap-4 sm:gap-5'>
+          {selfQuery.isError ? (
+            <ErrorState onRetry={() => void selfQuery.refetch()} />
+          ) : (
+            <WalletStatsCard
+              user={selfQuery.data ?? null}
+              loading={selfQuery.isLoading}
+            />
+          )}
+          <AgentContactRechargeCard agentInfo={props.agentInfo} />
+        </div>
+      </SectionPageLayout.Content>
+    </SectionPageLayout>
+  )
+}
+
 export function Wallet(props: WalletProps) {
+  // FORK-MOUNT: agent
+  const agentInfo = useAuthStore((s) => s.auth.user?.agent_info)
+  if (agentInfo && isPlatformFundingHidden(agentInfo)) {
+    return <AgentRestrictedWallet agentInfo={agentInfo} />
+  }
+  return <StandardWallet {...props} />
+}
+
+function StandardWallet(props: WalletProps) {
   const { t } = useTranslation()
   const [user, setUser] = useState<UserWalletData | null>(null)
   const [userLoading, setUserLoading] = useState(true)

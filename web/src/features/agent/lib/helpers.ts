@@ -1,0 +1,300 @@
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+import DOMPurify from 'dompurify'
+
+import {
+  getServerErrorSources,
+  getServerErrorStatus,
+} from '@/lib/server-error-message'
+
+import type { AgentLedger, SelfAgentInfo } from '../types'
+
+const SUBDOMAIN_PREFIX_REGEX = /^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/
+const DIGITS_ONLY_REGEX = /^\d+$/
+
+export function generateIdempotencyKey(prefix = 'ag'): string {
+  const cleanPrefix =
+    prefix.replaceAll(/[^a-zA-Z0-9_-]/g, '').slice(0, 16) || 'ag'
+  if (
+    typeof crypto !== 'undefined' &&
+    typeof crypto.randomUUID === 'function'
+  ) {
+    return `${cleanPrefix}-${crypto.randomUUID()}`
+  }
+  const randomPart = Math.random().toString(36).slice(2, 14)
+  return `${cleanPrefix}-${Date.now().toString(36)}-${randomPart}`
+}
+
+export function validateSubdomainPrefix(
+  raw: string,
+  reservedPrefixes: readonly string[] = []
+): { valid: boolean; normalized: string; errorKey?: string } {
+  const normalized = raw.trim().toLowerCase()
+  if (!normalized) {
+    return {
+      valid: false,
+      normalized,
+      errorKey: 'Subdomain prefix is required',
+    }
+  }
+  if (
+    !SUBDOMAIN_PREFIX_REGEX.test(normalized) ||
+    normalized.includes('--') ||
+    DIGITS_ONLY_REGEX.test(normalized)
+  ) {
+    return {
+      valid: false,
+      normalized,
+      errorKey:
+        'Prefix must be 3-32 lowercase letters, digits, or single hyphens, and cannot be all digits',
+    }
+  }
+  if (reservedPrefixes.includes(normalized)) {
+    return {
+      valid: false,
+      normalized,
+      errorKey: 'Subdomain prefix is reserved',
+    }
+  }
+  return { valid: true, normalized }
+}
+
+export function validateHttpsLogoUrl(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed) return true
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.protocol === 'https:' && parsed.hostname.length > 0
+  } catch {
+    return false
+  }
+}
+
+export function parseQuotaFromInput(
+  rawValue: string,
+  unit: 'usd' | 'quota',
+  quotaPerUnit: number
+): number | null {
+  const trimmed = rawValue.trim()
+  if (!trimmed) return null
+  const num = Number(trimmed)
+  if (!Number.isFinite(num) || num < 0) return null
+  if (unit === 'quota') {
+    if (!Number.isInteger(num)) return null
+    return num
+  }
+  const safePerUnit = quotaPerUnit > 0 ? quotaPerUnit : 500000
+  return Math.round(num * safePerUnit)
+}
+
+export function quotaToUsdNumber(quota: number, quotaPerUnit: number): number {
+  const safePerUnit = quotaPerUnit > 0 ? quotaPerUnit : 500000
+  return quota / safePerUnit
+}
+
+export function isPlatformFundingHidden(
+  agentInfo?: SelfAgentInfo | null
+): boolean {
+  return Boolean(agentInfo?.is_agent || agentInfo?.is_sub_user)
+}
+
+export function isAgentSiteUnavailableError(error: unknown): boolean {
+  if (getServerErrorStatus(error) !== 404) return false
+  return getServerErrorSources(error).some(
+    (source) => source.code === 'AGENT_SITE_UNAVAILABLE'
+  )
+}
+
+/**
+ * Resolve the preferred API origin (without trailing slash) for a user.
+ * Sub-users and agents prioritize their dedicated agent subdomain origin.
+ */
+export function resolvePreferredAgentOrigin(
+  agentInfo?: SelfAgentInfo | null
+): string | null {
+  const candidate =
+    (agentInfo?.is_sub_user ? agentInfo.agent_subdomain_url : undefined) ||
+    (agentInfo?.is_agent ? agentInfo.subdomain_url : undefined)
+  if (!candidate || !candidate.trim()) return null
+  return candidate.trim().replace(/\/+$/, '')
+}
+
+export function resolvePreferredAgentApiBaseUrl(
+  agentInfo?: SelfAgentInfo | null
+): string | null {
+  const origin = resolvePreferredAgentOrigin(agentInfo)
+  return origin ? `${origin}/v1` : null
+}
+
+/**
+ * Normalize an API endpoint URL for origin/base deduplication by trimming
+ * trailing slashes and an optional trailing `/v1` segment.
+ */
+export function normalizeApiUrlForCompare(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '')
+  return trimmed.replace(/\/v1$/i, '').toLowerCase()
+}
+
+export function extractUrlOrigin(raw: string): string | null {
+  try {
+    return new URL(raw.trim()).origin.toLowerCase()
+  } catch {
+    return null
+  }
+}
+
+function isSafeFooterHref(rawHref: string): boolean {
+  const val = rawHref.trim()
+  if (!val || val.startsWith('//')) return false
+  try {
+    const parsed = new URL(val)
+    if (parsed.protocol === 'https:') {
+      return parsed.hostname.length > 0
+    }
+    if (parsed.protocol === 'mailto:') {
+      return parsed.pathname.trim().length > 0
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Strictly sanitize agent white-label footer HTML as defense-in-depth aligned
+ * with backend `service/agent_sanitize.go`. Allows only plain text,
+ * `<a>`, `<p>`, `<span>`, `<br>`, `<strong>`, `<em>`, `<small>` and valid
+ * `https://` (non-empty host) or `mailto:` (non-empty address) links.
+ */
+export function sanitizeAgentFooterHtml(rawHtml: string): string {
+  const trimmed = rawHtml.trim()
+  if (!trimmed) return ''
+
+  const clean = DOMPurify.sanitize(trimmed, {
+    ALLOWED_TAGS: ['a', 'p', 'span', 'br', 'strong', 'em', 'small'],
+    ALLOWED_ATTR: ['href', 'target', 'rel'],
+    ALLOWED_URI_REGEXP: /^(?:https:|mailto:)/i,
+    FORBID_TAGS: [
+      'style',
+      'iframe',
+      'script',
+      'img',
+      'svg',
+      'object',
+      'embed',
+      'form',
+      'input',
+      'link',
+      'meta',
+      'base',
+      'b',
+      'i',
+    ],
+    FORBID_ATTR: ['style', 'onerror', 'onload', 'onclick', 'srcdoc'],
+  })
+
+  if (typeof document === 'undefined') {
+    return clean
+  }
+
+  const template = document.createElement('template')
+  template.innerHTML = clean
+  template.content.querySelectorAll('a').forEach((link) => {
+    const href = link.getAttribute('href')?.trim() ?? ''
+    if (!isSafeFooterHref(href)) {
+      link.removeAttribute('href')
+      link.removeAttribute('target')
+      link.removeAttribute('rel')
+      return
+    }
+    link.setAttribute('target', '_blank')
+    link.setAttribute('rel', 'noopener noreferrer')
+  })
+  return template.innerHTML
+}
+
+export function escapeCsvCell(value: string | number): string {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return String(value)
+  }
+  const text = String(value ?? '')
+  // Guard against spreadsheet formula injection including leading whitespace or control chars
+  const guarded = /^[\s]*[=+\-@]|^[\t\r\n]/.test(text) ? `'${text}` : text
+  if (/[",\r\n]/.test(guarded)) {
+    return `"${guarded.replaceAll('"', '""')}"`
+  }
+  return guarded
+}
+
+export function buildLedgerCsv(rows: readonly AgentLedger[]): string {
+  const headers = [
+    'ID',
+    'Type',
+    'SubUserID',
+    'AmountQuota',
+    'AgentQuotaBefore',
+    'AgentQuotaAfter',
+    'SubQuotaBefore',
+    'SubQuotaAfter',
+    'IdempotencyKey',
+    'OperatorRole',
+    'RefID',
+    'Remark',
+    'CreatedAt',
+  ]
+  const lines = [headers.join(',')]
+  for (const row of rows) {
+    lines.push(
+      [
+        row.id,
+        row.type,
+        row.sub_user_id,
+        row.amount,
+        row.agent_quota_before,
+        row.agent_quota_after,
+        row.sub_quota_before,
+        row.sub_quota_after,
+        row.idempotency_key,
+        row.operator_role,
+        row.ref_id,
+        row.remark,
+        row.created_at,
+      ]
+        .map(escapeCsvCell)
+        .join(',')
+    )
+  }
+  return lines.join('\n')
+}
+
+export function downloadTextFile(
+  filename: string,
+  content: string,
+  mimeType = 'text/csv;charset=utf-8;'
+): void {
+  const blob = new Blob([`\uFEFF${content}`], { type: mimeType })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  URL.revokeObjectURL(url)
+}

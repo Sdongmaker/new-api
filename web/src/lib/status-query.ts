@@ -18,6 +18,8 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { queryOptions, type QueryClient } from '@tanstack/react-query'
 
+import { isAgentSiteUnavailableError } from '@/features/agent/lib/helpers' // FORK-MOUNT: agent
+import type { AgentSiteInfo } from '@/features/agent/types' // FORK-MOUNT: agent
 import { getStatus } from '@/lib/api'
 import { DEFAULT_SYSTEM_NAME, DEFAULT_LOGO } from '@/lib/constants'
 import {
@@ -100,6 +102,8 @@ export function mapStatusDataToConfig(
       | boolean
       | undefined,
     currency,
+    // FORK-MOUNT: agent
+    agentSite: data.agent_site as AgentSiteInfo | undefined,
   }
 }
 
@@ -132,11 +136,22 @@ function writeCachedStatus(status: StatusData | null): void {
  * and writing the localStorage snapshot — so consumers never repeat either one.
  */
 async function fetchStatus(): Promise<StatusData | null> {
-  const status = (await getStatus()) as StatusData | null
+  let status: StatusData | null
+  try {
+    status = (await getStatus()) as StatusData | null
+  } catch (error) {
+    // FORK-MOUNT: agent
+    if (isAgentSiteUnavailableError(error)) {
+      useSystemConfigStore.getState().setAgentSiteUnavailable(true)
+    }
+    throw error
+  }
 
   if (status) {
     try {
-      useSystemConfigStore.getState().setConfig(mapStatusDataToConfig(status))
+      const store = useSystemConfigStore.getState()
+      store.setAgentSiteUnavailable(false)
+      store.setConfig(mapStatusDataToConfig(status))
     } catch (err) {
       if (import.meta.env.DEV) {
         // eslint-disable-next-line no-console

@@ -30,7 +30,9 @@ import {
 } from '@/components/ui/empty'
 import { Skeleton } from '@/components/ui/skeleton'
 import { TitledCard } from '@/components/ui/titled-card'
+import { isPlatformFundingHidden } from '@/features/agent/lib/helpers' // FORK-MOUNT: agent
 import { useProfile } from '@/features/profile/hooks/use-profile'
+import { useAuthStore } from '@/stores/auth-store' // FORK-MOUNT: agent
 
 import { AccessTokensCard } from './components/access-tokens-card'
 import { AccountActionCard } from './components/account-action-card'
@@ -43,6 +45,9 @@ import { TwoFACard } from './components/two-fa-card'
 export function Security() {
   const { t } = useTranslation()
   const { profile, loading, refreshProfile, fetchProfile } = useProfile()
+  // FORK-MOUNT: agent — backend blocks self-deletion for agent & sub-user accounts
+  const agentInfo = useAuthStore((s) => s.auth.user?.agent_info)
+  const hideDeleteAccount = isPlatformFundingHidden(agentInfo)
 
   let content: ReactNode
   if (loading) {
@@ -107,12 +112,14 @@ export function Security() {
             <LoginSessionsCard />
             <AccessTokensCard />
           </section>
-          <section aria-labelledby='security-account' className='space-y-4'>
-            <h3 id='security-account' className='text-sm font-semibold'>
-              {t('Account Actions')}
-            </h3>
-            <AccountActionCard action='delete' username={profile.username} />
-          </section>
+          {!hideDeleteAccount && (
+            <section aria-labelledby='security-account' className='space-y-4'>
+              <h3 id='security-account' className='text-sm font-semibold'>
+                {t('Account Actions')}
+              </h3>
+              <AccountActionCard action='delete' username={profile.username} />
+            </section>
+          )}
         </div>
         <aside
           aria-labelledby='security-verification'

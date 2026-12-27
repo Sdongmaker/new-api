@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 
+import type { AgentSiteInfo } from '@/features/agent/types' // FORK-MOUNT: agent
 import { DEFAULT_SYSTEM_NAME, DEFAULT_LOGO } from '@/lib/constants'
 
 export type CurrencyDisplayType = 'USD' | 'CNY' | 'TOKENS' | 'CUSTOM'
@@ -45,6 +46,8 @@ export interface SystemConfig {
   demoSiteEnabled?: boolean
   displayTokenStatEnabled?: boolean
   currency: CurrencyConfig
+  // FORK-MOUNT: agent
+  agentSite?: AgentSiteInfo
 }
 
 export const DEFAULT_CURRENCY_CONFIG: CurrencyConfig = {
@@ -60,9 +63,12 @@ interface SystemConfigState {
   config: SystemConfig
   loading: boolean
   loadedLogoUrl: string
+  // FORK-MOUNT: agent — runtime-only flag (not persisted) for 404 AGENT_SITE_UNAVAILABLE
+  agentSiteUnavailable: boolean
   setConfig: (config: Partial<SystemConfig>) => void
   setLoadedLogoUrl: (url: string) => void
   setLoading: (loading: boolean) => void
+  setAgentSiteUnavailable: (unavailable: boolean) => void
 }
 
 /**
@@ -79,6 +85,7 @@ export const useSystemConfigStore = create<SystemConfigState>()(
       },
       loading: true,
       loadedLogoUrl: DEFAULT_LOGO,
+      agentSiteUnavailable: false,
       setConfig: (newConfig) =>
         set((state) => ({
           config: {
@@ -92,6 +99,8 @@ export const useSystemConfigStore = create<SystemConfigState>()(
         })),
       setLoadedLogoUrl: (url) => set({ loadedLogoUrl: url }),
       setLoading: (loading) => set({ loading }),
+      setAgentSiteUnavailable: (agentSiteUnavailable) =>
+        set({ agentSiteUnavailable }),
     }),
     {
       name: 'system-config-storage',

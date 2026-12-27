@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import {
   Activity,
   Box,
+  Building2, // FORK-MOUNT: agent
   ClipboardList,
   CreditCard,
   FileText,
@@ -42,6 +43,7 @@ import { useTranslation } from 'react-i18next'
 
 import type { SidebarBadges, SidebarData } from '@/components/layout/types'
 import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store' // FORK-MOUNT: agent
 
 /**
  * Root navigation groups for the application sidebar.
@@ -51,6 +53,8 @@ import { ROLE } from '@/lib/roles'
  */
 export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
   const { t } = useTranslation()
+  // FORK-MOUNT: agent
+  const isAgent = useAuthStore((s) => Boolean(s.auth.user?.agent_info?.is_agent))
 
   return {
     navGroups: [
@@ -117,6 +121,18 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             url: '/wallet',
             icon: Wallet,
           },
+          // FORK-MOUNT: agent
+          ...(isAgent
+            ? [
+                {
+                  title: t('Agent Console'),
+                  url: '/agent/overview',
+                  activeUrls: ['/agent'],
+                  icon: Building2,
+                  requiresAgent: true,
+                },
+              ]
+            : []),
           {
             title: t('Profile'),
             url: '/profile',
@@ -147,6 +163,13 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             title: t('Users'),
             url: '/users',
             icon: Users,
+          },
+          // FORK-MOUNT: agent
+          {
+            title: t('Agents'),
+            url: '/admin/agents',
+            icon: Building2,
+            requiredRole: ROLE.ADMIN,
           },
           {
             title: t('Redemption Codes'),

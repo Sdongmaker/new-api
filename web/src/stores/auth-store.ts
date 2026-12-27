@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { create } from 'zustand'
 
+import type { SelfAgentInfo } from '@/features/agent/types' // FORK-MOUNT: agent
 import type { LoginChallenge } from '@/features/auth/secure-verification/types'
 import type { AdminCapabilities } from '@/lib/admin-permissions'
 
@@ -55,6 +56,8 @@ export interface AuthUser {
   stripe_customer?: string
   sidebar_modules?: string
   permissions?: UserPermissions
+  // FORK-MOUNT: agent
+  agent_info?: SelfAgentInfo
 }
 
 export interface LoginSession {
