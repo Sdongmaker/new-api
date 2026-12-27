@@ -91,6 +91,7 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
 
   const [applyOpen, setApplyOpen] = useState(false)
   const [withdrawTargetId, setWithdrawTargetId] = useState<number | null>(null)
+  const [failedLogoUrl, setFailedLogoUrl] = useState<string | null>(null)
 
   const isExistingAgent = !agentSite && Boolean(user?.agent_info?.is_agent)
   const isEligibleCandidate =
@@ -401,6 +402,18 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
                     </Button>
                   </div>
                   <dl className='grid gap-1.5 text-xs sm:grid-cols-2'>
+                    {pendingApp.desired_brand_name &&
+                      pendingApp.desired_brand_name !==
+                        pendingApp.desired_name && (
+                        <div>
+                          <dt className='text-muted-foreground'>
+                            {t('White-Label Brand Name')}
+                          </dt>
+                          <dd className='font-medium'>
+                            {pendingApp.desired_brand_name}
+                          </dd>
+                        </div>
+                      )}
                     <div>
                       <dt className='text-muted-foreground'>
                         {t('Desired Subdomain')}
@@ -416,6 +429,32 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
                       </dt>
                       <dd className='break-all'>{pendingApp.contact_info}</dd>
                     </div>
+                    {pendingApp.desired_logo_url &&
+                      isSafeHttpsUrl(pendingApp.desired_logo_url) && (
+                        <div className='sm:col-span-2'>
+                          <dt className='text-muted-foreground'>
+                            {t('Logo URL (HTTPS)')}
+                          </dt>
+                          <dd className='mt-0.5 flex items-center gap-2'>
+                            {failedLogoUrl !== pendingApp.desired_logo_url && (
+                              <img
+                                src={pendingApp.desired_logo_url}
+                                alt={t('Logo preview')}
+                                referrerPolicy='no-referrer'
+                                className='h-6 w-6 shrink-0 rounded border object-contain'
+                                onError={() =>
+                                  setFailedLogoUrl(
+                                    pendingApp.desired_logo_url ?? null
+                                  )
+                                }
+                              />
+                            )}
+                            <span className='truncate font-mono text-xs'>
+                              {pendingApp.desired_logo_url}
+                            </span>
+                          </dd>
+                        </div>
+                      )}
                     <div>
                       <dt className='text-muted-foreground'>
                         {t('Submitted At')}

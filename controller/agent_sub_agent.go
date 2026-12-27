@@ -227,6 +227,15 @@ func AgentCreateSubAgent(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, err)
 		return
 	}
+	cleanName, err := service.ValidateAgentName(req.Name)
+	if err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, err)
+		return
+	}
+	if cleanName == "" {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Agent name is required"))
+		return
+	}
 	cleanBrand, err := service.ValidateAgentBrandName(req.BrandName)
 	if err != nil {
 		common.ApiErrorStatus(c, http.StatusBadRequest, err)
@@ -237,6 +246,7 @@ func AgentCreateSubAgent(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, err)
 		return
 	}
+	req.Name = cleanName
 	var ratio decimal.Decimal
 	ratioExplicit := false
 	minRatio := decimal.RequireFromString("0.000001")
@@ -359,6 +369,18 @@ func AgentUpdateSubAgent(c *gin.Context) {
 			return
 		}
 		req.LogoURL = &cleanLogo
+	}
+	if req.Name != nil {
+		cleanName, err := service.ValidateAgentName(*req.Name)
+		if err != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, err)
+			return
+		}
+		if cleanName == "" {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Agent name is required"))
+			return
+		}
+		req.Name = &cleanName
 	}
 	if req.BrandName != nil {
 		cleanBrand, err := service.ValidateAgentBrandName(*req.BrandName)

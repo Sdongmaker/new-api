@@ -32,6 +32,7 @@ import type {
   AdminUpdateAgentPayload,
   AdminWholesaleRulesResponse,
   AgentApplication,
+  AgentApplicationAvailability,
   AgentApplicationEligibility,
   AgentApplicationRow,
   AgentAuditLog,
@@ -576,6 +577,25 @@ export async function getAgentApplicationEligibility(): Promise<AgentApplication
       ? data.reserved_prefixes
       : [],
   }
+}
+
+export async function checkAgentApplicationAvailability(
+  params: {
+    prefix?: string
+    name?: string
+    brand_name?: string
+  },
+  signal?: AbortSignal
+): Promise<AgentApplicationAvailability> {
+  const query: Record<string, string> = {}
+  if (params.prefix?.trim()) query.prefix = params.prefix.trim()
+  if (params.name?.trim()) query.name = params.name.trim()
+  if (params.brand_name?.trim()) query.brand_name = params.brand_name.trim()
+  const res = await api.get('/api/agent/application/check-availability', {
+    params: query,
+    signal,
+  })
+  return unwrapData<AgentApplicationAvailability>(res.data) ?? {}
 }
 
 export async function listMyAgentApplications(): Promise<

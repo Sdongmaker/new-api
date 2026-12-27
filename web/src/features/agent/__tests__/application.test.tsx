@@ -35,7 +35,8 @@ import { AdminAgentApplicationsTab } from '../admin/applications-tab'
 import { ApproveApplicationDialog } from '../admin/approve-application-dialog'
 import * as agentApi from '../api'
 import { ApplyAgentCard } from '../application/apply-agent-card'
-import { parseQuotaFromInput } from '../lib/helpers'
+import { ApplyAgentDialog } from '../application/apply-agent-dialog'
+import { isSafeHttpsUrl, parseQuotaFromInput } from '../lib/helpers'
 import { parsePositiveDecimal } from '../lib/pricing'
 import type { AgentApplicationRow } from '../types'
 
@@ -472,5 +473,359 @@ describe('self-service agent application UI and root approval workflow', () => {
     expect(parsePositiveDecimal('+1.5')).toBeNull()
     expect(parsePositiveDecimal('0')).toBeNull()
     expect(parsePositiveDecimal('0.75')).toBe(0.75)
+  })
+
+  test('ApplyAgentDialog runs real-time availability checks, blocks submit on conflict, validates HTTPS logo URL, and maps 409 field errors', async () => {
+    const user = userEvent.setup()
+    const checkSpy = vi
+      .spyOn(agentApi, 'checkAgentApplicationAvailability')
+      .mockImplementation(async (params) => {
+        if (params.prefix === 'taken') {
+          return {
+            prefix: {
+              available: false,
+              reason: 'TAKEN_BY_AGENT',
+              message: 'Subdomain prefix is already in use',
+            },
+          }
+        }
+        return {
+          prefix: params.prefix
+            ? { available: true, reason: 'AVAILABLE' }
+            : undefined,
+          name: params.name
+            ? { available: true, reason: 'AVAILABLE' }
+            : undefined,
+          brand_name: params.brand_name
+            ? { available: true, reason: 'AVAILABLE' }
+            : undefined,
+        }
+      })
+    const submitSpy = vi
+      .spyOn(agentApi, 'submitAgentApplication')
+      .mockResolvedValue({
+        ...samplePendingApp,
+        desired_name: 'Nebula Studio',
+        desired_brand_name: 'Nebula Cloud',
+        desired_prefix: 'nebula',
+        desired_logo_url: 'https://cdn.example.com/logo.png',
+      })
+
+    render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <ApplyAgentDialog
+          open
+          onOpenChange={() => undefined}
+          rootDomain='28.al'
+          reservedPrefixes={['admin', 'new']}
+        />
+      </QueryClientProvider>
+    )
+
+    const prefixInput = screen.getByLabelText('Desired Subdomain Prefix')
+    await user.type(prefixInput, 'taken')
+    await user.tab()
+
+    expect(
+      await screen.findByText('Subdomain prefix is already in use')
+    ).toBeVisible()
+    const submitBtn = screen.getByRole('button', {
+      name: 'Submit Application',
+    })
+    expect(submitBtn).toBeDisabled()
+
+    // Fixing prefix clears conflict and re-enables submit.
+    await user.clear(prefixInput)
+    await user.type(prefixInput, 'nebula')
+    await user.tab()
+    await waitFor(() => {
+      expect(checkSpy).toHaveBeenCalledWith(
+        { prefix: 'nebula' },
+        expect.any(AbortSignal)
+      )
+    })
+    await waitFor(() => expect(submitBtn).toBeEnabled())
+
+    // Invalid HTTP logo URL blocks submit with inline error.
+    const logoInput = screen.getByLabelText('Logo URL (HTTPS, Optional)')
+    await user.type(logoInput, 'http://cdn.example.com/logo.png')
+    expect(screen.getByText('Logo URL must be a valid HTTPS URL')).toBeVisible()
+    expect(submitBtn).toBeDisabled()
+
+    await user.clear(logoInput)
+    await user.type(logoInput, 'https://cdn.example.com/logo.png')
+    const logoImg = screen.getByAltText('Logo preview')
+    expect(logoImg).toBeVisible()
+    expect(logoImg).toHaveAttribute('referrerpolicy', 'no-referrer')
+
+    // Fill remaining fields and submit full payload.
+    await user.type(screen.getByLabelText('Agent Name'), 'Nebula Studio')
+    await user.type(
+      screen.getByLabelText('White-Label Brand Name (Optional)'),
+      'Nebula Cloud'
+    )
+    await user.type(
+      screen.getByLabelText('Contact Information'),
+      'Telegram @nebula'
+    )
+    await user.click(submitBtn)
+
+    await waitFor(() => {
+      expect(submitSpy).toHaveBeenCalledWith({
+        desired_name: 'Nebula Studio',
+        desired_brand_name: 'Nebula Cloud',
+        desired_prefix: 'nebula',
+        desired_logo_url: 'https://cdn.example.com/logo.png',
+        contact_info: 'Telegram @nebula',
+        apply_reason: '',
+      })
+    })
+  })
+
+  test('ApplyAgentDialog disables Submit upfront for reserved prefix, combines blank-brand availability check into 1 request, and invalidates availability cache on 409 conflict', async () => {
+    const user = userEvent.setup()
+    let prefixCheckCount = 0
+    const checkSpy = vi
+      .spyOn(agentApi, 'checkAgentApplicationAvailability')
+      .mockImplementation(async (params) => {
+        if (params.prefix === 'freshprefix') {
+          prefixCheckCount += 1
+          if (prefixCheckCount === 1) {
+            return { prefix: { available: true, reason: 'AVAILABLE' } }
+          }
+          return {
+            prefix: {
+              available: false,
+              reason: 'TAKEN_BY_PENDING_APPLICATION',
+              message:
+                'Subdomain prefix is already taken by a pending application',
+            },
+          }
+        }
+        return {
+          name: params.name
+            ? { available: true, reason: 'AVAILABLE' }
+            : undefined,
+          brand_name: params.brand_name
+            ? { available: true, reason: 'AVAILABLE' }
+            : undefined,
+        }
+      })
+
+    const conflict409 = {
+      isAxiosError: true,
+      response: {
+        status: 409,
+        data: {
+          success: false,
+          code: 'AGENT_PREFIX_PENDING_CONFLICT',
+          field: 'desired_prefix',
+          message:
+            'Subdomain prefix is already taken by a pending application',
+        },
+      },
+    }
+    vi.spyOn(agentApi, 'submitAgentApplication').mockRejectedValueOnce(
+      conflict409
+    )
+
+    // P2-3: isSafeHttpsUrl rejects credentialed URLs.
+    expect(isSafeHttpsUrl('https://user:pass@cdn.example.com/logo.png')).toBe(
+      false
+    )
+    expect(isSafeHttpsUrl('https://cdn.example.com/logo.png')).toBe(true)
+
+    render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <ApplyAgentDialog
+          open
+          onOpenChange={() => undefined}
+          rootDomain='28.al'
+          reservedPrefixes={['admin', 'new']}
+        />
+      </QueryClientProvider>
+    )
+
+    const submitBtn = screen.getByRole('button', {
+      name: 'Submit Application',
+    })
+    const prefixInput = screen.getByLabelText('Desired Subdomain Prefix')
+
+    // P2-E2E: Reserved prefix disables Submit button upfront.
+    await user.type(prefixInput, 'admin')
+    expect(screen.getByText('Subdomain prefix is reserved')).toBeVisible()
+    expect(submitBtn).toBeDisabled()
+
+    // Switch to valid prefix -> check passes (Available).
+    await user.clear(prefixInput)
+    await user.type(prefixInput, 'freshprefix')
+    await user.tab()
+    await waitFor(() => expect(prefixCheckCount).toBe(1))
+    await waitFor(() => expect(submitBtn).toBeEnabled())
+
+    // P2-1: Typing Agent Name with blank brand fires ONE combined availability request (name + brand_name).
+    const nameInput = screen.getByLabelText('Agent Name')
+    await user.type(nameInput, 'Combined Brand Studio')
+    await user.tab()
+    await waitFor(() => {
+      expect(checkSpy).toHaveBeenCalledWith(
+        {
+          name: 'Combined Brand Studio',
+          brand_name: 'Combined Brand Studio',
+        },
+        expect.any(AbortSignal)
+      )
+    })
+    const brandOnlyCalls = checkSpy.mock.calls.filter(
+      ([p]) => Boolean(p.brand_name) && !p.name
+    )
+    expect(brandOnlyCalls).toHaveLength(0)
+
+    await user.type(
+      screen.getByLabelText('Contact Information'),
+      'Telegram @fresh'
+    )
+    await user.click(submitBtn)
+
+    // P1-3 & P2-6: 409 conflict maps inline error, shows alert, AND invalidates cached availability so fresh conflict is fetched!
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent(
+      'Subdomain prefix is already taken by a pending application'
+    )
+    await waitFor(() => expect(prefixCheckCount).toBeGreaterThanOrEqual(2))
+    expect(submitBtn).toBeDisabled()
+  })
+
+  test('ApplyAgentCard shows submitted distinct brand name and logo URL on pending application', async () => {
+    useAuthStore.getState().auth.setUser({
+      id: 108,
+      username: 'direct_user',
+      role: ROLE.USER,
+      agent_info: { is_agent: false, is_sub_user: false },
+    })
+
+    vi.spyOn(agentApi, 'getAgentApplicationEligibility').mockResolvedValue({
+      enabled: true,
+      eligible: false,
+      reason_code: 'PENDING_APPLICATION_EXISTS',
+      pending_application_id: 42,
+      root_domain: '28.al',
+      reserved_prefixes: ['admin'],
+      cooldown_hours: 24,
+      min_quota: 0,
+      min_used_quota: 0,
+      require_email: false,
+    })
+    vi.spyOn(agentApi, 'listMyAgentApplications').mockResolvedValue([
+      {
+        ...samplePendingApp,
+        desired_brand_name: 'Pixel White-Label',
+        desired_logo_url: 'https://cdn.example.com/pixel.png',
+      },
+    ])
+
+    await renderApplyAgentCard()
+
+    expect(await screen.findByText('Pixel Studio')).toBeVisible()
+    expect(screen.getByText('Pixel White-Label')).toBeVisible()
+    expect(screen.getByText('https://cdn.example.com/pixel.png')).toBeVisible()
+  })
+
+  test('AdminAgentApplicationsTab renders conflict badges and ApproveApplicationDialog prefills brand, logo, conflict warnings, and 3-level toggles', async () => {
+    const user = userEvent.setup()
+    const conflictedApp: AgentApplicationRow = {
+      ...samplePendingApp,
+      desired_brand_name: 'Pixel White-Label',
+      desired_logo_url: 'https://cdn.example.com/pixel.png',
+      conflicts: {
+        prefix: true,
+        name: false,
+        brand_name: true,
+      },
+    }
+
+    vi.spyOn(agentApi, 'listAdminAgentApplications').mockResolvedValue({
+      page: 1,
+      page_size: 20,
+      total: 1,
+      pending_count: 1,
+      items: [conflictedApp],
+    })
+    vi.spyOn(agentApi, 'getAdminReservedPrefixes').mockResolvedValue({
+      root_domain: '28.al',
+      primary_domain: 'new.28.al',
+      builtin: ['admin'],
+      env_configured: [],
+      merged: ['admin'],
+    })
+    vi.spyOn(agentApi, 'listPlatformPricingModels').mockResolvedValue([])
+    vi.spyOn(agentApi, 'listAdminPlatformGroups').mockResolvedValue(['default'])
+    const approveSpy = vi
+      .spyOn(agentApi, 'approveAdminAgentApplication')
+      .mockResolvedValue({
+        application: { ...conflictedApp, status: 'approved' },
+        agent: { subdomain_url: 'https://pixel-new.28.al' } as never,
+        fund_ledger: null,
+      })
+
+    render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <AdminAgentApplicationsTab isRoot />
+      </QueryClientProvider>
+    )
+
+    expect(await screen.findByText('Prefix conflict')).toBeVisible()
+    expect(screen.getByText('Brand conflict')).toBeVisible()
+    expect(screen.queryByText('Name conflict')).toBeNull()
+
+    await user.click(screen.getByRole('button', { name: 'Approve' }))
+
+    expect(
+      await screen.findByText('Existing Agent Conflict Detected')
+    ).toBeVisible()
+    expect(screen.getByLabelText('White-Label Brand Name')).toHaveValue(
+      'Pixel White-Label'
+    )
+    expect(screen.getByLabelText('Logo URL (HTTPS)')).toHaveValue(
+      'https://cdn.example.com/pixel.png'
+    )
+
+    // Adjust conflicting prefix and brand -> warning disappears.
+    const prefixInput = screen.getByLabelText('Final Subdomain Prefix')
+    await user.clear(prefixInput)
+    await user.type(prefixInput, 'pixel-new')
+    const brandInput = screen.getByLabelText('White-Label Brand Name')
+    await user.clear(brandInput)
+    await user.type(brandInput, 'Pixel Cloud')
+    expect(screen.queryByText('Existing Agent Conflict Detected')).toBeNull()
+
+    // Toggle 3-level controls: disable self online topup, enable sub-agent creation, set max_sub_agents=20.
+    await user.click(
+      screen.getByRole('switch', { name: 'Allow Agent Online Self-Funding' })
+    )
+    await user.click(
+      screen.getByRole('switch', { name: 'Allow Creating Sub-Agents' })
+    )
+    const maxSubAgentsInput = screen.getByLabelText('Max Direct Sub-Agents')
+    expect(maxSubAgentsInput).toHaveValue(10)
+    await user.clear(maxSubAgentsInput)
+    await user.type(maxSubAgentsInput, '20')
+
+    await user.click(
+      screen.getByRole('button', { name: 'Approve & Activate Agent' })
+    )
+    await waitFor(() => {
+      expect(approveSpy).toHaveBeenCalledWith(
+        conflictedApp.id,
+        expect.objectContaining({
+          brand_name: 'Pixel Cloud',
+          subdomain_prefix: 'pixel-new',
+          logo_url: 'https://cdn.example.com/pixel.png',
+          allow_self_online_topup: false,
+          allow_create_sub_agent: 1,
+          max_sub_agents: 20,
+        })
+      )
+    })
   })
 })

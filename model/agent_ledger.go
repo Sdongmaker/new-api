@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -442,6 +443,9 @@ func CreateChildAgentTx(params CreateChildAgentParams) (*Agent, *User, *AgentLed
 	if name == "" {
 		return nil, nil, nil, newAgentValidationError("Agent name is required")
 	}
+	if utf8.RuneCountInString(name) > 64 {
+		return nil, nil, nil, newAgentValidationError("Agent name exceeds the maximum allowed length")
+	}
 	username := strings.TrimSpace(params.Username)
 	if username == "" || len(params.Password) < 8 {
 		return nil, nil, nil, newAgentValidationError("Username and password (at least 8 characters) are required")
@@ -464,6 +468,9 @@ func CreateChildAgentTx(params CreateChildAgentParams) (*Agent, *User, *AgentLed
 	}
 
 	brandName := strings.TrimSpace(params.BrandName)
+	if utf8.RuneCountInString(brandName) > 64 {
+		return nil, nil, nil, newAgentValidationError("Brand name exceeds the maximum allowed length")
+	}
 	if brandName == "" {
 		brandName = name
 	}
@@ -478,7 +485,8 @@ func CreateChildAgentTx(params CreateChildAgentParams) (*Agent, *User, *AgentLed
 	var parentUserID int
 	var actualTransferred int64
 
-	err = DB.Transaction(func(tx *gorm.DB) error {
+	lockKeys := buildAgentUniquenessLockKeys(prefix, name, brandName)
+	err = withAgentUniquenessLockTx(lockKeys, func(tx *gorm.DB) error {
 		// Probe parent's ancestor path so we can lock agents strictly in id ASC order.
 		var parentProbe Agent
 		if err := tx.Where("id = ?", params.ParentAgentID).First(&parentProbe).Error; err != nil {
@@ -585,6 +593,12 @@ func CreateChildAgentTx(params CreateChildAgentParams) (*Agent, *User, *AgentLed
 		}
 		if prefixCount > 0 {
 			return ErrAgentSubdomainTaken
+		}
+		if err := checkAgentNameConflictTx(tx, name, 0); err != nil {
+			return err
+		}
+		if err := checkAgentBrandNameConflictTx(tx, brandName, 0); err != nil {
+			return err
 		}
 
 		if params.InitialTransferQuota > 0 && explicitIdemKey != "" {

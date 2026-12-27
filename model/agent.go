@@ -1,12 +1,17 @@
 package model
 
 import (
+	"crypto/sha256"
 	"database/sql/driver"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -40,6 +45,8 @@ var (
 	ErrAgentNotFound                        = errors.New("agent not found")
 	ErrAgentAlreadyExists                   = errors.New("agent already exists for this user")
 	ErrAgentSubdomainTaken                  = errors.New("subdomain prefix is already in use")
+	ErrAgentNameTaken                       = errors.New("agent name is already in use")
+	ErrAgentBrandNameTaken                  = errors.New("brand name is already in use")
 	ErrAgentInvalidUser                     = errors.New("target user cannot become an agent")
 	ErrAgentUserNegativeQuota               = errors.New("target user has negative wallet balance")
 	ErrAgentUserHasActiveSubscription       = errors.New("target user has an active platform subscription")
@@ -1255,6 +1262,148 @@ func createAgentEntityForUserTx(tx *gorm.DB, targetUser *User, params CreateAgen
 	return &createdAgent, nil
 }
 
+var (
+	sqliteAgentUniquenessMu     sync.Mutex
+	errRetryAgentUniquenessLock = errors.New("retry agent uniqueness lock")
+)
+
+func normalizeAgentUniqueText(raw string) string {
+	return strings.ToLower(strings.TrimSpace(raw))
+}
+
+func effectiveAgentBrandLower(brandName, name string) string {
+	if b := normalizeAgentUniqueText(brandName); b != "" {
+		return b
+	}
+	return normalizeAgentUniqueText(name)
+}
+
+func buildAgentUniquenessLockKeys(prefix, name, effectiveBrand string) []string {
+	keys := make([]string, 0, 3)
+	if p := normalizeAgentUniqueText(prefix); p != "" {
+		keys = append(keys, "prefix:"+p)
+	}
+	if n := normalizeAgentUniqueText(name); n != "" {
+		keys = append(keys, "name:"+n)
+	}
+	if b := normalizeAgentUniqueText(effectiveBrand); b != "" {
+		keys = append(keys, "brand:"+b)
+	}
+	slices.Sort(keys)
+	return slices.Compact(keys)
+}
+
+func hasAllLockKeys(held, required []string) bool {
+	for _, req := range required {
+		if !slices.Contains(held, req) {
+			return false
+		}
+	}
+	return true
+}
+
+// withAgentUniquenessLockTx executes fn inside a transaction while holding
+// deterministic, canonically sorted uniqueness locks across SQLite, MySQL, and
+// PostgreSQL until strictly after COMMIT/ROLLBACK (zero deadlocks, zero TOCTOU).
+// Global lock order: uniqueness_locks(sorted) -> agent_applications -> agents(id ASC) -> users(id ASC).
+func withAgentUniquenessLockTx(keys []string, fn func(tx *gorm.DB) error) error {
+	if len(keys) == 0 || DB == nil || DB.Dialector == nil {
+		return DB.Transaction(fn)
+	}
+	sortedKeys := slices.Clone(keys)
+	slices.Sort(sortedKeys)
+	sortedKeys = slices.Compact(sortedKeys)
+
+	switch DB.Dialector.Name() {
+	case "postgres":
+		lockIDs := make([]int64, 0, len(sortedKeys))
+		for _, k := range sortedKeys {
+			h := fnv.New64a()
+			_, _ = h.Write([]byte("agent_uniq:" + k))
+			lockIDs = append(lockIDs, int64(h.Sum64()))
+		}
+		slices.Sort(lockIDs)
+		lockIDs = slices.Compact(lockIDs)
+		return DB.Transaction(func(tx *gorm.DB) error {
+			for _, id := range lockIDs {
+				if err := tx.Exec("SELECT pg_advisory_xact_lock(?)", id).Error; err != nil {
+					return err
+				}
+			}
+			return fn(tx)
+		})
+	case "mysql":
+		lockNames := make([]string, 0, len(sortedKeys))
+		for _, k := range sortedKeys {
+			sum := sha256.Sum256([]byte(k))
+			lockNames = append(lockNames, "agent_uniq:"+hex.EncodeToString(sum[:])[:32])
+		}
+		slices.Sort(lockNames)
+		lockNames = slices.Compact(lockNames)
+		return DB.Connection(func(conn *gorm.DB) error {
+			acquired := make([]string, 0, len(lockNames))
+			defer func() {
+				for i := len(acquired) - 1; i >= 0; i-- {
+					_ = conn.Exec("SELECT RELEASE_LOCK(?)", acquired[i]).Error
+				}
+			}()
+			for _, lockName := range lockNames {
+				var got *int
+				if err := conn.Raw("SELECT GET_LOCK(?, 10)", lockName).Scan(&got).Error; err != nil {
+					return err
+				}
+				if got == nil || *got != 1 {
+					return fmt.Errorf("failed to acquire agent uniqueness lock")
+				}
+				acquired = append(acquired, lockName)
+			}
+			return conn.Transaction(fn)
+		})
+	default:
+		sqliteAgentUniquenessMu.Lock()
+		defer sqliteAgentUniquenessMu.Unlock()
+		return DB.Transaction(fn)
+	}
+}
+
+func checkAgentNameConflictTx(tx *gorm.DB, name string, excludeAgentID int64) error {
+	norm := normalizeAgentUniqueText(name)
+	if norm == "" {
+		return nil
+	}
+	var count int64
+	q := tx.Model(&Agent{}).Where("LOWER(name) = ?", norm)
+	if excludeAgentID > 0 {
+		q = q.Where("id <> ?", excludeAgentID)
+	}
+	if err := q.Count(&count).Error; err != nil {
+		return err
+	}
+	if count > 0 {
+		return ErrAgentNameTaken
+	}
+	return nil
+}
+
+func checkAgentBrandNameConflictTx(tx *gorm.DB, effectiveBrand string, excludeAgentID int64) error {
+	norm := normalizeAgentUniqueText(effectiveBrand)
+	if norm == "" {
+		return nil
+	}
+	var count int64
+	q := tx.Model(&Agent{}).Where("LOWER(CASE WHEN brand_name <> '' THEN brand_name ELSE name END) = ?", norm)
+	if excludeAgentID > 0 {
+		q = q.Where("id <> ?", excludeAgentID)
+	}
+	if err := q.Count(&count).Error; err != nil {
+		return err
+	}
+	if count > 0 {
+		return ErrAgentBrandNameTaken
+	}
+	return nil
+}
+
 func CreateAgentTx(params CreateAgentParams) (*Agent, *User, error) {
 	prefix, err := agent_setting.ValidateSubdomainPrefix(params.SubdomainPrefix)
 	if err != nil {
@@ -1263,6 +1412,9 @@ func CreateAgentTx(params CreateAgentParams) (*Agent, *User, error) {
 	name := strings.TrimSpace(params.Name)
 	if name == "" {
 		return nil, nil, newAgentValidationError("Agent name is required")
+	}
+	if utf8.RuneCountInString(name) > 64 {
+		return nil, nil, newAgentValidationError("Agent name exceeds the maximum allowed length")
 	}
 	ratio := params.DefaultWholesaleRatio
 	if !params.DefaultWholesaleRatioExplicit && ratio.IsZero() {
@@ -1286,6 +1438,9 @@ func CreateAgentTx(params CreateAgentParams) (*Agent, *User, error) {
 		return nil, nil, newAgentValidationError("Default sub-user group must be included in allowed groups")
 	}
 	brandName := strings.TrimSpace(params.BrandName)
+	if utf8.RuneCountInString(brandName) > 64 {
+		return nil, nil, newAgentValidationError("Brand name exceeds the maximum allowed length")
+	}
 	if brandName == "" {
 		brandName = name
 	}
@@ -1295,13 +1450,20 @@ func CreateAgentTx(params CreateAgentParams) (*Agent, *User, error) {
 	var targetUser User
 	createdNewUser := false
 
-	err = DB.Transaction(func(tx *gorm.DB) error {
+	lockKeys := buildAgentUniquenessLockKeys(prefix, name, brandName)
+	err = withAgentUniquenessLockTx(lockKeys, func(tx *gorm.DB) error {
 		var prefixCount int64
 		if err := tx.Model(&Agent{}).Where("subdomain_prefix = ?", prefix).Count(&prefixCount).Error; err != nil {
 			return err
 		}
 		if prefixCount > 0 {
 			return ErrAgentSubdomainTaken
+		}
+		if err := checkAgentNameConflictTx(tx, name, 0); err != nil {
+			return err
+		}
+		if err := checkAgentBrandNameConflictTx(tx, brandName, 0); err != nil {
+			return err
 		}
 
 		if params.UserID > 0 {
@@ -1431,364 +1593,451 @@ func UpdateAgentTxWithAffected(agentID int64, params UpdateAgentParams) (*Agent,
 	now := common.GetTimestamp()
 	revokeUserIDs := []int{}
 
-	err := DB.Transaction(func(tx *gorm.DB) error {
-		var govParent *Agent
-		if params.ParentGovernanceAgentID > 0 {
-			if params.ParentGovernanceAgentID == agentID {
-				return ErrAgentNotDirectParent
-			}
-			var parentProbe Agent
-			if err := tx.Where("id = ?", params.ParentGovernanceAgentID).First(&parentProbe).Error; err != nil {
-				if errors.Is(err, gorm.ErrRecordNotFound) {
-					return ErrAgentNotFound
-				}
-				return err
-			}
-			lockIDs := ParseAncestorPathIDs(parentProbe.AncestorPath)
-			lockIDs = append(lockIDs, params.ParentGovernanceAgentID, agentID)
-			slices.Sort(lockIDs)
-			lockIDs = slices.Compact(lockIDs)
+	var validatedPrefix string
+	if params.SubdomainPrefix != nil {
+		p, err := agent_setting.ValidateSubdomainPrefix(*params.SubdomainPrefix)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		validatedPrefix = p
+	}
+	if params.Name != nil {
+		n := strings.TrimSpace(*params.Name)
+		if n == "" {
+			return nil, nil, nil, newAgentValidationError("Agent name is required")
+		}
+		if utf8.RuneCountInString(n) > 64 {
+			return nil, nil, nil, newAgentValidationError("Agent name exceeds the maximum allowed length")
+		}
+	}
+	if params.BrandName != nil && utf8.RuneCountInString(strings.TrimSpace(*params.BrandName)) > 64 {
+		return nil, nil, nil, newAgentValidationError("Brand name exceeds the maximum allowed length")
+	}
 
-			var lockedAgents []Agent
-			if err := lockForUpdate(tx).Where("id IN ?", lockIDs).Order("id asc").Find(&lockedAgents).Error; err != nil {
-				return err
+	needsUniquenessCheck := params.SubdomainPrefix != nil || params.Name != nil || params.BrandName != nil
+	var err error
+	for attempt := range 3 {
+		revokeUserIDs = revokeUserIDs[:0]
+		var lockKeys []string
+		if needsUniquenessCheck {
+			var probe Agent
+			if probeErr := DB.Select("id, name, brand_name, subdomain_prefix").Where("id = ?", agentID).First(&probe).Error; probeErr != nil {
+				if errors.Is(probeErr, gorm.ErrRecordNotFound) {
+					return nil, nil, nil, ErrAgentNotFound
+				}
+				return nil, nil, nil, probeErr
 			}
-			parentChain := make([]*Agent, 0, len(lockedAgents))
-			foundTarget := false
-			for i := range lockedAgents {
-				a := &lockedAgents[i]
-				switch a.ID {
-				case agentID:
-					before = *a
-					foundTarget = true
-				case params.ParentGovernanceAgentID:
-					govParent = a
-					parentChain = append(parentChain, a)
-				default:
-					parentChain = append(parentChain, a)
+			var probePrefix, probeName, probeEffBrand string
+			if params.SubdomainPrefix != nil && validatedPrefix != probe.SubdomainPrefix {
+				probePrefix = validatedPrefix
+			}
+			candidateName := probe.Name
+			if params.Name != nil {
+				candidateName = strings.TrimSpace(*params.Name)
+				if normalizeAgentUniqueText(candidateName) != normalizeAgentUniqueText(probe.Name) {
+					probeName = candidateName
 				}
 			}
-			if !foundTarget || govParent == nil {
-				return ErrAgentNotFound
+			candidateBrand := probe.BrandName
+			if params.BrandName != nil {
+				candidateBrand = strings.TrimSpace(*params.BrandName)
 			}
-			if before.ParentAgentID != govParent.ID {
-				return ErrAgentNotDirectParent
-			}
-			if ResolveEffectiveAgentStatus(parentChain) != AgentStatusActive {
-				return ErrAgentInactive
-			}
-		} else {
-			if err := lockForUpdate(tx).Where("id = ?", agentID).First(&before).Error; err != nil {
-				if errors.Is(err, gorm.ErrRecordNotFound) {
-					return ErrAgentNotFound
+			if params.Name != nil || params.BrandName != nil {
+				beforeEff := effectiveAgentBrandLower(probe.BrandName, probe.Name)
+				afterEff := effectiveAgentBrandLower(candidateBrand, candidateName)
+				if afterEff != "" && afterEff != beforeEff {
+					probeEffBrand = afterEff
 				}
-				return err
 			}
+			lockKeys = buildAgentUniquenessLockKeys(probePrefix, probeName, probeEffBrand)
 		}
-		after = before
-		updates := map[string]any{
-			"updated_at": now,
-		}
-		if params.Name != nil {
-			n := strings.TrimSpace(*params.Name)
-			if n == "" {
-				return newAgentValidationError("Agent name is required")
-			}
-			after.Name = n
-			updates["name"] = n
-		}
-		if params.Status != nil {
-			st := *params.Status
-			if st != AgentStatusActive && st != AgentStatusSuspended && st != AgentStatusDisabled {
-				return newAgentValidationError("Invalid agent status")
-			}
-			after.Status = st
-			updates["status"] = st
-			if st == AgentStatusDisabled && before.Status != AgentStatusDisabled {
-				seenUsers := map[int]struct{}{before.UserID: {}}
-				revokeUserIDs = append(revokeUserIDs, before.UserID)
-				affectedAgentIDs := []int64{before.ID}
 
-				descendants, descErr := ListDescendantAgents(tx, &before)
-				if descErr != nil {
-					return descErr
+		err = withAgentUniquenessLockTx(lockKeys, func(tx *gorm.DB) error {
+			var govParent *Agent
+			if params.ParentGovernanceAgentID > 0 {
+				if params.ParentGovernanceAgentID == agentID {
+					return ErrAgentNotDirectParent
 				}
-				if len(descendants) > 0 {
-					descIDs := make([]int64, 0, len(descendants))
-					for _, d := range descendants {
-						if d == nil {
-							continue
-						}
-						if d.ID > before.ID {
-							descIDs = append(descIDs, d.ID)
-						} else if d.ID != before.ID {
-							affectedAgentIDs = append(affectedAgentIDs, d.ID)
-							if _, ok := seenUsers[d.UserID]; !ok {
-								seenUsers[d.UserID] = struct{}{}
-								revokeUserIDs = append(revokeUserIDs, d.UserID)
-							}
-						}
+				var parentProbe Agent
+				if err := tx.Where("id = ?", params.ParentGovernanceAgentID).First(&parentProbe).Error; err != nil {
+					if errors.Is(err, gorm.ErrRecordNotFound) {
+						return ErrAgentNotFound
 					}
-					if len(descIDs) > 0 {
-						slices.Sort(descIDs)
-						var lockedDesc []Agent
-						if err := lockForUpdate(tx).Where("id IN ?", descIDs).Order("id asc").Find(&lockedDesc).Error; err != nil {
-							return err
-						}
-						for i := range lockedDesc {
-							d := lockedDesc[i]
-							affectedAgentIDs = append(affectedAgentIDs, d.ID)
-							if _, ok := seenUsers[d.UserID]; !ok {
-								seenUsers[d.UserID] = struct{}{}
-								revokeUserIDs = append(revokeUserIDs, d.UserID)
-							}
-						}
-					}
-				}
-
-				var subIDs []int
-				if err := tx.Model(&AgentSubUser{}).Where("agent_id IN ?", affectedAgentIDs).Pluck("user_id", &subIDs).Error; err != nil {
 					return err
 				}
-				for _, uid := range subIDs {
-					if _, ok := seenUsers[uid]; !ok {
-						seenUsers[uid] = struct{}{}
-						revokeUserIDs = append(revokeUserIDs, uid)
+				lockIDs := ParseAncestorPathIDs(parentProbe.AncestorPath)
+				lockIDs = append(lockIDs, params.ParentGovernanceAgentID, agentID)
+				slices.Sort(lockIDs)
+				lockIDs = slices.Compact(lockIDs)
+
+				var lockedAgents []Agent
+				if err := lockForUpdate(tx).Where("id IN ?", lockIDs).Order("id asc").Find(&lockedAgents).Error; err != nil {
+					return err
+				}
+				parentChain := make([]*Agent, 0, len(lockedAgents))
+				foundTarget := false
+				for i := range lockedAgents {
+					a := &lockedAgents[i]
+					switch a.ID {
+					case agentID:
+						before = *a
+						foundTarget = true
+					case params.ParentGovernanceAgentID:
+						govParent = a
+						parentChain = append(parentChain, a)
+					default:
+						parentChain = append(parentChain, a)
 					}
 				}
+				if !foundTarget || govParent == nil {
+					return ErrAgentNotFound
+				}
+				if before.ParentAgentID != govParent.ID {
+					return ErrAgentNotDirectParent
+				}
+				if ResolveEffectiveAgentStatus(parentChain) != AgentStatusActive {
+					return ErrAgentInactive
+				}
+			} else {
+				if err := lockForUpdate(tx).Where("id = ?", agentID).First(&before).Error; err != nil {
+					if errors.Is(err, gorm.ErrRecordNotFound) {
+						return ErrAgentNotFound
+					}
+					return err
+				}
 			}
-		}
-		if params.SubdomainPrefix != nil {
-			prefix, err := agent_setting.ValidateSubdomainPrefix(*params.SubdomainPrefix)
-			if err != nil {
-				return err
+			after = before
+			updates := map[string]any{
+				"updated_at": now,
 			}
-			if prefix != before.SubdomainPrefix {
+
+			var reqPrefix, reqName, reqEffBrand string
+			if params.Name != nil {
+				n := strings.TrimSpace(*params.Name)
+				if normalizeAgentUniqueText(n) != normalizeAgentUniqueText(before.Name) {
+					reqName = n
+				}
+				after.Name = n
+				updates["name"] = n
+			}
+			if params.BrandName != nil {
+				b := strings.TrimSpace(*params.BrandName)
+				after.BrandName = b
+				updates["brand_name"] = after.BrandName
+			}
+			if params.SubdomainPrefix != nil && validatedPrefix != before.SubdomainPrefix {
+				reqPrefix = validatedPrefix
+				after.SubdomainPrefix = validatedPrefix
+				updates["subdomain_prefix"] = validatedPrefix
+			}
+			if params.Name != nil || params.BrandName != nil {
+				beforeEffBrand := effectiveAgentBrandLower(before.BrandName, before.Name)
+				afterEffBrand := effectiveAgentBrandLower(after.BrandName, after.Name)
+				if afterEffBrand != "" && afterEffBrand != beforeEffBrand {
+					reqEffBrand = afterEffBrand
+				}
+			}
+			requiredKeys := buildAgentUniquenessLockKeys(reqPrefix, reqName, reqEffBrand)
+			if !hasAllLockKeys(lockKeys, requiredKeys) {
+				return errRetryAgentUniquenessLock
+			}
+			if reqPrefix != "" {
 				var count int64
-				if err := tx.Model(&Agent{}).Where("subdomain_prefix = ? AND id <> ?", prefix, agentID).Count(&count).Error; err != nil {
+				if err := tx.Model(&Agent{}).Where("subdomain_prefix = ? AND id <> ?", reqPrefix, agentID).Count(&count).Error; err != nil {
 					return err
 				}
 				if count > 0 {
 					return ErrAgentSubdomainTaken
 				}
-				after.SubdomainPrefix = prefix
-				updates["subdomain_prefix"] = prefix
 			}
-		}
-		if params.BrandName != nil {
-			after.BrandName = strings.TrimSpace(*params.BrandName)
-			updates["brand_name"] = after.BrandName
-		}
-		if params.LogoURL != nil {
-			after.LogoURL = strings.TrimSpace(*params.LogoURL)
-			updates["logo_url"] = after.LogoURL
-		}
-		if params.FooterHTML != nil {
-			after.FooterHTML = *params.FooterHTML
-			updates["footer_html"] = after.FooterHTML
-		}
-		if params.ContactInfo != nil {
-			after.ContactInfo = strings.TrimSpace(*params.ContactInfo)
-			updates["contact_info"] = after.ContactInfo
-		}
-		if params.PortalConfig != nil {
-			normalized := params.PortalConfig.WithDefaults()
-			after.PortalConfig = PortalConfigJSON(normalized)
-			updates["portal_config"] = after.PortalConfig
-		}
-		if params.DefaultWholesaleRatio != nil {
-			r := *params.DefaultWholesaleRatio
-			if r.LessThan(minAgentWholesaleRatio) || r.GreaterThan(decimal.NewFromInt(100)) {
-				return newAgentValidationError("Wholesale ratio must be between 0.000001 and 100")
-			}
-			if before.EffectiveLevel() > 1 && before.ParentAgentID > 0 {
-				parentChain, chainErr := GetAgentAncestorChain(tx, before.ParentAgentID)
-				if chainErr != nil {
-					return chainErr
-				}
-				parentFloor := ResolveEffectiveDefaultWholesaleRatio(parentChain)
-				if r.LessThan(parentFloor) {
-					return ErrAgentWholesaleBelowParent
-				}
-			}
-			after.DefaultWholesaleRatio = FormatDecimalString(r)
-			updates["default_wholesale_ratio"] = after.DefaultWholesaleRatio
-		}
-		if params.AllowedModels != nil {
-			normModels := NormalizeStringList(*params.AllowedModels)
-			if before.EffectiveLevel() > 1 && before.ParentAgentID > 0 {
-				parentChain, chainErr := GetAgentAncestorChain(tx, before.ParentAgentID)
-				if chainErr != nil {
-					return chainErr
-				}
-				pModels, pRestricted, _, _ := ResolveEffectiveAgentWhitelist(parentChain)
-				if !IsSubsetOfPolicy(pModels, pRestricted, normModels) {
-					return ErrAgentWhitelistExceedsParent
-				}
-			}
-			after.AllowedModels = normModels
-			updates["allowed_models"] = after.AllowedModels
-		}
-		if params.AllowedGroups != nil {
-			normGroups := NormalizeStringList(*params.AllowedGroups)
-			if before.EffectiveLevel() > 1 && before.ParentAgentID > 0 {
-				parentChain, chainErr := GetAgentAncestorChain(tx, before.ParentAgentID)
-				if chainErr != nil {
-					return chainErr
-				}
-				_, _, pGroups, pRestricted := ResolveEffectiveAgentWhitelist(parentChain)
-				if !IsSubsetOfPolicy(pGroups, pRestricted, normGroups) {
-					return ErrAgentWhitelistExceedsParent
-				}
-			}
-			after.AllowedGroups = normGroups
-			updates["allowed_groups"] = after.AllowedGroups
-		}
-		if params.DefaultSubUserGroup != nil {
-			g := strings.TrimSpace(*params.DefaultSubUserGroup)
-			if g == "" {
-				g = "default"
-			}
-			after.DefaultSubUserGroup = g
-			updates["default_sub_user_group"] = g
-		}
-		if params.AllowedGroups != nil || params.DefaultSubUserGroup != nil {
-			groupLayers := make([][]string, 0, AgentMaxLevel)
-			if before.EffectiveLevel() > 1 && before.ParentAgentID > 0 {
-				parentChain, chainErr := GetAgentAncestorChain(tx, before.ParentAgentID)
-				if chainErr != nil {
-					return chainErr
-				}
-				for _, a := range parentChain {
-					if a != nil {
-						groupLayers = append(groupLayers, a.AllowedGroups)
-					}
-				}
-			}
-			groupLayers = append(groupLayers, after.AllowedGroups)
-			effGroups, groupsRestricted := IntersectAllowedPolicy(groupLayers...)
-			if groupsRestricted && !slices.Contains(effGroups, after.DefaultSubUserGroup) {
-				return newAgentValidationError("Default sub-user group must be included in allowed groups")
-			}
-		}
-		if params.DefaultTemplateID != nil {
-			tplID := *params.DefaultTemplateID
-			if tplID > 0 {
-				var count int64
-				if err := tx.Model(&AgentPricingTemplate{}).Where("id = ? AND agent_id = ?", tplID, agentID).Count(&count).Error; err != nil {
+			if reqName != "" {
+				if err := checkAgentNameConflictTx(tx, reqName, agentID); err != nil {
 					return err
 				}
-				if count == 0 {
-					return ErrAgentPricingTemplateNotFound
+			}
+			if reqEffBrand != "" {
+				if err := checkAgentBrandNameConflictTx(tx, reqEffBrand, agentID); err != nil {
+					return err
 				}
 			}
-			after.DefaultTemplateID = tplID
-			updates["default_template_id"] = tplID
-		}
-		if params.AllowSelfRegister != nil {
-			v := boolInt(*params.AllowSelfRegister != 0)
-			after.AllowSelfRegister = v
-			updates["allow_self_register"] = v
-		}
-		if params.AllowSubOnlineTopUp != nil {
-			disabled := boolInt(!*params.AllowSubOnlineTopUp)
-			after.DisableSubOnlineTopUp = disabled
-			updates["disable_sub_online_topup"] = disabled
-		}
-		if params.AllowSelfOnlineTopUp != nil {
-			disabled := boolInt(!*params.AllowSelfOnlineTopUp)
-			after.DisableSelfOnlineTopUp = disabled
-			updates["disable_self_online_topup"] = disabled
-		}
-		defaultedMaxSubAgents := false
-		if govParent != nil {
-			// P0-2: race-free parent governance enforcement under parent+child row locks.
-			if govParent.AllowCreateSubAgent == 0 {
-				if params.AllowCreateSubAgent != nil && *params.AllowCreateSubAgent != 0 {
-					return ErrAgentSubAgentCreationDisabled
+			if params.Status != nil {
+				st := *params.Status
+				if st != AgentStatusActive && st != AgentStatusSuspended && st != AgentStatusDisabled {
+					return newAgentValidationError("Invalid agent status")
 				}
-				if params.MaxSubAgents != nil && *params.MaxSubAgents > before.MaxSubAgents {
-					return ErrAgentSubAgentCreationDisabled
-				}
-			}
-		}
-		if params.AllowCreateSubAgent != nil {
-			v := boolInt(*params.AllowCreateSubAgent != 0)
-			if before.EffectiveLevel() >= AgentMaxLevel {
-				if v != 0 {
-					return ErrAgentMaxLevelExceeded
-				}
-				after.AllowCreateSubAgent = 0
-				after.MaxSubAgents = 0
-				updates["allow_create_sub_agent"] = 0
-				updates["max_sub_agents"] = 0
-			} else {
-				after.AllowCreateSubAgent = v
-				updates["allow_create_sub_agent"] = v
-				if v != 0 && (params.MaxSubAgents == nil || *params.MaxSubAgents == 0) && after.MaxSubAgents <= 0 {
-					defaultCap := DefaultMaxSubAgents
-					if govParent != nil {
-						parentCap := min(govParent.MaxSubAgents, MaxParentAssignedSubAgents)
-						if parentCap < 1 {
-							return ErrAgentMaxSubAgentsExceedsParent
-						}
-						defaultCap = min(DefaultMaxSubAgents, parentCap)
+				after.Status = st
+				updates["status"] = st
+				if st == AgentStatusDisabled && before.Status != AgentStatusDisabled {
+					seenUsers := map[int]struct{}{before.UserID: {}}
+					revokeUserIDs = append(revokeUserIDs, before.UserID)
+					affectedAgentIDs := []int64{before.ID}
+
+					descendants, descErr := ListDescendantAgents(tx, &before)
+					if descErr != nil {
+						return descErr
 					}
-					after.MaxSubAgents = defaultCap
-					updates["max_sub_agents"] = defaultCap
-					defaultedMaxSubAgents = true
+					if len(descendants) > 0 {
+						descIDs := make([]int64, 0, len(descendants))
+						for _, d := range descendants {
+							if d == nil {
+								continue
+							}
+							if d.ID > before.ID {
+								descIDs = append(descIDs, d.ID)
+							} else if d.ID != before.ID {
+								affectedAgentIDs = append(affectedAgentIDs, d.ID)
+								if _, ok := seenUsers[d.UserID]; !ok {
+									seenUsers[d.UserID] = struct{}{}
+									revokeUserIDs = append(revokeUserIDs, d.UserID)
+								}
+							}
+						}
+						if len(descIDs) > 0 {
+							slices.Sort(descIDs)
+							var lockedDesc []Agent
+							if err := lockForUpdate(tx).Where("id IN ?", descIDs).Order("id asc").Find(&lockedDesc).Error; err != nil {
+								return err
+							}
+							for i := range lockedDesc {
+								d := lockedDesc[i]
+								affectedAgentIDs = append(affectedAgentIDs, d.ID)
+								if _, ok := seenUsers[d.UserID]; !ok {
+									seenUsers[d.UserID] = struct{}{}
+									revokeUserIDs = append(revokeUserIDs, d.UserID)
+								}
+							}
+						}
+					}
+
+					var subIDs []int
+					if err := tx.Model(&AgentSubUser{}).Where("agent_id IN ?", affectedAgentIDs).Pluck("user_id", &subIDs).Error; err != nil {
+						return err
+					}
+					for _, uid := range subIDs {
+						if _, ok := seenUsers[uid]; !ok {
+							seenUsers[uid] = struct{}{}
+							revokeUserIDs = append(revokeUserIDs, uid)
+						}
+					}
 				}
 			}
-		}
-		if params.MaxSubAgents != nil {
-			if *params.MaxSubAgents < 0 {
-				return newAgentValidationError("Max sub-agents cannot be negative")
+			if params.LogoURL != nil {
+				after.LogoURL = strings.TrimSpace(*params.LogoURL)
+				updates["logo_url"] = after.LogoURL
 			}
-			if before.EffectiveLevel() >= AgentMaxLevel {
-				after.MaxSubAgents = 0
-				updates["max_sub_agents"] = 0
-			} else if !defaultedMaxSubAgents || *params.MaxSubAgents > 0 {
-				after.MaxSubAgents = *params.MaxSubAgents
-				updates["max_sub_agents"] = *params.MaxSubAgents
+			if params.FooterHTML != nil {
+				after.FooterHTML = *params.FooterHTML
+				updates["footer_html"] = after.FooterHTML
 			}
-		}
-		if govParent != nil && before.EffectiveLevel() < AgentMaxLevel && (params.AllowCreateSubAgent != nil || params.MaxSubAgents != nil) {
-			parentCap := min(govParent.MaxSubAgents, MaxParentAssignedSubAgents)
-			if after.AllowCreateSubAgent != 0 {
-				if after.MaxSubAgents < 1 || after.MaxSubAgents > parentCap {
+			if params.ContactInfo != nil {
+				after.ContactInfo = strings.TrimSpace(*params.ContactInfo)
+				updates["contact_info"] = after.ContactInfo
+			}
+			if params.PortalConfig != nil {
+				normalized := params.PortalConfig.WithDefaults()
+				after.PortalConfig = PortalConfigJSON(normalized)
+				updates["portal_config"] = after.PortalConfig
+			}
+			if params.DefaultWholesaleRatio != nil {
+				r := *params.DefaultWholesaleRatio
+				if r.LessThan(minAgentWholesaleRatio) || r.GreaterThan(decimal.NewFromInt(100)) {
+					return newAgentValidationError("Wholesale ratio must be between 0.000001 and 100")
+				}
+				if before.EffectiveLevel() > 1 && before.ParentAgentID > 0 {
+					parentChain, chainErr := GetAgentAncestorChain(tx, before.ParentAgentID)
+					if chainErr != nil {
+						return chainErr
+					}
+					parentFloor := ResolveEffectiveDefaultWholesaleRatio(parentChain)
+					if r.LessThan(parentFloor) {
+						return ErrAgentWholesaleBelowParent
+					}
+				}
+				after.DefaultWholesaleRatio = FormatDecimalString(r)
+				updates["default_wholesale_ratio"] = after.DefaultWholesaleRatio
+			}
+			if params.AllowedModels != nil {
+				normModels := NormalizeStringList(*params.AllowedModels)
+				if before.EffectiveLevel() > 1 && before.ParentAgentID > 0 {
+					parentChain, chainErr := GetAgentAncestorChain(tx, before.ParentAgentID)
+					if chainErr != nil {
+						return chainErr
+					}
+					pModels, pRestricted, _, _ := ResolveEffectiveAgentWhitelist(parentChain)
+					if !IsSubsetOfPolicy(pModels, pRestricted, normModels) {
+						return ErrAgentWhitelistExceedsParent
+					}
+				}
+				after.AllowedModels = normModels
+				updates["allowed_models"] = after.AllowedModels
+			}
+			if params.AllowedGroups != nil {
+				normGroups := NormalizeStringList(*params.AllowedGroups)
+				if before.EffectiveLevel() > 1 && before.ParentAgentID > 0 {
+					parentChain, chainErr := GetAgentAncestorChain(tx, before.ParentAgentID)
+					if chainErr != nil {
+						return chainErr
+					}
+					_, _, pGroups, pRestricted := ResolveEffectiveAgentWhitelist(parentChain)
+					if !IsSubsetOfPolicy(pGroups, pRestricted, normGroups) {
+						return ErrAgentWhitelistExceedsParent
+					}
+				}
+				after.AllowedGroups = normGroups
+				updates["allowed_groups"] = after.AllowedGroups
+			}
+			if params.DefaultSubUserGroup != nil {
+				g := strings.TrimSpace(*params.DefaultSubUserGroup)
+				if g == "" {
+					g = "default"
+				}
+				after.DefaultSubUserGroup = g
+				updates["default_sub_user_group"] = g
+			}
+			if params.AllowedGroups != nil || params.DefaultSubUserGroup != nil {
+				groupLayers := make([][]string, 0, AgentMaxLevel)
+				if before.EffectiveLevel() > 1 && before.ParentAgentID > 0 {
+					parentChain, chainErr := GetAgentAncestorChain(tx, before.ParentAgentID)
+					if chainErr != nil {
+						return chainErr
+					}
+					for _, a := range parentChain {
+						if a != nil {
+							groupLayers = append(groupLayers, a.AllowedGroups)
+						}
+					}
+				}
+				groupLayers = append(groupLayers, after.AllowedGroups)
+				effGroups, groupsRestricted := IntersectAllowedPolicy(groupLayers...)
+				if groupsRestricted && !slices.Contains(effGroups, after.DefaultSubUserGroup) {
+					return newAgentValidationError("Default sub-user group must be included in allowed groups")
+				}
+			}
+			if params.DefaultTemplateID != nil {
+				tplID := *params.DefaultTemplateID
+				if tplID > 0 {
+					var count int64
+					if err := tx.Model(&AgentPricingTemplate{}).Where("id = ? AND agent_id = ?", tplID, agentID).Count(&count).Error; err != nil {
+						return err
+					}
+					if count == 0 {
+						return ErrAgentPricingTemplateNotFound
+					}
+				}
+				after.DefaultTemplateID = tplID
+				updates["default_template_id"] = tplID
+			}
+			if params.AllowSelfRegister != nil {
+				v := boolInt(*params.AllowSelfRegister != 0)
+				after.AllowSelfRegister = v
+				updates["allow_self_register"] = v
+			}
+			if params.AllowSubOnlineTopUp != nil {
+				disabled := boolInt(!*params.AllowSubOnlineTopUp)
+				after.DisableSubOnlineTopUp = disabled
+				updates["disable_sub_online_topup"] = disabled
+			}
+			if params.AllowSelfOnlineTopUp != nil {
+				disabled := boolInt(!*params.AllowSelfOnlineTopUp)
+				after.DisableSelfOnlineTopUp = disabled
+				updates["disable_self_online_topup"] = disabled
+			}
+			defaultedMaxSubAgents := false
+			if govParent != nil {
+				// P0-2: race-free parent governance enforcement under parent+child row locks.
+				if govParent.AllowCreateSubAgent == 0 {
+					if params.AllowCreateSubAgent != nil && *params.AllowCreateSubAgent != 0 {
+						return ErrAgentSubAgentCreationDisabled
+					}
+					if params.MaxSubAgents != nil && *params.MaxSubAgents > before.MaxSubAgents {
+						return ErrAgentSubAgentCreationDisabled
+					}
+				}
+			}
+			if params.AllowCreateSubAgent != nil {
+				v := boolInt(*params.AllowCreateSubAgent != 0)
+				if before.EffectiveLevel() >= AgentMaxLevel {
+					if v != 0 {
+						return ErrAgentMaxLevelExceeded
+					}
+					after.AllowCreateSubAgent = 0
+					after.MaxSubAgents = 0
+					updates["allow_create_sub_agent"] = 0
+					updates["max_sub_agents"] = 0
+				} else {
+					after.AllowCreateSubAgent = v
+					updates["allow_create_sub_agent"] = v
+					if v != 0 && (params.MaxSubAgents == nil || *params.MaxSubAgents == 0) && after.MaxSubAgents <= 0 {
+						defaultCap := DefaultMaxSubAgents
+						if govParent != nil {
+							parentCap := min(govParent.MaxSubAgents, MaxParentAssignedSubAgents)
+							if parentCap < 1 {
+								return ErrAgentMaxSubAgentsExceedsParent
+							}
+							defaultCap = min(DefaultMaxSubAgents, parentCap)
+						}
+						after.MaxSubAgents = defaultCap
+						updates["max_sub_agents"] = defaultCap
+						defaultedMaxSubAgents = true
+					}
+				}
+			}
+			if params.MaxSubAgents != nil {
+				if *params.MaxSubAgents < 0 {
+					return newAgentValidationError("Max sub-agents cannot be negative")
+				}
+				if before.EffectiveLevel() >= AgentMaxLevel {
+					after.MaxSubAgents = 0
+					updates["max_sub_agents"] = 0
+				} else if !defaultedMaxSubAgents || *params.MaxSubAgents > 0 {
+					after.MaxSubAgents = *params.MaxSubAgents
+					updates["max_sub_agents"] = *params.MaxSubAgents
+				}
+			}
+			if govParent != nil && before.EffectiveLevel() < AgentMaxLevel && (params.AllowCreateSubAgent != nil || params.MaxSubAgents != nil) {
+				parentCap := min(govParent.MaxSubAgents, MaxParentAssignedSubAgents)
+				if after.AllowCreateSubAgent != 0 {
+					if after.MaxSubAgents < 1 || after.MaxSubAgents > parentCap {
+						return ErrAgentMaxSubAgentsExceedsParent
+					}
+				} else if after.MaxSubAgents > parentCap && after.MaxSubAgents > before.MaxSubAgents {
 					return ErrAgentMaxSubAgentsExceedsParent
 				}
-			} else if after.MaxSubAgents > parentCap && after.MaxSubAgents > before.MaxSubAgents {
-				return ErrAgentMaxSubAgentsExceedsParent
 			}
-		}
-		if params.EnforceAPIHostIsolation != nil {
-			v := boolInt(*params.EnforceAPIHostIsolation != 0)
-			after.EnforceAPIHostIsolation = v
-			updates["enforce_api_host_isolation"] = v
-		}
-		if params.RegisterWelcomeQuota != nil {
-			q := *params.RegisterWelcomeQuota
-			if q < 0 || q > common.MaxWalletQuota {
-				return newAgentValidationError("Invalid register welcome quota")
+			if params.EnforceAPIHostIsolation != nil {
+				v := boolInt(*params.EnforceAPIHostIsolation != 0)
+				after.EnforceAPIHostIsolation = v
+				updates["enforce_api_host_isolation"] = v
 			}
-			after.RegisterWelcomeQuota = q
-			updates["register_welcome_quota"] = q
-		}
-		if params.MaxSubUsers != nil {
-			if *params.MaxSubUsers <= 0 {
-				return newAgentValidationError("Max sub-users must be positive")
+			if params.RegisterWelcomeQuota != nil {
+				q := *params.RegisterWelcomeQuota
+				if q < 0 || q > common.MaxWalletQuota {
+					return newAgentValidationError("Invalid register welcome quota")
+				}
+				after.RegisterWelcomeQuota = q
+				updates["register_welcome_quota"] = q
 			}
-			after.MaxSubUsers = *params.MaxSubUsers
-			updates["max_sub_users"] = *params.MaxSubUsers
+			if params.MaxSubUsers != nil {
+				if *params.MaxSubUsers <= 0 {
+					return newAgentValidationError("Max sub-users must be positive")
+				}
+				after.MaxSubUsers = *params.MaxSubUsers
+				updates["max_sub_users"] = *params.MaxSubUsers
+			}
+			if params.Remark != nil {
+				after.Remark = strings.TrimSpace(*params.Remark)
+				updates["remark"] = after.Remark
+			}
+			after.UpdatedAt = now
+			return tx.Model(&Agent{}).Where("id = ?", agentID).Updates(updates).Error
+		})
+		if !errors.Is(err, errRetryAgentUniquenessLock) {
+			break
 		}
-		if params.Remark != nil {
-			after.Remark = strings.TrimSpace(*params.Remark)
-			updates["remark"] = after.Remark
+		if attempt == 2 {
+			return nil, nil, nil, err
 		}
-		after.UpdatedAt = now
-		return tx.Model(&Agent{}).Where("id = ?", agentID).Updates(updates).Error
-	})
+	}
 	if err != nil {
 		return nil, nil, nil, err
 	}

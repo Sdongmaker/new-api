@@ -1040,4 +1040,13 @@ export const STATIC_I18N_KEYS = [
   'Update Sub-Agent Wholesale Rules',
   'Allocate Quota to Sub-Agent',
   'Recall Quota from Sub-Agent',
+  // FORK-MOUNT: agent self-application field expansion & conflict validation keys
+  'Agent name exceeds the maximum allowed length',
+  'Agent name is already in use',
+  'Brand name is already in use',
+  'Subdomain prefix is already taken by a pending application',
+  'Agent name is already taken by a pending application',
+  'Brand name is already taken by a pending application',
+  'Brand name is invalid',
+  'Max sub-agents must be between 1 and 100',
 ] as const

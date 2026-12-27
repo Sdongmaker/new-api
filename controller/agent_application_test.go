@@ -164,10 +164,28 @@ func newAgentApplicationTestEngine(user *model.User) *gin.Engine {
 		c.Next()
 	})
 	engine.GET("/api/agent/application/eligibility", AgentGetApplicationEligibility)
+	engine.GET("/api/agent/application/check-availability", AgentCheckApplicationAvailability)
 	engine.GET("/api/agent/application/mine", AgentListMyApplications)
 	engine.POST("/api/agent/application", AgentSubmitApplication)
 	engine.POST("/api/agent/application/:id/withdraw", AgentWithdrawApplication)
 	engine.GET("/api/admin/agent-applications", AdminListAgentApplications)
+	engine.POST("/api/admin/agents", func(c *gin.Context) {
+		if c.GetInt("role") < common.RoleRootUser {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"success": false, "message": "Root required"})
+			return
+		}
+		AdminCreateAgent(c)
+	})
+	engine.PUT("/api/admin/agents/:id", func(c *gin.Context) {
+		if c.GetInt("role") < common.RoleRootUser {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"success": false, "message": "Root required"})
+			return
+		}
+		AdminUpdateAgent(c)
+	})
+	engine.PUT("/api/agent/site-config", middleware.AgentAuth(false), AgentUpdateSiteConfig)
+	engine.POST("/api/agent/sub-agents", middleware.AgentAuth(false), AgentCreateSubAgent)
+	engine.PUT("/api/agent/sub-agents/:id", middleware.AgentAuth(false), AgentUpdateSubAgent)
 	engine.POST("/api/admin/agent-applications/:id/approve", func(c *gin.Context) {
 		if c.GetInt("role") < common.RoleRootUser {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"success": false, "message": "Root required"})
@@ -399,10 +417,22 @@ func TestAgentApplicationLifecycleConcurrencyCooldownAndIDOR(t *testing.T) {
 	assert.Equal(t, int32(1), successCount.Load())
 	assert.Equal(t, int32(5), conflictCount.Load())
 
-	// Pending prefix is NOT locked globally: directUserB can also submit desired_prefix "studio-alpha".
+	// Pending prefix IS now reserved against other pending applications: directUserB
+	// gets 409 AGENT_PREFIX_PENDING_CONFLICT with field "desired_prefix".
+	recBConflict := performAppJSON(newAgentApplicationTestEngine(f.directUserB), http.MethodPost, "/api/agent/application", "new.28.al", map[string]any{
+		"desired_name":   "Studio B",
+		"desired_prefix": "STUDIO-ALPHA",
+		"contact_info":   "tg:@studio_b",
+		"apply_reason":   "Design agency",
+	})
+	require.Equal(t, http.StatusConflict, recBConflict.Code)
+	assert.Contains(t, recBConflict.Body.String(), `"code":"AGENT_PREFIX_PENDING_CONFLICT"`)
+	assert.Contains(t, recBConflict.Body.String(), `"field":"desired_prefix"`)
+
+	// directUserB submits with a distinct prefix/name/brand -> succeeds.
 	recB := performAppJSON(newAgentApplicationTestEngine(f.directUserB), http.MethodPost, "/api/agent/application", "new.28.al", map[string]any{
 		"desired_name":   "Studio B",
-		"desired_prefix": "studio-alpha",
+		"desired_prefix": "studiob-temp",
 		"contact_info":   "tg:@studio_b",
 		"apply_reason":   "Design agency",
 	})
@@ -806,4 +836,634 @@ func TestAgentApplicationApproveAllowSubOnlineTopUpAndCooldown(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	assert.Greater(t, rows[0].CooldownUntil, rows[0].ReviewedAt)
+}
+
+func TestAgentApplicationFieldsConflictsAvailabilityAnd3LevelApprove(t *testing.T) {
+	f := setupAgentApplicationFixture(t)
+
+	// Give agentA a distinct brand name so we can test name vs brand_name independently.
+	require.NoError(t, f.db.Model(&model.Agent{}).Where("id = ?", f.agentA.ID).Update("brand_name", "Alice Cloud Brand").Error)
+
+	// Add a third regular user for multi-applicant pending conflict checks.
+	pwHash, err := common.HashAccountPassword("StrongPass123!")
+	require.NoError(t, err)
+	directUserC := &model.User{
+		Username:    "direct_c",
+		Password:    pwHash,
+		Email:       "direct_c@example.com",
+		DisplayName: "direct_c",
+		Role:        common.RoleCommonUser,
+		Status:      common.UserStatusEnabled,
+		Quota:       100_000,
+		Group:       "default",
+		AffCode:     common.GetRandomString(6),
+		AuthVersion: 1,
+	}
+	require.NoError(t, f.db.Create(directUserC).Error)
+
+	// 1. desired_logo_url validation: reject http://, SSRF hosts, and >512 chars on submit.
+	for _, tc := range []struct {
+		name string
+		url  string
+	}{
+		{"http scheme", "http://cdn.example.com/logo.png"},
+		{"loopback IP", "https://127.0.0.1/logo.png"},
+		{"internal host", "https://assets.internal/logo.png"},
+		{"oversized url", "https://cdn.example.com/" + string(bytes.Repeat([]byte("x"), 500))},
+	} {
+		rec := performAppJSON(newAgentApplicationTestEngine(f.directUserA), http.MethodPost, "/api/agent/application", "new.28.al", map[string]any{
+			"desired_name":       "Valid Name",
+			"desired_brand_name": "Valid Brand",
+			"desired_prefix":     "validlogo",
+			"desired_logo_url":   tc.url,
+			"contact_info":       "tg:@valid",
+		})
+		assert.Equal(t, http.StatusBadRequest, rec.Code, tc.name)
+	}
+
+	// 2. Existing-agent conflicts (case-insensitive & trimmed) return 409 with exact code & field.
+	for _, tc := range []struct {
+		name      string
+		payload   map[string]any
+		wantCode  string
+		wantField string
+	}{
+		{
+			name: "prefix conflict with existing agent",
+			payload: map[string]any{
+				"desired_name":   "Fresh Name",
+				"desired_prefix": "  ALICE ",
+				"contact_info":   "tg:@a",
+			},
+			wantCode:  "AGENT_SUBDOMAIN_TAKEN",
+			wantField: "desired_prefix",
+		},
+		{
+			name: "name conflict with existing agent (case-insensitive)",
+			payload: map[string]any{
+				"desired_name":       "  existing AGENT ",
+				"desired_brand_name": "Unique Brand",
+				"desired_prefix":     "freshprefix",
+				"contact_info":       "tg:@a",
+			},
+			wantCode:  "AGENT_NAME_TAKEN",
+			wantField: "desired_name",
+		},
+		{
+			name: "explicit brand_name conflict with existing agent",
+			payload: map[string]any{
+				"desired_name":       "Fresh Name",
+				"desired_brand_name": "  alice cloud BRAND ",
+				"desired_prefix":     "freshprefix",
+				"contact_info":       "tg:@a",
+			},
+			wantCode:  "AGENT_BRAND_NAME_TAKEN",
+			wantField: "desired_brand_name",
+		},
+		{
+			name: "empty brand_name falls back to desired_name and catches existing agent brand",
+			payload: map[string]any{
+				"desired_name":   "alice cloud brand",
+				"desired_prefix": "freshprefix",
+				"contact_info":   "tg:@a",
+			},
+			wantCode:  "AGENT_BRAND_NAME_TAKEN",
+			wantField: "desired_brand_name",
+		},
+	} {
+		rec := performAppJSON(newAgentApplicationTestEngine(f.directUserA), http.MethodPost, "/api/agent/application", "new.28.al", tc.payload)
+		require.Equal(t, http.StatusConflict, rec.Code, tc.name+": "+rec.Body.String())
+		assert.Contains(t, rec.Body.String(), fmt.Sprintf(`"code":"%s"`, tc.wantCode), tc.name)
+		assert.Contains(t, rec.Body.String(), fmt.Sprintf(`"field":"%s"`, tc.wantField), tc.name)
+	}
+
+	// 3. Submit valid application for directUserA with desired_brand_name + desired_logo_url.
+	// Same app having desired_name == desired_brand_name is allowed!
+	recSameNameBrand := performAppJSON(newAgentApplicationTestEngine(f.directUserA), http.MethodPost, "/api/agent/application", "new.28.al", map[string]any{
+		"desired_name":       "Nebula AI",
+		"desired_brand_name": "Nebula AI",
+		"desired_prefix":     "nebula",
+		"desired_logo_url":   "https://cdn.example.com/nebula.png",
+		"contact_info":       "tg:@nebula",
+		"apply_reason":       "AI platform",
+	})
+	require.Equal(t, http.StatusOK, recSameNameBrand.Code, recSameNameBrand.Body.String())
+	var appAResp struct {
+		Success bool                   `json:"success"`
+		Data    model.AgentApplication `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recSameNameBrand.Body.Bytes(), &appAResp))
+	assert.Equal(t, "Nebula AI", appAResp.Data.DesiredBrandName)
+	assert.Equal(t, "https://cdn.example.com/nebula.png", appAResp.Data.DesiredLogoURL)
+
+	// 4. Pending application conflicts block directUserB across prefix, name, and effective brand.
+	for _, tc := range []struct {
+		name      string
+		payload   map[string]any
+		wantCode  string
+		wantField string
+	}{
+		{
+			name: "pending prefix conflict",
+			payload: map[string]any{
+				"desired_name":   "Other Name",
+				"desired_prefix": "NEBULA",
+				"contact_info":   "tg:@b",
+			},
+			wantCode:  "AGENT_PREFIX_PENDING_CONFLICT",
+			wantField: "desired_prefix",
+		},
+		{
+			name: "pending name conflict",
+			payload: map[string]any{
+				"desired_name":       "  nebula ai ",
+				"desired_brand_name": "Different Brand",
+				"desired_prefix":     "otherprefix",
+				"contact_info":       "tg:@b",
+			},
+			wantCode:  "AGENT_NAME_PENDING_CONFLICT",
+			wantField: "desired_name",
+		},
+		{
+			name: "pending brand conflict",
+			payload: map[string]any{
+				"desired_name":       "Other Name",
+				"desired_brand_name": "NEBULA AI",
+				"desired_prefix":     "otherprefix",
+				"contact_info":       "tg:@b",
+			},
+			wantCode:  "AGENT_BRAND_NAME_PENDING_CONFLICT",
+			wantField: "desired_brand_name",
+		},
+	} {
+		rec := performAppJSON(newAgentApplicationTestEngine(f.directUserB), http.MethodPost, "/api/agent/application", "new.28.al", tc.payload)
+		require.Equal(t, http.StatusConflict, rec.Code, tc.name+": "+rec.Body.String())
+		assert.Contains(t, rec.Body.String(), fmt.Sprintf(`"code":"%s"`, tc.wantCode), tc.name)
+		assert.Contains(t, rec.Body.String(), fmt.Sprintf(`"field":"%s"`, tc.wantField), tc.name)
+	}
+
+	// 5. Real-time availability endpoint covers all reason enums, privacy, and guards.
+	availRec := performAppJSON(
+		newAgentApplicationTestEngine(f.directUserB),
+		http.MethodGet,
+		"/api/agent/application/check-availability?prefix=alice&name=Nebula+AI&brand_name=Alice+Cloud+Brand",
+		"new.28.al",
+		nil,
+	)
+	require.Equal(t, http.StatusOK, availRec.Code, availRec.Body.String())
+	var availResp struct {
+		Success bool                               `json:"success"`
+		Data    model.AgentApplicationAvailability `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(availRec.Body.Bytes(), &availResp))
+	require.True(t, availResp.Success)
+	require.NotNil(t, availResp.Data.Prefix)
+	assert.False(t, availResp.Data.Prefix.Available)
+	assert.Equal(t, model.AvailabilityReasonTakenByAgent, availResp.Data.Prefix.Reason)
+	require.NotNil(t, availResp.Data.Name)
+	assert.False(t, availResp.Data.Name.Available)
+	assert.Equal(t, model.AvailabilityReasonTakenByPending, availResp.Data.Name.Reason)
+	require.NotNil(t, availResp.Data.BrandName)
+	assert.False(t, availResp.Data.BrandName.Available)
+	assert.Equal(t, model.AvailabilityReasonTakenByAgent, availResp.Data.BrandName.Reason)
+	// Privacy: response never leaks owner username or applicant info.
+	assert.NotContains(t, availRec.Body.String(), f.agentAUser.Username)
+	assert.NotContains(t, availRec.Body.String(), f.directUserA.Username)
+
+	// Reserved + invalid + available reasons.
+	availReservedRec := performAppJSON(
+		newAgentApplicationTestEngine(f.directUserB),
+		http.MethodGet,
+		"/api/agent/application/check-availability?prefix=admin&name=Free+Studio&brand_name=Free+Brand",
+		"new.28.al",
+		nil,
+	)
+	require.Equal(t, http.StatusOK, availReservedRec.Code)
+	require.NoError(t, common.Unmarshal(availReservedRec.Body.Bytes(), &availResp))
+	assert.Equal(t, model.AvailabilityReasonReserved, availResp.Data.Prefix.Reason)
+	assert.True(t, availResp.Data.Name.Available)
+	assert.Equal(t, model.AvailabilityReasonAvailable, availResp.Data.Name.Reason)
+	assert.True(t, availResp.Data.BrandName.Available)
+
+	availInvalidRec := performAppJSON(
+		newAgentApplicationTestEngine(f.directUserB),
+		http.MethodGet,
+		"/api/agent/application/check-availability?prefix=12345",
+		"new.28.al",
+		nil,
+	)
+	require.Equal(t, http.StatusOK, availInvalidRec.Code)
+	availResp = struct {
+		Success bool                               `json:"success"`
+		Data    model.AgentApplicationAvailability `json:"data"`
+	}{}
+	require.NoError(t, common.Unmarshal(availInvalidRec.Body.Bytes(), &availResp))
+	assert.Equal(t, model.AvailabilityReasonInvalid, availResp.Data.Prefix.Reason)
+	assert.Nil(t, availResp.Data.Name)
+	assert.Nil(t, availResp.Data.BrandName)
+
+	// Guard checks on check-availability: agent subdomain (403), non-regular user (403), disabled (403).
+	assert.Equal(t, http.StatusForbidden, performAppJSON(newAgentApplicationTestEngine(f.directUserB), http.MethodGet, "/api/agent/application/check-availability?prefix=free", "alice.28.al", nil).Code)
+	assert.Equal(t, http.StatusForbidden, performAppJSON(newAgentApplicationTestEngine(f.agentAUser), http.MethodGet, "/api/agent/application/check-availability?prefix=free", "new.28.al", nil).Code)
+	assert.Equal(t, http.StatusForbidden, performAppJSON(newAgentApplicationTestEngine(f.subAUser), http.MethodGet, "/api/agent/application/check-availability?prefix=free", "new.28.al", nil).Code)
+	assert.Equal(t, http.StatusForbidden, performAppJSON(newAgentApplicationTestEngine(f.adminUser), http.MethodGet, "/api/agent/application/check-availability?prefix=free", "new.28.al", nil).Code)
+
+	// Rate limit guard: 31st request for same user within 60s returns 429.
+	rlEngine := gin.New()
+	rlEngine.Use(middleware.AgentDomainResolver())
+	rlEngine.Use(func(c *gin.Context) {
+		c.Set("id", directUserC.Id)
+		c.Set("username", directUserC.Username)
+		c.Set("role", directUserC.Role)
+		c.Next()
+	})
+	rlEngine.GET("/api/agent/application/check-availability", middleware.AgentApplicationCheckRateLimit(), AgentCheckApplicationAvailability)
+	for i := range 30 {
+		r := performAppJSON(rlEngine, http.MethodGet, "/api/agent/application/check-availability?prefix=rlcheck", "new.28.al", nil)
+		require.Equal(t, http.StatusOK, r.Code, "request %d should succeed", i+1)
+	}
+	r31 := performAppJSON(rlEngine, http.MethodGet, "/api/agent/application/check-availability?prefix=rlcheck", "new.28.al", nil)
+	assert.Equal(t, http.StatusTooManyRequests, r31.Code)
+
+	// 6. Withdrawing directUserA's application immediately releases prefix/name/brand for directUserB!
+	withdrawRec := performAppJSON(newAgentApplicationTestEngine(f.directUserA), http.MethodPost, fmt.Sprintf("/api/agent/application/%d/withdraw", appAResp.Data.ID), "new.28.al", nil)
+	require.Equal(t, http.StatusOK, withdrawRec.Code)
+
+	recBClaim := performAppJSON(newAgentApplicationTestEngine(f.directUserB), http.MethodPost, "/api/agent/application", "new.28.al", map[string]any{
+		"desired_name":       "Nebula AI",
+		"desired_brand_name": "Nebula Cloud",
+		"desired_prefix":     "nebula",
+		"desired_logo_url":   "https://cdn.example.com/nebula-b.png",
+		"contact_info":       "tg:@nebula_b",
+	})
+	require.Equal(t, http.StatusOK, recBClaim.Code, recBClaim.Body.String())
+	var appBResp struct {
+		Success bool                   `json:"success"`
+		Data    model.AgentApplication `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recBClaim.Body.Bytes(), &appBResp))
+
+	// Rejecting releases prefix/name/brand too!
+	rejectB := performAppJSON(newAgentApplicationTestEngine(f.rootUser), http.MethodPost, fmt.Sprintf("/api/admin/agent-applications/%d/reject", appBResp.Data.ID), "new.28.al", map[string]any{
+		"review_remark": "Try again later",
+	})
+	require.Equal(t, http.StatusOK, rejectB.Code)
+
+	recCClaim := performAppJSON(newAgentApplicationTestEngine(directUserC), http.MethodPost, "/api/agent/application", "new.28.al", map[string]any{
+		"desired_name":       "Nebula AI",
+		"desired_brand_name": "Nebula Cloud",
+		"desired_prefix":     "nebula",
+		"desired_logo_url":   "https://cdn.example.com/nebula-c.png",
+		"contact_info":       "tg:@nebula_c",
+	})
+	require.Equal(t, http.StatusOK, recCClaim.Code, recCClaim.Body.String())
+	var appCResp struct {
+		Success bool                   `json:"success"`
+		Data    model.AgentApplication `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recCClaim.Body.Bytes(), &appCResp))
+
+	// 7. Keyword search matches desired_brand_name AND admin list detects batched conflicts
+	// when an agent later claims the same prefix/name/brand.
+	searchBrandRec := performAppJSON(newAgentApplicationTestEngine(f.adminUser), http.MethodGet, "/api/admin/agent-applications?status=pending&keyword=NEBULA+CLOUD", "new.28.al", nil)
+	require.Equal(t, http.StatusOK, searchBrandRec.Code)
+	assert.Contains(t, searchBrandRec.Body.String(), "Nebula Cloud")
+
+	// Simulate an existing agent later claiming the same name and brand (or prefix) as appC.
+	conflictAgent, _, err := model.CreateAgentTx(model.CreateAgentParams{
+		Username:              "late_conflict_agent",
+		Password:              "StrongPass123!",
+		Email:                 "late@28.al",
+		Name:                  "Nebula AI",
+		BrandName:             "Nebula Cloud",
+		SubdomainPrefix:       "nebula",
+		DefaultWholesaleRatio: decimal.RequireFromString("0.9"),
+		OperatorUserID:        f.rootUser.Id,
+		OperatorRole:          "root",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, conflictAgent)
+
+	listConflictRec := performAppJSON(newAgentApplicationTestEngine(f.adminUser), http.MethodGet, "/api/admin/agent-applications?status=pending", "new.28.al", nil)
+	require.Equal(t, http.StatusOK, listConflictRec.Code)
+	var listConflictResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Items []model.AgentApplicationRow `json:"items"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(listConflictRec.Body.Bytes(), &listConflictResp))
+	require.Len(t, listConflictResp.Data.Items, 1)
+	require.NotNil(t, listConflictResp.Data.Items[0].Conflicts)
+	assert.True(t, listConflictResp.Data.Items[0].Conflicts.Prefix)
+	assert.True(t, listConflictResp.Data.Items[0].Conflicts.Name)
+	assert.True(t, listConflictResp.Data.Items[0].Conflicts.BrandName)
+
+	// 8. Approve bounds validation & 3-level parity + logo_url fallback/override + name/brand conflict enforcement.
+	// Exceeding max_sub_agents (101) fails with 400.
+	badMaxSubRec := performAppJSON(newAgentApplicationTestEngine(f.rootUser), http.MethodPost, fmt.Sprintf("/api/admin/agent-applications/%d/approve", appCResp.Data.ID), "new.28.al", map[string]any{
+		"name":                   "Nebula Two",
+		"brand_name":             "Nebula Two Brand",
+		"subdomain_prefix":       "nebula2",
+		"allow_create_sub_agent": 1,
+		"max_sub_agents":         101,
+	})
+	assert.Equal(t, http.StatusBadRequest, badMaxSubRec.Code)
+
+	// Name conflict on approve returns 409 with field: "name".
+	nameConflictApprove := performAppJSON(newAgentApplicationTestEngine(f.rootUser), http.MethodPost, fmt.Sprintf("/api/admin/agent-applications/%d/approve", appCResp.Data.ID), "new.28.al", map[string]any{
+		"name":             "Nebula AI",
+		"brand_name":       "Nebula Two Brand",
+		"subdomain_prefix": "nebula2",
+	})
+	require.Equal(t, http.StatusConflict, nameConflictApprove.Code)
+	assert.Contains(t, nameConflictApprove.Body.String(), `"field":"name"`)
+
+	// Approve omitting logo_url -> inherits desired_logo_url; allow_self_online_topup=false & allow_create_sub_agent=1 default max_sub_agents=10!
+	okApproveC := performAppJSON(newAgentApplicationTestEngine(f.rootUser), http.MethodPost, fmt.Sprintf("/api/admin/agent-applications/%d/approve", appCResp.Data.ID), "new.28.al", map[string]any{
+		"name":                    "Nebula Two",
+		"brand_name":              "Nebula Two Brand",
+		"subdomain_prefix":        "nebula2",
+		"allow_self_online_topup": false,
+		"allow_create_sub_agent":  1,
+	})
+	require.Equal(t, http.StatusOK, okApproveC.Code, okApproveC.Body.String())
+	approvedAgentC, err := model.GetAgentByUserID(directUserC.Id)
+	require.NoError(t, err)
+	assert.Equal(t, "https://cdn.example.com/nebula-c.png", approvedAgentC.LogoURL)
+	assert.Equal(t, "Nebula Two Brand", approvedAgentC.BrandName)
+	assert.Equal(t, 1, approvedAgentC.DisableSelfOnlineTopUp)
+	assert.False(t, approvedAgentC.AllowsSelfOnlineTopUp())
+	assert.Equal(t, 1, approvedAgentC.AllowCreateSubAgent)
+	assert.Equal(t, 10, approvedAgentC.MaxSubAgents)
+
+	// Explicit empty logo_url clears desired_logo_url on approve (tested via directUserA's fresh application).
+	appClear, err := model.SubmitAgentApplicationTx(model.SubmitAgentApplicationParams{
+		UserID:           f.directUserA.Id,
+		DesiredName:      "Clear Logo Studio",
+		DesiredBrandName: "Clear Brand",
+		DesiredPrefix:    "clearlogo",
+		DesiredLogoURL:   "https://cdn.example.com/original.png",
+		ContactInfo:      "tg:@clear",
+	})
+	require.NoError(t, err)
+	approveClearRec := performAppJSON(newAgentApplicationTestEngine(f.rootUser), http.MethodPost, fmt.Sprintf("/api/admin/agent-applications/%d/approve", appClear.ID), "new.28.al", map[string]any{
+		"name":                   "Clear Logo Studio",
+		"subdomain_prefix":       "clearlogo",
+		"logo_url":               "",
+		"allow_create_sub_agent": 1,
+		"max_sub_agents":         25,
+	})
+	require.Equal(t, http.StatusOK, approveClearRec.Code, approveClearRec.Body.String())
+	clearedAgent, err := model.GetAgentByUserID(f.directUserA.Id)
+	require.NoError(t, err)
+	assert.Equal(t, "", clearedAgent.LogoURL)
+	assert.Equal(t, "Clear Brand", clearedAgent.BrandName, "omitted brand_name falls back to desired_brand_name")
+	assert.True(t, clearedAgent.AllowsSelfOnlineTopUp(), "allow_self_online_topup defaults to true")
+	assert.Equal(t, 1, clearedAgent.AllowCreateSubAgent)
+	assert.Equal(t, 25, clearedAgent.MaxSubAgents)
+
+	// 9. AdminUpdateAgent / AgentUpdateSiteConfig / AgentCreateSubAgent / AgentUpdateSubAgent conflict & unchanged-value rules:
+	// Updating unrelated field (remark) or same name/brand (different case) does NOT self-conflict.
+	sameUpdateRec := performAppJSON(newAgentApplicationTestEngine(f.rootUser), http.MethodPut, fmt.Sprintf("/api/admin/agents/%d", clearedAgent.ID), "new.28.al", map[string]any{
+		"name":       "clear logo studio",
+		"brand_name": "CLEAR BRAND",
+		"remark":     "Updated note",
+	})
+	require.Equal(t, http.StatusOK, sameUpdateRec.Code, sameUpdateRec.Body.String())
+
+	// Changing name to another agent's name fails with 409 field: "name".
+	dupUpdateRec := performAppJSON(newAgentApplicationTestEngine(f.rootUser), http.MethodPut, fmt.Sprintf("/api/admin/agents/%d", clearedAgent.ID), "new.28.al", map[string]any{
+		"name": "Nebula Two",
+	})
+	require.Equal(t, http.StatusConflict, dupUpdateRec.Code)
+	assert.Contains(t, dupUpdateRec.Body.String(), `"field":"name"`)
+
+	// Changing brand_name via PUT /api/agent/site-config to another agent's brand fails with 409 field: "brand_name".
+	siteDupRec := performAppJSON(newAgentApplicationTestEngine(f.directUserA), http.MethodPut, "/api/agent/site-config", "new.28.al", map[string]any{
+		"brand_name": "Nebula Two Brand",
+	})
+	require.Equal(t, http.StatusConflict, siteDupRec.Code, siteDupRec.Body.String())
+	assert.Contains(t, siteDupRec.Body.String(), `"field":"brand_name"`)
+
+	// Sub-agent create rejects duplicate name/brand with 409.
+	subCreateDup := performAppJSON(newAgentApplicationTestEngine(f.directUserA), http.MethodPost, "/api/agent/sub-agents", "new.28.al", map[string]any{
+		"username":         "sub_dup_1",
+		"password":         "StrongPass123!",
+		"name":             "Nebula Two",
+		"subdomain_prefix": "subdup1",
+	})
+	require.Equal(t, http.StatusConflict, subCreateDup.Code, subCreateDup.Body.String())
+	assert.Contains(t, subCreateDup.Body.String(), `"field":"name"`)
+
+	// Sub-agent create with valid unique values succeeds, then sub-agent update rejects duplicate brand.
+	subCreateOK := performAppJSON(newAgentApplicationTestEngine(f.directUserA), http.MethodPost, "/api/agent/sub-agents", "new.28.al", map[string]any{
+		"username":         "sub_ok_1",
+		"password":         "StrongPass123!",
+		"name":             "Sub OK One",
+		"brand_name":       "Sub OK Brand",
+		"subdomain_prefix": "subok1",
+	})
+	require.Equal(t, http.StatusOK, subCreateOK.Code, subCreateOK.Body.String())
+	subAgent, err := model.GetAgentByPrefix("subok1")
+	require.NoError(t, err)
+
+	subUpdateDupBrand := performAppJSON(newAgentApplicationTestEngine(f.directUserA), http.MethodPut, fmt.Sprintf("/api/agent/sub-agents/%d", subAgent.ID), "new.28.al", map[string]any{
+		"brand_name": "Nebula Two Brand",
+	})
+	require.Equal(t, http.StatusConflict, subUpdateDupBrand.Code, subUpdateDupBrand.Body.String())
+	assert.Contains(t, subUpdateDupBrand.Body.String(), `"field":"brand_name"`)
+}
+
+func TestAgentApplicationReviewHardeningAndConcurrency(t *testing.T) {
+	f := setupAgentApplicationFixture(t)
+
+	// P1-1(a): Clearing brand_name to "" when fallback name collides with another agent's brand_name -> 409!
+	agentAlpha, _, err := model.CreateAgentTx(model.CreateAgentParams{
+		Username:              "alpha_owner",
+		Password:              "StrongPass123!",
+		Email:                 "alpha@28.al",
+		Name:                  "Alpha Core",
+		BrandName:             "Alpha Unique Brand",
+		SubdomainPrefix:       "alphacore",
+		DefaultWholesaleRatio: decimal.RequireFromString("0.9"),
+		OperatorUserID:        f.rootUser.Id,
+		OperatorRole:          "root",
+	})
+	require.NoError(t, err)
+	agentOther, _, err := model.CreateAgentTx(model.CreateAgentParams{
+		Username:              "other_owner",
+		Password:              "StrongPass123!",
+		Email:                 "other@28.al",
+		Name:                  "Other Studio",
+		BrandName:             "Alpha Core", // matches agentAlpha.Name!
+		SubdomainPrefix:       "otherstudio",
+		DefaultWholesaleRatio: decimal.RequireFromString("0.9"),
+		OperatorUserID:        f.rootUser.Id,
+		OperatorRole:          "root",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, agentOther)
+
+	clearBrandRec := performAppJSON(newAgentApplicationTestEngine(f.rootUser), http.MethodPut, fmt.Sprintf("/api/admin/agents/%d", agentAlpha.ID), "new.28.al", map[string]any{
+		"brand_name": "",
+	})
+	require.Equal(t, http.StatusConflict, clearBrandRec.Code, clearBrandRec.Body.String())
+	assert.Contains(t, clearBrandRec.Body.String(), `"field":"brand_name"`)
+
+	// P1-1(b): Agent with brand_name == "" renaming name to collide with another agent's brand_name -> 409!
+	require.NoError(t, f.db.Model(&model.Agent{}).Where("id = ?", f.agentA.ID).Update("brand_name", "").Error)
+	renameToBrandRec := performAppJSON(newAgentApplicationTestEngine(f.rootUser), http.MethodPut, fmt.Sprintf("/api/admin/agents/%d", f.agentA.ID), "new.28.al", map[string]any{
+		"name": "Alpha Unique Brand",
+	})
+	require.Equal(t, http.StatusConflict, renameToBrandRec.Code, renameToBrandRec.Body.String())
+	assert.Contains(t, renameToBrandRec.Body.String(), `"field":"brand_name"`)
+
+	// P1-1(c): Agent A (name="Existing Agent", brand_name="") vs applicant (desired_name="Beta", desired_brand_name="Existing Agent") -> 409!
+	crossBrandAppRec := performAppJSON(newAgentApplicationTestEngine(f.directUserA), http.MethodPost, "/api/agent/application", "new.28.al", map[string]any{
+		"desired_name":       "Beta Unique",
+		"desired_brand_name": "Existing Agent",
+		"desired_prefix":     "betaunique",
+		"contact_info":       "tg:@beta",
+	})
+	require.Equal(t, http.StatusConflict, crossBrandAppRec.Code, crossBrandAppRec.Body.String())
+	assert.Contains(t, crossBrandAppRec.Body.String(), `"field":"desired_brand_name"`)
+
+	// P2-2: Eligibility thresholds gate check-availability with 403.
+	prevCfg := agent_setting.GetConfig()
+	agent_setting.SetConfig(agent_setting.Config{
+		Enabled:          true,
+		RootDomain:       "28.al",
+		PrimaryDomain:    "new.28.al",
+		SelfApplyEnabled: true,
+		ApplyMinQuota:    500_000,
+	})
+	threshRec := performAppJSON(newAgentApplicationTestEngine(f.directUserA), http.MethodGet, "/api/agent/application/check-availability?prefix=freeprobe", "new.28.al", nil)
+	assert.Equal(t, http.StatusForbidden, threshRec.Code)
+	agent_setting.SetConfig(prevCfg)
+
+	// P2-4: Distinct error message for oversized agent name vs brand name & CreateChildAgentTx rune check.
+	long65 := string(bytes.Repeat([]byte("a"), 65))
+	longNameRec := performAppJSON(newAgentApplicationTestEngine(f.directUserA), http.MethodPost, "/api/agent/application", "new.28.al", map[string]any{
+		"desired_name":   long65,
+		"desired_prefix": "longnameok",
+		"contact_info":   "tg:@long",
+	})
+	assert.Equal(t, http.StatusBadRequest, longNameRec.Code)
+	assert.Contains(t, longNameRec.Body.String(), "Agent name exceeds the maximum allowed length")
+
+	_, _, _, childErr := model.CreateChildAgentTx(model.CreateChildAgentParams{
+		ParentAgentID:   agentAlpha.ID,
+		Username:        "child_long_name",
+		Password:        "StrongPass123!",
+		Name:            long65,
+		SubdomainPrefix: "childlong",
+	})
+	require.Error(t, childErr)
+	assert.Contains(t, childErr.Error(), "Agent name exceeds the maximum allowed length")
+
+	// P2-5: Omitted logo_url on approve still re-validates inherited desired_logo_url via ValidateAgentHTTPSURL!
+	appBadLogo, err := model.SubmitAgentApplicationTx(model.SubmitAgentApplicationParams{
+		UserID:        f.directUserA.Id,
+		DesiredName:   "Inherited Logo Test",
+		DesiredPrefix: "inheritedlogo",
+		ContactInfo:   "tg:@logo",
+	})
+	require.NoError(t, err)
+	require.NoError(t, f.db.Model(&model.AgentApplication{}).Where("id = ?", appBadLogo.ID).Update("desired_logo_url", "https://127.0.0.1/ssrf.png").Error)
+	approveBadLogoRec := performAppJSON(newAgentApplicationTestEngine(f.rootUser), http.MethodPost, fmt.Sprintf("/api/admin/agent-applications/%d/approve", appBadLogo.ID), "new.28.al", map[string]any{
+		"name":             "Inherited Logo Test",
+		"subdomain_prefix": "inheritedlogo",
+	})
+	assert.Equal(t, http.StatusBadRequest, approveBadLogoRec.Code, approveBadLogoRec.Body.String())
+
+	// P1-2: Multi-user concurrent SubmitAgentApplicationTx race on SQLite -> strictly 1 succeeds, 7 conflict!
+	pwHash, err := common.HashAccountPassword("StrongPass123!")
+	require.NoError(t, err)
+	const racers = 8
+	racerUsers := make([]*model.User, racers)
+	for i := range racers {
+		u := &model.User{
+			Username:    fmt.Sprintf("racer_app_%d", i),
+			Password:    pwHash,
+			Email:       fmt.Sprintf("racer_app_%d@example.com", i),
+			DisplayName: fmt.Sprintf("racer_%d", i),
+			Role:        common.RoleCommonUser,
+			Status:      common.UserStatusEnabled,
+			Quota:       100_000,
+			Group:       "default",
+			AffCode:     common.GetRandomString(6),
+			AuthVersion: 1,
+		}
+		require.NoError(t, f.db.Create(u).Error)
+		racerUsers[i] = u
+	}
+
+	var submitOK atomic.Int32
+	var submitConflict atomic.Int32
+	var submitOtherErr atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range racers {
+		uid := racerUsers[i].Id
+		wg.Go(func() {
+			<-start
+			_, submitErr := model.SubmitAgentApplicationTx(model.SubmitAgentApplicationParams{
+				UserID:           uid,
+				DesiredName:      "Race Winner Studio",
+				DesiredBrandName: "Race Winner Brand",
+				DesiredPrefix:    "racewinner",
+				ContactInfo:      "tg:@racer",
+			})
+			switch submitErr {
+			case nil:
+				submitOK.Add(1)
+			case model.ErrAgentPrefixPendingConflict, model.ErrAgentNamePendingConflict, model.ErrAgentBrandNamePendingConflict:
+				submitConflict.Add(1)
+			default:
+				submitOtherErr.Add(1)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	assert.Equal(t, int32(1), submitOK.Load(), "strictly 1 concurrent multi-user application should succeed")
+	assert.Equal(t, int32(racers-1), submitConflict.Load(), "all other racers must receive conflict error")
+	assert.Equal(t, int32(0), submitOtherErr.Load(), "zero unexpected/deadlock errors allowed")
+
+	// P1-2: Concurrent CreateAgentTx with distinct prefixes/usernames but identical name -> strictly 1 succeeds!
+	var createOK atomic.Int32
+	var createConflict atomic.Int32
+	var createOtherErr atomic.Int32
+	start2 := make(chan struct{})
+	for i := range racers {
+		idx := i
+		wg.Go(func() {
+			<-start2
+			_, _, createErr := model.CreateAgentTx(model.CreateAgentParams{
+				Username:              fmt.Sprintf("race_agent_%d", idx),
+				Password:              "StrongPass123!",
+				Email:                 fmt.Sprintf("race_agent_%d@28.al", idx),
+				Name:                  "Concurrent Agent Name",
+				BrandName:             fmt.Sprintf("Unique Brand %d", idx),
+				SubdomainPrefix:       fmt.Sprintf("raceag%d", idx),
+				DefaultWholesaleRatio: decimal.RequireFromString("0.9"),
+				OperatorUserID:        f.rootUser.Id,
+				OperatorRole:          "root",
+			})
+			switch createErr {
+			case nil:
+				createOK.Add(1)
+			case model.ErrAgentNameTaken, model.ErrAgentBrandNameTaken:
+				createConflict.Add(1)
+			default:
+				createOtherErr.Add(1)
+			}
+		})
+	}
+	close(start2)
+	wg.Wait()
+	assert.Equal(t, int32(1), createOK.Load(), "strictly 1 concurrent CreateAgentTx with same name should succeed")
+	assert.Equal(t, int32(racers-1), createConflict.Load())
+	assert.Equal(t, int32(0), createOtherErr.Load())
 }

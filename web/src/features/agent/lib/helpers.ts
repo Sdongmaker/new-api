@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import DOMPurify from 'dompurify'
 
 import {
+  getServerErrorMessage,
   getServerErrorSources,
   getServerErrorStatus,
 } from '@/lib/server-error-message'
@@ -183,6 +184,7 @@ export function isSafeHttpsUrl(raw?: string | null): boolean {
   if (!trimmed) return false
   try {
     const parsed = new URL(trimmed)
+    if (parsed.username || parsed.password) return false
     return parsed.protocol === 'https:' && parsed.hostname.length > 0
   } catch {
     return false
@@ -259,6 +261,38 @@ export function isAgentSiteUnavailableError(error: unknown): boolean {
   return getServerErrorSources(error).some(
     (source) => source.code === 'AGENT_SITE_UNAVAILABLE'
   )
+}
+
+export interface AgentServerConflictInfo {
+  field?: string
+  code?: string
+  message: string
+}
+
+export function extractAgentServerConflict(
+  error: unknown,
+  fallbackMessage?: string
+): AgentServerConflictInfo | null {
+  const sources = getServerErrorSources(error)
+  let field: string | undefined
+  let code: string | undefined
+  for (const source of sources) {
+    if (!field && typeof source.field === 'string' && source.field.trim()) {
+      field = source.field.trim()
+    }
+    if (!code && typeof source.code === 'string' && source.code.trim()) {
+      code = source.code.trim()
+    }
+    if (field && code) break
+  }
+  if (!field && getServerErrorStatus(error) !== 409) {
+    return null
+  }
+  return {
+    field,
+    code,
+    message: getServerErrorMessage(error, fallbackMessage),
+  }
 }
 
 /**

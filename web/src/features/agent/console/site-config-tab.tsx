@@ -85,7 +85,11 @@ import { AgentPortalPreviewCard } from '../components/agent-portal-preview-card'
 import { AgentSafeFooter } from '../components/agent-safe-footer'
 import { AgentSafeMarkdown } from '../components/agent-safe-markdown'
 import { AGENT_QUERY_KEYS } from '../constants'
-import { formatTemplateDisplayName, parseQuotaFromInput } from '../lib/helpers'
+import {
+  extractAgentServerConflict,
+  formatTemplateDisplayName,
+  parseQuotaFromInput,
+} from '../lib/helpers'
 import {
   AGENT_PORTAL_OPTIONAL_SIDEBAR_MODULES,
   getContrastRatio,
@@ -155,6 +159,9 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
   const quotaPerUnit = currency.quotaPerUnit || 500000
 
   const [draft, setDraft] = useState<SiteConfigFormDraft>({})
+  const [brandConflictError, setBrandConflictError] = useState<string | null>(
+    null
+  )
   const [resetDialogOpen, setResetDialogOpen] = useState(false)
   const [advancedBrandOpen, setAdvancedBrandOpen] = useState(false)
   const [advancedNavOpen, setAdvancedNavOpen] = useState(false)
@@ -342,6 +349,7 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
     meta: { errorToast: false },
     onSuccess: () => {
       setDraft({})
+      setBrandConflictError(null)
       const siteUrl = configQuery.data?.subdomain_url
       toast.success(
         t('Domain and portal branding settings saved'),
@@ -363,6 +371,10 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
       void queryClient.invalidateQueries({ queryKey: ['about-content'] })
     },
     onError: (err) => {
+      const conflict = extractAgentServerConflict(err)
+      if (conflict?.field === 'brand_name') {
+        setBrandConflictError(conflict.message)
+      }
       handleServerError(err, t('Failed to save site configuration'))
     },
   })
@@ -551,15 +563,22 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
                   <Input
                     id='site-brand-name'
                     disabled={props.readOnly}
+                    aria-invalid={Boolean(brandConflictError)}
                     value={brandName}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      setBrandConflictError(null)
                       setDraft((prev) => ({
                         ...prev,
                         brandName: e.target.value,
                       }))
-                    }
+                    }}
                     placeholder={t('Shown as site title on your subdomain')}
                   />
+                  {brandConflictError && (
+                    <p className='text-destructive text-xs'>
+                      {brandConflictError}
+                    </p>
+                  )}
                 </div>
 
                 <div className='space-y-1.5'>

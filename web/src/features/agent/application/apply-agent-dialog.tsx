@@ -16,7 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { AlertCircle, CheckCircle2, Loader2 } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -26,14 +27,25 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
+import { useDebounce } from '@/hooks/use-debounce'
 import { getServerErrorMessage } from '@/lib/server-error-message'
 
-import { submitAgentApplication } from '../api'
+import {
+  checkAgentApplicationAvailability,
+  submitAgentApplication,
+} from '../api'
 import { AGENT_QUERY_KEYS } from '../constants'
 import {
+  extractAgentServerConflict,
+  isSafeHttpsUrl,
   normalizeSubdomainPrefixInput,
+  validateHttpsLogoUrl,
   validateSubdomainPrefix,
 } from '../lib/helpers'
+import type {
+  FieldAvailabilityResult,
+  SubmitAgentApplicationPayload,
+} from '../types'
 
 interface ApplyAgentDialogProps {
   open: boolean
@@ -44,7 +56,9 @@ interface ApplyAgentDialogProps {
 
 interface FieldErrors {
   desiredName?: string
+  desiredBrandName?: string
   desiredPrefix?: string
+  desiredLogoUrl?: string
   contactInfo?: string
   applyReason?: string
 }
@@ -59,25 +73,141 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
   const queryClient = useQueryClient()
 
   const [desiredName, setDesiredName] = useState('')
+  const [desiredBrandName, setDesiredBrandName] = useState('')
   const [desiredPrefix, setDesiredPrefix] = useState('')
   const [prefixAutoStripped, setPrefixAutoStripped] = useState(false)
+  const [desiredLogoUrl, setDesiredLogoUrl] = useState('')
+  const [logoPreviewFailed, setLogoPreviewFailed] = useState(false)
   const [contactInfo, setContactInfo] = useState('')
   const [applyReason, setApplyReason] = useState('')
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({})
   const [serverError, setServerError] = useState<string | null>(null)
+  const [blurredTargets, setBlurredTargets] = useState<{
+    prefix: string
+    name: string
+    brandName: string
+  }>({
+    prefix: '',
+    name: '',
+    brandName: '',
+  })
 
   const prefixCheck = validateSubdomainPrefix(
     desiredPrefix,
     props.reservedPrefixes
   )
 
+  const trimmedName = desiredName.trim()
+  const trimmedBrand = desiredBrandName.trim()
+  const validPrefix = prefixCheck.valid ? prefixCheck.normalized : ''
+  const validName =
+    trimmedName.length > 0 && trimmedName.length <= 64 ? trimmedName : ''
+  const validExplicitBrand =
+    trimmedBrand.length > 0 && trimmedBrand.length <= 64 ? trimmedBrand : ''
+
+  const debouncedPrefix = useDebounce(validPrefix, 400)
+  const debouncedName = useDebounce(validName, 400)
+  const debouncedExplicitBrand = useDebounce(validExplicitBrand, 400)
+
+  const prefixQueryValue =
+    validPrefix &&
+    (blurredTargets.prefix === validPrefix || debouncedPrefix === validPrefix)
+      ? validPrefix
+      : ''
+  const nameQueryValue =
+    validName &&
+    (blurredTargets.name === validName || debouncedName === validName)
+      ? validName
+      : ''
+  const explicitBrandQueryValue =
+    validExplicitBrand &&
+    (blurredTargets.brandName === validExplicitBrand ||
+      debouncedExplicitBrand === validExplicitBrand)
+      ? validExplicitBrand
+      : ''
+
+  const prefixAvailabilityQuery = useQuery({
+    queryKey: [
+      'agent',
+      'application',
+      'availability',
+      'prefix',
+      prefixQueryValue.toLowerCase(),
+    ],
+    queryFn: ({ signal }) =>
+      checkAgentApplicationAvailability({ prefix: prefixQueryValue }, signal),
+    enabled: Boolean(prefixQueryValue),
+    staleTime: 10_000,
+    retry: false,
+    meta: { errorToast: false },
+  })
+
+  // Check Agent Name and fallback effective brand_name together in a single HTTP request.
+  const nameAvailabilityQuery = useQuery({
+    queryKey: [
+      'agent',
+      'application',
+      'availability',
+      'name',
+      nameQueryValue.toLowerCase(),
+    ],
+    queryFn: ({ signal }) =>
+      checkAgentApplicationAvailability(
+        { name: nameQueryValue, brand_name: nameQueryValue },
+        signal
+      ),
+    enabled: Boolean(nameQueryValue),
+    staleTime: 10_000,
+    retry: false,
+    meta: { errorToast: false },
+  })
+
+  // Only fire a separate brand_name request when the user enters an explicit brand name.
+  const brandAvailabilityQuery = useQuery({
+    queryKey: [
+      'agent',
+      'application',
+      'availability',
+      'brand_name',
+      explicitBrandQueryValue.toLowerCase(),
+    ],
+    queryFn: ({ signal }) =>
+      checkAgentApplicationAvailability(
+        { brand_name: explicitBrandQueryValue },
+        signal
+      ),
+    enabled: Boolean(explicitBrandQueryValue),
+    staleTime: 10_000,
+    retry: false,
+    meta: { errorToast: false },
+  })
+
+  const prefixAvailability = prefixQueryValue
+    ? prefixAvailabilityQuery.data?.prefix
+    : undefined
+  const nameAvailability = nameQueryValue
+    ? nameAvailabilityQuery.data?.name
+    : undefined
+  let brandAvailability: FieldAvailabilityResult | undefined
+  if (trimmedBrand) {
+    brandAvailability = explicitBrandQueryValue
+      ? brandAvailabilityQuery.data?.brand_name
+      : undefined
+  } else if (nameQueryValue) {
+    brandAvailability = nameAvailabilityQuery.data?.brand_name
+  }
+
+  const checkingPrefix =
+    Boolean(prefixQueryValue) && prefixAvailabilityQuery.isFetching
+  const checkingName =
+    Boolean(nameQueryValue) && nameAvailabilityQuery.isFetching
+  const checkingBrand = trimmedBrand
+    ? Boolean(explicitBrandQueryValue) && brandAvailabilityQuery.isFetching
+    : checkingName
+
   const submitMutation = useMutation({
-    mutationFn: (payload: {
-      desired_name: string
-      desired_prefix: string
-      contact_info: string
-      apply_reason: string
-    }) => submitAgentApplication(payload),
+    mutationFn: (payload: SubmitAgentApplicationPayload) =>
+      submitAgentApplication(payload),
     meta: { errorToast: false },
     onSuccess: () => {
       toast.success(t('Agent application submitted successfully'))
@@ -90,11 +220,63 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
       props.onOpenChange(false)
     },
     onError: (err) => {
-      setServerError(
-        getServerErrorMessage(err, t('Failed to submit agent application'))
+      const msg = getServerErrorMessage(
+        err,
+        t('Failed to submit agent application')
       )
+      setServerError(msg)
+      const conflict = extractAgentServerConflict(err, msg)
+      if (conflict) {
+        void queryClient.invalidateQueries({
+          queryKey: ['agent', 'application', 'availability'],
+        })
+      }
+      if (conflict?.field) {
+        if (
+          conflict.field === 'desired_prefix' ||
+          conflict.field === 'subdomain_prefix'
+        ) {
+          setFieldErrors((prev) => ({
+            ...prev,
+            desiredPrefix: conflict.message,
+          }))
+        } else if (
+          conflict.field === 'desired_name' ||
+          conflict.field === 'name'
+        ) {
+          setFieldErrors((prev) => ({ ...prev, desiredName: conflict.message }))
+        } else if (
+          conflict.field === 'desired_brand_name' ||
+          conflict.field === 'brand_name'
+        ) {
+          setFieldErrors((prev) => ({
+            ...prev,
+            desiredBrandName: conflict.message,
+          }))
+        }
+      }
     },
   })
+
+  const handleNameChange = (val: string) => {
+    setDesiredName(val)
+    setServerError(null)
+    setFieldErrors((prev) => ({
+      ...prev,
+      desiredName: undefined,
+      desiredBrandName: !desiredBrandName.trim()
+        ? undefined
+        : prev.desiredBrandName,
+    }))
+  }
+
+  const handleBrandNameChange = (val: string) => {
+    setDesiredBrandName(val)
+    setServerError(null)
+    setFieldErrors((prev) =>
+      prev.desiredBrandName ? { ...prev, desiredBrandName: undefined } : prev
+    )
+  }
 
   const handlePrefixChange = (raw: string) => {
     const normalized = normalizeSubdomainPrefixInput(raw, props.rootDomain)
@@ -106,6 +288,34 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
     setServerError(null)
   }
 
+  const handleLogoUrlChange = (raw: string) => {
+    setDesiredLogoUrl(raw)
+    setLogoPreviewFailed(false)
+    setFieldErrors((prev) =>
+      prev.desiredLogoUrl ? { ...prev, desiredLogoUrl: undefined } : prev
+    )
+    setServerError(null)
+  }
+
+  const getAvailabilityMessage = (
+    res: FieldAvailabilityResult | undefined,
+    fallback: string
+  ) => {
+    if (!res) return ''
+    return t(res.message || fallback)
+  }
+
+  const nameConflict = nameAvailability?.available === false
+  const brandConflict = brandAvailability?.available === false
+  const prefixConflict = prefixAvailability?.available === false
+  const prefixInvalid = Boolean(desiredPrefix.trim() && !prefixCheck.valid)
+  const logoTrimmed = desiredLogoUrl.trim()
+  const logoInvalid =
+    logoTrimmed.length > 0 &&
+    (logoTrimmed.length > 512 || !validateHttpsLogoUrl(logoTrimmed))
+  const hasAvailabilityConflict =
+    nameConflict || brandConflict || prefixConflict
+
   const handleSubmit = () => {
     setServerError(null)
     const nextErrors: FieldErrors = {}
@@ -113,13 +323,43 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
     if (!cleanName) {
       nextErrors.desiredName = t('Desired agent name is required')
     } else if (cleanName.length > 64) {
-      nextErrors.desiredName = t('Brand name exceeds the maximum allowed length')
+      nextErrors.desiredName = t('Agent name exceeds the maximum allowed length')
+    } else if (nameConflict) {
+      nextErrors.desiredName = getAvailabilityMessage(
+        nameAvailability,
+        'Agent name is already in use'
+      )
+    }
+
+    const cleanBrand = desiredBrandName.trim()
+    if (cleanBrand.length > 64) {
+      nextErrors.desiredBrandName = t(
+        'Brand name exceeds the maximum allowed length'
+      )
+    } else if (brandConflict) {
+      nextErrors.desiredBrandName = getAvailabilityMessage(
+        brandAvailability,
+        'Brand name is already in use'
+      )
     }
 
     if (!prefixCheck.valid) {
       nextErrors.desiredPrefix = t(
         prefixCheck.errorKey ?? 'Invalid subdomain prefix'
       )
+    } else if (prefixConflict) {
+      nextErrors.desiredPrefix = getAvailabilityMessage(
+        prefixAvailability,
+        'Subdomain prefix is already in use'
+      )
+    }
+
+    if (logoTrimmed.length > 512) {
+      nextErrors.desiredLogoUrl = t(
+        'Logo URL exceeds the maximum allowed length'
+      )
+    } else if (logoTrimmed && !validateHttpsLogoUrl(logoTrimmed)) {
+      nextErrors.desiredLogoUrl = t('Logo URL must be a valid HTTPS URL')
     }
 
     const cleanContact = contactInfo.trim()
@@ -146,17 +386,52 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
     setFieldErrors({})
     submitMutation.mutate({
       desired_name: cleanName,
+      desired_brand_name: cleanBrand || undefined,
       desired_prefix: prefixCheck.normalized,
+      desired_logo_url: logoTrimmed || undefined,
       contact_info: cleanContact,
       apply_reason: cleanReason,
     })
   }
 
-  const prefixErrorText =
-    fieldErrors.desiredPrefix ??
-    (desiredPrefix.trim() && !prefixCheck.valid
-      ? t(prefixCheck.errorKey ?? 'Invalid subdomain prefix')
-      : undefined)
+  let nameErrorText = fieldErrors.desiredName
+  if (!nameErrorText && nameConflict) {
+    nameErrorText = getAvailabilityMessage(
+      nameAvailability,
+      'Agent name is already in use'
+    )
+  }
+
+  let brandErrorText = fieldErrors.desiredBrandName
+  if (!brandErrorText && brandConflict) {
+    brandErrorText = getAvailabilityMessage(
+      brandAvailability,
+      'Brand name is already in use'
+    )
+  }
+
+  let prefixErrorText = fieldErrors.desiredPrefix
+  if (!prefixErrorText && desiredPrefix.trim() && !prefixCheck.valid) {
+    prefixErrorText = t(prefixCheck.errorKey ?? 'Invalid subdomain prefix')
+  } else if (!prefixErrorText && prefixConflict) {
+    prefixErrorText = getAvailabilityMessage(
+      prefixAvailability,
+      'Subdomain prefix is already in use'
+    )
+  }
+
+  let logoErrorText = fieldErrors.desiredLogoUrl
+  if (!logoErrorText && logoInvalid) {
+    logoErrorText =
+      logoTrimmed.length > 512
+        ? t('Logo URL exceeds the maximum allowed length')
+        : t('Logo URL must be a valid HTTPS URL')
+  }
+
+  const showLogoPreview =
+    logoTrimmed.length > 0 &&
+    logoTrimmed.length <= 512 &&
+    isSafeHttpsUrl(logoTrimmed)
 
   return (
     <Dialog
@@ -164,7 +439,7 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
       onOpenChange={props.onOpenChange}
       title={t('Apply to Become an Agent')}
       description={t(
-        'Submit your desired brand name, subdomain prefix, and contact details. Final prefix and wholesale terms are confirmed upon administrator approval.'
+        'Submit your desired agent name, white-label brand, subdomain prefix, and contact details. Final prefix and wholesale terms are confirmed upon administrator approval.'
       )}
       contentClassName='sm:max-w-lg'
       bodyClassName='space-y-4'
@@ -181,7 +456,12 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
           <Button
             type='button'
             onClick={handleSubmit}
-            disabled={submitMutation.isPending}
+            disabled={
+              submitMutation.isPending ||
+              hasAvailabilityConflict ||
+              prefixInvalid ||
+              logoInvalid
+            }
           >
             {submitMutation.isPending
               ? t('Submitting...')
@@ -200,29 +480,95 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
       )}
 
       <div className='space-y-1.5'>
-        <Label htmlFor='apply-agent-name'>{t('Desired Brand Name')}</Label>
+        <Label htmlFor='apply-agent-name'>{t('Agent Name')}</Label>
         <Input
           id='apply-agent-name'
           maxLength={64}
           disabled={submitMutation.isPending}
-          aria-invalid={Boolean(fieldErrors.desiredName)}
+          aria-invalid={Boolean(nameErrorText)}
           value={desiredName}
-          onChange={(e) => {
-            setDesiredName(e.target.value)
-            setFieldErrors((prev) =>
-              prev.desiredName ? { ...prev, desiredName: undefined } : prev
-            )
-            setServerError(null)
+          onChange={(e) => handleNameChange(e.target.value)}
+          onBlur={() => {
+            if (!validName) return
+            setBlurredTargets((prev) => ({
+              ...prev,
+              name: validName,
+            }))
           }}
           placeholder={t('e.g. Studio AI')}
         />
-        {fieldErrors.desiredName && (
-          <p className='text-destructive text-xs'>{fieldErrors.desiredName}</p>
+        {checkingName && (
+          <p className='text-muted-foreground flex items-center gap-1 text-xs'>
+            <Loader2 className='size-3 animate-spin' aria-hidden='true' />
+            {t('Checking availability...')}
+          </p>
+        )}
+        {!checkingName && nameErrorText && (
+          <p className='text-destructive flex items-center gap-1 text-xs'>
+            <AlertCircle className='size-3 shrink-0' aria-hidden='true' />
+            {nameErrorText}
+          </p>
+        )}
+        {!checkingName && !nameErrorText && nameAvailability?.available && (
+          <p className='text-success flex items-center gap-1 text-xs'>
+            <CheckCircle2 className='size-3 shrink-0' aria-hidden='true' />
+            {t('Available')}
+          </p>
         )}
       </div>
 
       <div className='space-y-1.5'>
-        <Label htmlFor='apply-agent-prefix'>{t('Desired Subdomain Prefix')}</Label>
+        <Label htmlFor='apply-agent-brand-name'>
+          {t('White-Label Brand Name (Optional)')}
+        </Label>
+        <Input
+          id='apply-agent-brand-name'
+          maxLength={64}
+          disabled={submitMutation.isPending}
+          aria-invalid={Boolean(brandErrorText)}
+          value={desiredBrandName}
+          onChange={(e) => handleBrandNameChange(e.target.value)}
+          onBlur={() => {
+            if (!validExplicitBrand) return
+            setBlurredTargets((prev) => ({
+              ...prev,
+              brandName: validExplicitBrand,
+            }))
+          }}
+          placeholder={t('Leave blank to match Agent Name')}
+        />
+        {checkingBrand && (
+          <p className='text-muted-foreground flex items-center gap-1 text-xs'>
+            <Loader2 className='size-3 animate-spin' aria-hidden='true' />
+            {t('Checking availability...')}
+          </p>
+        )}
+        {!checkingBrand && brandErrorText && (
+          <p className='text-destructive flex items-center gap-1 text-xs'>
+            <AlertCircle className='size-3 shrink-0' aria-hidden='true' />
+            {brandErrorText}
+            {!trimmedBrand && (
+              <span className='ml-1'>
+                ({t('Enter a distinct brand name to resolve this conflict.')})
+              </span>
+            )}
+          </p>
+        )}
+        {!checkingBrand &&
+          !brandErrorText &&
+          trimmedBrand.length > 0 &&
+          brandAvailability?.available && (
+            <p className='text-success flex items-center gap-1 text-xs'>
+              <CheckCircle2 className='size-3 shrink-0' aria-hidden='true' />
+              {t('Available')}
+            </p>
+          )}
+      </div>
+
+      <div className='space-y-1.5'>
+        <Label htmlFor='apply-agent-prefix'>
+          {t('Desired Subdomain Prefix')}
+        </Label>
         <div className='flex items-center gap-2'>
           <Input
             id='apply-agent-prefix'
@@ -231,6 +577,10 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
             aria-invalid={Boolean(prefixErrorText)}
             value={desiredPrefix}
             onChange={(e) => handlePrefixChange(e.target.value)}
+            onBlur={() => {
+              if (!validPrefix) return
+              setBlurredTargets((prev) => ({ ...prev, prefix: validPrefix }))
+            }}
             placeholder='studio'
           />
           {props.rootDomain && (
@@ -244,9 +594,26 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
             {t('Automatically extracted the subdomain prefix from your input.')}
           </p>
         )}
-        {prefixErrorText && (
-          <p className='text-destructive text-xs'>{prefixErrorText}</p>
+        {checkingPrefix && (
+          <p className='text-muted-foreground flex items-center gap-1 text-xs'>
+            <Loader2 className='size-3 animate-spin' aria-hidden='true' />
+            {t('Checking availability...')}
+          </p>
         )}
+        {!checkingPrefix && prefixErrorText && (
+          <p className='text-destructive flex items-center gap-1 text-xs'>
+            <AlertCircle className='size-3 shrink-0' aria-hidden='true' />
+            {prefixErrorText}
+          </p>
+        )}
+        {!checkingPrefix &&
+          !prefixErrorText &&
+          prefixAvailability?.available && (
+            <p className='text-success flex items-center gap-1 text-xs'>
+              <CheckCircle2 className='size-3 shrink-0' aria-hidden='true' />
+              {t('Available')}
+            </p>
+          )}
         <p className='text-muted-foreground text-xs'>
           {t('Preview URL')}:{' '}
           <code className='font-mono'>
@@ -254,8 +621,45 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
             {props.rootDomain ? `.${props.rootDomain}` : ''}
           </code>
           {' · '}
-          {t('Prefix is locked only when your application is approved.')}
+          {t('Reserved during pending review and locked upon approval.')}
         </p>
+      </div>
+
+      <div className='space-y-1.5'>
+        <Label htmlFor='apply-agent-logo-url'>
+          {t('Logo URL (HTTPS, Optional)')}
+        </Label>
+        <Input
+          id='apply-agent-logo-url'
+          maxLength={512}
+          disabled={submitMutation.isPending}
+          aria-invalid={Boolean(logoErrorText)}
+          value={desiredLogoUrl}
+          onChange={(e) => handleLogoUrlChange(e.target.value)}
+          placeholder='https://example.com/logo.png'
+        />
+        {logoErrorText && (
+          <p className='text-destructive text-xs'>{logoErrorText}</p>
+        )}
+        {showLogoPreview && !logoPreviewFailed && (
+          <div className='bg-muted/30 flex items-center gap-2.5 rounded-md border px-2.5 py-1.5'>
+            <img
+              src={logoTrimmed}
+              alt={t('Logo preview')}
+              referrerPolicy='no-referrer'
+              className='h-8 w-8 shrink-0 rounded object-contain'
+              onError={() => setLogoPreviewFailed(true)}
+            />
+            <span className='text-muted-foreground truncate text-xs'>
+              {t('Logo preview')}
+            </span>
+          </div>
+        )}
+        {showLogoPreview && logoPreviewFailed && (
+          <p className='text-muted-foreground text-xs'>
+            {t('Unable to preview logo image. Please check the URL.')}
+          </p>
+        )}
       </div>
 
       <div className='space-y-1.5'>
@@ -273,7 +677,9 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
             )
             setServerError(null)
           }}
-          placeholder={t('WeChat, Telegram, email, or phone for review follow-up')}
+          placeholder={t(
+            'Telegram @username, WeChat, email, or phone for review follow-up'
+          )}
         />
         {fieldErrors.contactInfo && (
           <p className='text-destructive text-xs'>{fieldErrors.contactInfo}</p>
