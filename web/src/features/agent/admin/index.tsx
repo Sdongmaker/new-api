@@ -16,12 +16,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ClipboardList,
   Edit3,
   Plus,
   RefreshCw,
+  RotateCcw,
   Scale,
   Search,
   ShieldBan,
@@ -30,7 +31,9 @@ import {
 } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
 
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { CopyButton } from '@/components/copy-button'
 import {
   StaticDataTable,
@@ -55,10 +58,15 @@ import { useDebounce } from '@/hooks/use-debounce'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatQuotaWithCurrency } from '@/lib/currency'
 import { formatNumber } from '@/lib/format'
+import { handleServerError } from '@/lib/handle-server-error'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
-import { listAdminAgentApplications, listAdminAgents } from '../api'
+import {
+  listAdminAgentApplications,
+  listAdminAgents,
+  updateAdminAgent,
+} from '../api'
 import { ServerPagination } from '../components/server-pagination'
 import {
   AGENT_APPLICATION_STATUS,
@@ -81,6 +89,7 @@ import { WholesaleRulesDrawer } from './wholesale-rules-drawer'
 export function AdminAgentsPage() {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const queryClient = useQueryClient()
   const userRole = useAuthStore((s) => s.auth.user?.role ?? ROLE.GUEST)
   const isRoot = userRole >= ROLE.SUPER_ADMIN
 
@@ -104,8 +113,24 @@ export function AdminAgentsPage() {
     useState<AdminAgentSummary | null>(null)
   const [reconcileAgent, setReconcileAgent] =
     useState<AdminAgentSummary | null>(null)
+  const [resetPortalAgent, setResetPortalAgent] =
+    useState<AdminAgentSummary | null>(null)
   const [auditOpen, setAuditOpen] = useState(false)
   const [reservedOpen, setReservedOpen] = useState(false)
+
+  const resetPortalMutation = useMutation({
+    mutationFn: (agentId: number) =>
+      updateAdminAgent(agentId, { reset_portal_config: true }),
+    meta: { errorToast: false },
+    onSuccess: () => {
+      toast.success(t('Agent portal appearance reset to default'))
+      setResetPortalAgent(null)
+      void queryClient.invalidateQueries({ queryKey: AGENT_QUERY_KEYS.all })
+    },
+    onError: (err) => {
+      handleServerError(err, t('Failed to reset portal appearance'))
+    },
+  })
 
   const queryParams = {
     p: page,
@@ -284,6 +309,21 @@ export function AdminAgentsPage() {
             >
               <Scale className='size-3.5' aria-hidden='true' />
               {t('Reconcile')}
+            </Button>
+            <Button
+              type='button'
+              size='sm'
+              variant='ghost'
+              disabled={!isRoot}
+              title={
+                isRoot
+                  ? t('Reset Portal Appearance')
+                  : t('Requires Root Administrator permission')
+              }
+              onClick={() => setResetPortalAgent(row)}
+            >
+              <RotateCcw className='size-3.5' aria-hidden='true' />
+              {t('Reset Portal')}
             </Button>
           </div>
         ),
@@ -496,6 +536,26 @@ export function AdminAgentsPage() {
       <ReservedPrefixesDialog
         open={reservedOpen}
         onOpenChange={setReservedOpen}
+      />
+
+      <ConfirmDialog
+        open={Boolean(resetPortalAgent)}
+        onOpenChange={(open) => {
+          if (!open) setResetPortalAgent(null)
+        }}
+        title={t('Force reset agent portal appearance?')}
+        desc={t(
+          'This will immediately reset portal theme, notices, home layout, and navigation preferences for "{{name}}" back to platform defaults. Audit logs will record this action.',
+          { name: resetPortalAgent?.name ?? '' }
+        )}
+        confirmText={t('Reset Portal')}
+        destructive
+        isLoading={resetPortalMutation.isPending}
+        handleConfirm={() => {
+          if (resetPortalAgent) {
+            resetPortalMutation.mutate(resetPortalAgent.id)
+          }
+        }}
       />
     </>
   )

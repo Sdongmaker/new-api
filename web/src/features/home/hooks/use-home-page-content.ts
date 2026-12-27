@@ -21,6 +21,7 @@ import { useEffect, useState } from 'react'
 
 import { isHttpUrl } from '@/lib/content-format'
 import { handleServerError } from '@/lib/handle-server-error'
+import { useSystemConfigStore } from '@/stores/system-config-store' // FORK-MOUNT: agent
 
 import { getHomePageContent } from '../api'
 import type { HomePageContentResult } from '../types'
@@ -34,9 +35,19 @@ const STORAGE_KEY = 'home_page_content'
 export function useHomePageContent(): HomePageContentResult {
   const [content, setContent] = useState<string>('')
   const [isLoaded, setIsLoaded] = useState(false)
+  // FORK-MOUNT: agent — bypass primary home_page_content localStorage cache on agent subdomains
+  const isAgentSubdomain = useSystemConfigStore((s) =>
+    Boolean(s.config.agentSite)
+  )
 
   useEffect(() => {
     let mounted = true
+
+    if (isAgentSubdomain) {
+      return () => {
+        mounted = false
+      }
+    }
 
     const loadContent = async () => {
       // Load from localStorage first for immediate display
@@ -74,7 +85,11 @@ export function useHomePageContent(): HomePageContentResult {
     return () => {
       mounted = false
     }
-  }, [])
+  }, [isAgentSubdomain])
+
+  if (isAgentSubdomain) {
+    return { content: '', isLoaded: true, isUrl: false }
+  }
 
   const isUrl = isHttpUrl(content)
 

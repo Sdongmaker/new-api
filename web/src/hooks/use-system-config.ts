@@ -20,6 +20,10 @@ import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useCallback } from 'react'
 
 import { isAgentSiteUnavailableError } from '@/features/agent/lib/helpers' // FORK-MOUNT: agent
+import {
+  resolvePortalDocumentTitle,
+  resolvePortalFavicon,
+} from '@/features/agent/lib/portal-theme' // FORK-MOUNT: agent
 import { DEFAULT_LOGO } from '@/lib/constants'
 import { applyFaviconToDom } from '@/lib/dom-utils'
 import { ensureStatus } from '@/lib/status-query'
@@ -95,6 +99,26 @@ export function useSystemConfig(options: UseSystemConfigOptions = {}) {
     if (autoLoad) loadConfig()
   }, [autoLoad, loadConfig])
 
+  // FORK-MOUNT: agent — keep document.title and custom favicon synced on config updates
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    const nextTitle = resolvePortalDocumentTitle(
+      config.systemName,
+      config.agentSite
+    )
+    if (nextTitle) {
+      document.title = nextTitle
+      const metaTitle = document.querySelector(
+        'meta[name="title"]'
+      ) as HTMLMetaElement | null
+      if (metaTitle) metaTitle.setAttribute('content', nextTitle)
+    }
+    const nextFavicon = resolvePortalFavicon(config.logo, config.agentSite)
+    if (nextFavicon) {
+      applyFaviconToDom(nextFavicon)
+    }
+  }, [config.agentSite, config.logo, config.systemName])
+
   // Preload logo image when URL changes
   useEffect(() => {
     const { logo } = config
@@ -107,7 +131,7 @@ export function useSystemConfig(options: UseSystemConfigOptions = {}) {
       logo,
       () => {
         setLoadedLogoUrl(logo)
-        applyFaviconToDom(logo)
+        applyFaviconToDom(resolvePortalFavicon(logo, config.agentSite))
       },
       () => {
         if (logo !== DEFAULT_LOGO) {
@@ -119,7 +143,7 @@ export function useSystemConfig(options: UseSystemConfigOptions = {}) {
       }
     )
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [config.logo, loadedLogoUrl, setLoadedLogoUrl])
+  }, [config.logo, config.agentSite, loadedLogoUrl, setLoadedLogoUrl])
 
   return {
     ...config,

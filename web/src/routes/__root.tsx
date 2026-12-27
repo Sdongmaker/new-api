@@ -31,6 +31,7 @@ import { NavigationProgress } from '@/components/navigation-progress'
 import { Toaster } from '@/components/ui/sonner'
 import { ThemeCustomizationProvider } from '@/context/theme-customization-provider'
 import { AgentSiteUnavailablePage } from '@/features/agent/components/agent-site-unavailable' // FORK-MOUNT: agent
+import { AgentPortalThemeSync } from '@/features/agent/hooks/use-agent-portal-theme' // FORK-MOUNT: agent
 import { saveAffiliateCode } from '@/features/auth/lib/storage'
 import { GeneralError } from '@/features/errors/general-error'
 import { NotFoundError } from '@/features/errors/not-found-error'
@@ -95,6 +96,8 @@ function RootComponent() {
 
   return (
     <ThemeCustomizationProvider>
+      {/* FORK-MOUNT: agent */}
+      <AgentPortalThemeSync />
       <NavigationProgress />
       {/* FORK-MOUNT: agent */}
       {agentSiteUnavailable ? <AgentSiteUnavailablePage /> : <Outlet />}

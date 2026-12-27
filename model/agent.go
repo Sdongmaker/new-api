@@ -186,30 +186,31 @@ func FormatDecimalString(d decimal.Decimal) DecimalString {
 }
 
 type Agent struct {
-	ID                      int64          `json:"id" gorm:"primaryKey"`
-	UserID                  int            `json:"user_id" gorm:"not null;uniqueIndex:uk_agents_user_id"`
-	Code                    string         `json:"code" gorm:"type:varchar(32);not null;uniqueIndex:uk_agents_code"`
-	Name                    string         `json:"name" gorm:"type:varchar(64);not null"`
-	Status                  int            `json:"status" gorm:"not null;default:1;index:idx_agents_status"`
-	SubdomainPrefix         string         `json:"subdomain_prefix" gorm:"type:varchar(32);not null;uniqueIndex:uk_agents_subdomain_prefix"`
-	BrandName               string         `json:"brand_name" gorm:"type:varchar(64);not null;default:''"`
-	LogoURL                 string         `json:"logo_url" gorm:"type:varchar(512);not null;default:''"`
-	FooterHTML              string         `json:"footer_html" gorm:"type:text"`
-	ContactInfo             string         `json:"contact_info" gorm:"type:varchar(255);not null;default:''"`
-	DefaultWholesaleRatio   DecimalString  `json:"default_wholesale_ratio" gorm:"type:decimal(18,6);not null;default:1.000000"`
-	AllowedModels           StringListJSON `json:"allowed_models" gorm:"type:text"`
-	AllowedGroups           StringListJSON `json:"allowed_groups" gorm:"type:text"`
-	DefaultSubUserGroup     string         `json:"default_sub_user_group" gorm:"type:varchar(64);not null;default:'default'"`
-	DefaultTemplateID       int64          `json:"default_template_id" gorm:"not null;default:0"`
-	AllowSelfRegister       int            `json:"allow_self_register" gorm:"not null;default:1"`
-	EnforceAPIHostIsolation int            `json:"enforce_api_host_isolation" gorm:"not null;default:0"`
-	RegisterWelcomeQuota    int64          `json:"register_welcome_quota" gorm:"type:bigint;not null;default:0"`
-	MaxSubUsers             int            `json:"max_sub_users" gorm:"not null;default:500"`
-	InitialWalletQuota      int64          `json:"initial_wallet_quota" gorm:"type:bigint;not null;default:0"`
-	InitialUsedQuota        int64          `json:"initial_used_quota" gorm:"type:bigint;not null;default:0"`
-	Remark                  string         `json:"remark" gorm:"type:varchar(255);not null;default:''"`
-	CreatedAt               int64          `json:"created_at" gorm:"type:bigint;not null;index"`
-	UpdatedAt               int64          `json:"updated_at" gorm:"type:bigint;not null"`
+	ID                      int64            `json:"id" gorm:"primaryKey"`
+	UserID                  int              `json:"user_id" gorm:"not null;uniqueIndex:uk_agents_user_id"`
+	Code                    string           `json:"code" gorm:"type:varchar(32);not null;uniqueIndex:uk_agents_code"`
+	Name                    string           `json:"name" gorm:"type:varchar(64);not null"`
+	Status                  int              `json:"status" gorm:"not null;default:1;index:idx_agents_status"`
+	SubdomainPrefix         string           `json:"subdomain_prefix" gorm:"type:varchar(32);not null;uniqueIndex:uk_agents_subdomain_prefix"`
+	BrandName               string           `json:"brand_name" gorm:"type:varchar(64);not null;default:''"`
+	LogoURL                 string           `json:"logo_url" gorm:"type:varchar(512);not null;default:''"`
+	FooterHTML              string           `json:"footer_html" gorm:"type:text"`
+	ContactInfo             string           `json:"contact_info" gorm:"type:varchar(255);not null;default:''"`
+	PortalConfig            PortalConfigJSON `json:"portal_config" gorm:"type:text"`
+	DefaultWholesaleRatio   DecimalString    `json:"default_wholesale_ratio" gorm:"type:decimal(18,6);not null;default:1.000000"`
+	AllowedModels           StringListJSON   `json:"allowed_models" gorm:"type:text"`
+	AllowedGroups           StringListJSON   `json:"allowed_groups" gorm:"type:text"`
+	DefaultSubUserGroup     string           `json:"default_sub_user_group" gorm:"type:varchar(64);not null;default:'default'"`
+	DefaultTemplateID       int64            `json:"default_template_id" gorm:"not null;default:0"`
+	AllowSelfRegister       int              `json:"allow_self_register" gorm:"not null;default:1"`
+	EnforceAPIHostIsolation int              `json:"enforce_api_host_isolation" gorm:"not null;default:0"`
+	RegisterWelcomeQuota    int64            `json:"register_welcome_quota" gorm:"type:bigint;not null;default:0"`
+	MaxSubUsers             int              `json:"max_sub_users" gorm:"not null;default:500"`
+	InitialWalletQuota      int64            `json:"initial_wallet_quota" gorm:"type:bigint;not null;default:0"`
+	InitialUsedQuota        int64            `json:"initial_used_quota" gorm:"type:bigint;not null;default:0"`
+	Remark                  string           `json:"remark" gorm:"type:varchar(255);not null;default:''"`
+	CreatedAt               int64            `json:"created_at" gorm:"type:bigint;not null;index"`
+	UpdatedAt               int64            `json:"updated_at" gorm:"type:bigint;not null"`
 }
 
 func (Agent) TableName() string {
@@ -548,6 +549,7 @@ func createAgentEntityForUserTx(tx *gorm.DB, targetUser *User, params CreateAgen
 		LogoURL:                 strings.TrimSpace(params.LogoURL),
 		FooterHTML:              params.FooterHTML,
 		ContactInfo:             strings.TrimSpace(params.ContactInfo),
+		PortalConfig:            PortalConfigJSON(DefaultAgentPortalConfig()),
 		DefaultWholesaleRatio:   FormatDecimalString(ratio),
 		AllowedModels:           NormalizeStringList(params.AllowedModels),
 		AllowedGroups:           NormalizeStringList(params.AllowedGroups),
@@ -746,6 +748,7 @@ type UpdateAgentParams struct {
 	LogoURL                 *string
 	FooterHTML              *string
 	ContactInfo             *string
+	PortalConfig            *AgentPortalConfig
 	DefaultWholesaleRatio   *decimal.Decimal
 	AllowedModels           *[]string
 	AllowedGroups           *[]string
@@ -830,6 +833,11 @@ func UpdateAgentTx(agentID int64, params UpdateAgentParams) (*Agent, *Agent, err
 		if params.ContactInfo != nil {
 			after.ContactInfo = strings.TrimSpace(*params.ContactInfo)
 			updates["contact_info"] = after.ContactInfo
+		}
+		if params.PortalConfig != nil {
+			normalized := params.PortalConfig.WithDefaults()
+			after.PortalConfig = PortalConfigJSON(normalized)
+			updates["portal_config"] = after.PortalConfig
 		}
 		if params.DefaultWholesaleRatio != nil {
 			r := *params.DefaultWholesaleRatio

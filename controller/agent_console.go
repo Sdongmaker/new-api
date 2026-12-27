@@ -49,14 +49,42 @@ type agentTransferQuotaRequest struct {
 }
 
 type agentUpdateSiteConfigRequest struct {
-	BrandName               *string `json:"brand_name"`
-	LogoURL                 *string `json:"logo_url"`
-	FooterHTML              *string `json:"footer_html"`
-	ContactInfo             *string `json:"contact_info"`
-	AllowSelfRegister       *int    `json:"allow_self_register"`
-	DefaultTemplateID       *int64  `json:"default_template_id"`
-	RegisterWelcomeQuota    *int64  `json:"register_welcome_quota"`
-	EnforceAPIHostIsolation *int    `json:"enforce_api_host_isolation"`
+	BrandName               *string                  `json:"brand_name"`
+	LogoURL                 *string                  `json:"logo_url"`
+	FooterHTML              *string                  `json:"footer_html"`
+	ContactInfo             *string                  `json:"contact_info"`
+	AllowSelfRegister       *int                     `json:"allow_self_register"`
+	DefaultTemplateID       *int64                   `json:"default_template_id"`
+	RegisterWelcomeQuota    *int64                   `json:"register_welcome_quota"`
+	EnforceAPIHostIsolation *int                     `json:"enforce_api_host_isolation"`
+	PortalConfig            *model.AgentPortalConfig `json:"portal_config"`
+	ResetPortalConfig       *bool                    `json:"reset_portal_config"`
+}
+
+// serveAgentRevalidatedJSON serves subdomain-scoped public content with
+// Vary: Accept-Encoding, Host to prevent cross-subdomain proxy/CDN cache mixing.
+func serveAgentRevalidatedJSON(c *gin.Context, content string) {
+	body, err := common.Marshal(publicContentResponse{
+		Success: true,
+		Message: "",
+		Data:    content,
+	})
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"success": false,
+			"message": err.Error(),
+		})
+		return
+	}
+	etag := common.ETagFor(etagVersionPublicContent, content)
+	c.Header("ETag", etag)
+	c.Header("Cache-Control", "no-cache")
+	c.Header("Vary", "Accept-Encoding, Host")
+	if common.ETagMatches(c.GetHeader("If-None-Match"), etag) {
+		c.Status(http.StatusNotModified)
+		return
+	}
+	c.Data(http.StatusOK, "application/json; charset=utf-8", body)
 }
 
 func AgentListSubUsers(c *gin.Context) {
@@ -379,6 +407,7 @@ func AgentGetSiteConfig(c *gin.Context) {
 		"default_template_id":        agent.DefaultTemplateID,
 		"register_welcome_quota":     agent.RegisterWelcomeQuota,
 		"enforce_api_host_isolation": agent.EnforceAPIHostIsolation,
+		"portal_config":              model.AgentPortalConfig(agent.PortalConfig).WithDefaults(),
 	})
 }
 
@@ -394,10 +423,12 @@ func AgentUpdateSiteConfig(c *gin.Context) {
 		return
 	}
 	if req.LogoURL != nil {
-		if err := validateSafeLogoURL(*req.LogoURL); err != nil {
-			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Logo URL must be a valid HTTPS URL"))
+		cleanLogo, err := service.ValidateAgentHTTPSURL(*req.LogoURL, "Logo URL must be a valid HTTPS URL")
+		if err != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, err)
 			return
 		}
+		req.LogoURL = &cleanLogo
 	}
 	if req.FooterHTML != nil {
 		sanitizedFooter, err := service.SanitizeAgentFooterHTML(*req.FooterHTML)
@@ -423,11 +454,24 @@ func AgentUpdateSiteConfig(c *gin.Context) {
 		}
 		req.ContactInfo = &cleanContact
 	}
+	var portalConfigPtr *model.AgentPortalConfig
+	if req.ResetPortalConfig != nil && *req.ResetPortalConfig {
+		def := model.DefaultAgentPortalConfig()
+		portalConfigPtr = &def
+	} else if req.PortalConfig != nil {
+		sanitizedPortal, err := service.SanitizeAndValidateAgentPortalConfig(req.PortalConfig)
+		if err != nil {
+			common.ApiErrorStatus(c, http.StatusBadRequest, err)
+			return
+		}
+		portalConfigPtr = &sanitizedPortal
+	}
 	before, after, err := model.UpdateAgentTx(agent.ID, model.UpdateAgentParams{
 		BrandName:               req.BrandName,
 		LogoURL:                 req.LogoURL,
 		FooterHTML:              req.FooterHTML,
 		ContactInfo:             req.ContactInfo,
+		PortalConfig:            portalConfigPtr,
 		AllowSelfRegister:       req.AllowSelfRegister,
 		DefaultTemplateID:       req.DefaultTemplateID,
 		RegisterWelcomeQuota:    req.RegisterWelcomeQuota,
@@ -463,6 +507,7 @@ func AgentUpdateSiteConfig(c *gin.Context) {
 		"default_template_id":        after.DefaultTemplateID,
 		"register_welcome_quota":     after.RegisterWelcomeQuota,
 		"enforce_api_host_isolation": after.EnforceAPIHostIsolation,
+		"portal_config":              model.AgentPortalConfig(after.PortalConfig).WithDefaults(),
 	})
 }
 

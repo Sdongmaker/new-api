@@ -22,6 +22,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react'
 
@@ -30,6 +31,7 @@ import {
   THEME_STORAGE_KEYS,
   writeThemePreference,
 } from '@/lib/theme-storage'
+import { useSystemConfigStore } from '@/stores/system-config-store' // FORK-MOUNT: agent
 
 type Theme = 'dark' | 'light' | 'system'
 type ResolvedTheme = Exclude<Theme, 'system'>
@@ -78,12 +80,29 @@ export function ThemeProvider({
   storageKey = THEME_STORAGE_KEYS.mode,
   ...props
 }: ThemeProviderProps) {
+  // FORK-MOUNT: agent — subdomain default_color_mode acts as baseline default
+  const agentColorMode = useSystemConfigStore(
+    (s) => s.config.agentSite?.portal_config?.theme?.default_color_mode
+  )
+  const effectiveDefaultTheme: Theme =
+    agentColorMode && THEMES.has(agentColorMode) ? agentColorMode : defaultTheme
+
+  const hasManualMode = useRef(
+    readThemePreference<Theme>(storageKey, THEMES, '__unset__' as Theme) !==
+      ('__unset__' as Theme)
+  )
   const [theme, _setTheme] = useState<Theme>(() =>
-    readThemePreference(storageKey, THEMES, defaultTheme)
+    readThemePreference(storageKey, THEMES, effectiveDefaultTheme)
   )
   const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() =>
     resolveTheme(theme)
   )
+
+  useEffect(() => {
+    if (!hasManualMode.current) {
+      _setTheme(effectiveDefaultTheme)
+    }
+  }, [effectiveDefaultTheme])
 
   useEffect(() => {
     const root = window.document.documentElement
@@ -105,6 +124,7 @@ export function ThemeProvider({
 
   const setTheme = useCallback(
     (theme: Theme) => {
+      hasManualMode.current = true
       writeThemePreference(storageKey, theme)
       _setTheme(theme)
     },
@@ -112,19 +132,20 @@ export function ThemeProvider({
   )
 
   const resetTheme = useCallback(() => {
+    hasManualMode.current = false
     writeThemePreference(storageKey, null)
-    _setTheme(defaultTheme)
-  }, [defaultTheme, storageKey])
+    _setTheme(effectiveDefaultTheme)
+  }, [effectiveDefaultTheme, storageKey])
 
   const contextValue = useMemo(
     () => ({
-      defaultTheme,
+      defaultTheme: effectiveDefaultTheme,
       resolvedTheme,
       resetTheme,
       theme,
       setTheme,
     }),
-    [defaultTheme, resolvedTheme, resetTheme, theme, setTheme]
+    [effectiveDefaultTheme, resolvedTheme, resetTheme, theme, setTheme]
   )
 
   return (

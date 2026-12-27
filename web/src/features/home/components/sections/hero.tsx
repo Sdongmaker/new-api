@@ -23,6 +23,7 @@ import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
 import { useStatus } from '@/hooks/use-status'
+import { useSystemConfigStore } from '@/stores/system-config-store' // FORK-MOUNT: agent
 
 import { HeroTerminalDemo } from '../hero-terminal-demo'
 
@@ -48,10 +49,15 @@ const MoreIcon = () => (
 export function Hero(props: HeroProps) {
   const { t } = useTranslation()
   const { status } = useStatus()
-  const docsUrl =
-    (status?.docs_link as string | undefined) || 'https://docs.newapi.pro'
+  // FORK-MOUNT: agent
+  const agentSite = useSystemConfigStore((s) => s.config.agentSite)
+  const portalContent = agentSite?.portal_config?.content
+  const docsUrl = agentSite
+    ? ((status?.docs_link as string | undefined) || '').trim()
+    : (status?.docs_link as string | undefined) || 'https://docs.newapi.pro'
 
   const renderDocsButton = () => {
+    if (!docsUrl) return null
     const isExternal = docsUrl.startsWith('http')
     if (isExternal) {
       return (
@@ -111,26 +117,36 @@ export function Hero(props: HeroProps) {
               <span className='absolute inline-flex h-full w-full animate-ping rounded-full bg-blue-400 opacity-75' />
               <span className='relative inline-flex size-1.5 rounded-full bg-blue-500 dark:bg-blue-400' />
             </span>
-            <span>{t('AI Application Infrastructure Foundation')}</span>
+            <span>
+              {portalContent?.hero_badge?.trim() ||
+                t('AI Application Infrastructure Foundation')}
+            </span>
           </div>
 
           <h1
             className='landing-animate-fade-up text-[clamp(2.25rem,4.5vw,3.25rem)] leading-[1.15] font-bold tracking-tight'
             style={{ animationDelay: '60ms' }}
           >
-            {t('Unified API Gateway for')}
-            <br />
-            <span className='bg-gradient-to-r from-blue-400 via-violet-400 to-purple-500 bg-clip-text text-transparent'>
-              {t('Vast Range of AI Models')}
-            </span>
+            {portalContent?.hero_title?.trim() ? (
+              portalContent.hero_title.trim()
+            ) : (
+              <>
+                {t('Unified API Gateway for')}
+                <br />
+                <span className='bg-gradient-to-r from-blue-400 via-violet-400 to-purple-500 bg-clip-text text-transparent'>
+                  {t('Vast Range of AI Models')}
+                </span>
+              </>
+            )}
           </h1>
           <p
             className='landing-animate-fade-up text-muted-foreground/80 mt-5 max-w-xl text-base leading-relaxed opacity-0 md:text-[15px]'
             style={{ animationDelay: '120ms' }}
           >
-            {t(
-              'Access a vast selection of models via a standard, unified API protocol. Power AI applications, manage digital assets, and connect the Future.'
-            )}
+            {portalContent?.hero_subtitle?.trim() ||
+              t(
+                'Access a vast selection of models via a standard, unified API protocol. Power AI applications, manage digital assets, and connect the Future.'
+              )}
           </p>
 
           <div
@@ -179,9 +195,13 @@ export function Hero(props: HeroProps) {
                 {t('Supported Applications')}
               </span>
               <p className='text-muted-foreground/60 text-xs leading-relaxed'>
-                {t(
-                  'Supports one-click configuration and perfectly adapts to NewAPI multi-protocol configuration.'
-                )}
+                {agentSite
+                  ? t(
+                      'Supports one-click configuration and standard multi-protocol AI clients.'
+                    )
+                  : t(
+                      'Supports one-click configuration and perfectly adapts to NewAPI multi-protocol configuration.'
+                    )}
               </p>
             </div>
             <div className='flex flex-wrap items-center gap-3'>

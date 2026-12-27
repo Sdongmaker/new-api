@@ -22,6 +22,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react'
 
@@ -45,6 +46,7 @@ import {
   THEME_STORAGE_KEYS,
   writeThemePreference,
 } from '@/lib/theme-storage'
+import { useSystemConfigStore } from '@/stores/system-config-store' // FORK-MOUNT: agent
 
 function applyAttribute(name: string, value: string | null) {
   if (typeof document === 'undefined') return
@@ -89,11 +91,45 @@ const ThemeCustomizationContext =
 export function ThemeCustomizationProvider(props: {
   children: React.ReactNode
 }) {
+  // FORK-MOUNT: agent — subdomain preset & radius act as baseline defaults
+  const agentPreset = useSystemConfigStore(
+    (s) => s.config.agentSite?.portal_config?.theme?.preset
+  )
+  const agentRadius = useSystemConfigStore(
+    (s) => s.config.agentSite?.portal_config?.theme?.radius
+  )
+  const effectiveDefaults = useMemo<ThemeCustomization>(() => {
+    const preset =
+      agentPreset && THEME_PRESET_VALUES.has(agentPreset as ThemePreset)
+        ? (agentPreset as ThemePreset)
+        : DEFAULT_THEME_CUSTOMIZATION.preset
+    const radius =
+      agentRadius && THEME_RADIUS_VALUES.has(agentRadius as ThemeRadius)
+        ? (agentRadius as ThemeRadius)
+        : DEFAULT_THEME_CUSTOMIZATION.radius
+    return { ...DEFAULT_THEME_CUSTOMIZATION, preset, radius }
+  }, [agentPreset, agentRadius])
+
+  const hasManualPreset = useRef(
+    readThemePreference<ThemePreset>(
+      THEME_STORAGE_KEYS.preset,
+      THEME_PRESET_VALUES,
+      '__unset__' as ThemePreset
+    ) !== ('__unset__' as ThemePreset)
+  )
+  const hasManualRadius = useRef(
+    readThemePreference<ThemeRadius>(
+      THEME_STORAGE_KEYS.radius,
+      THEME_RADIUS_VALUES,
+      '__unset__' as ThemeRadius
+    ) !== ('__unset__' as ThemeRadius)
+  )
+
   const [preset, _setPreset] = useState<ThemePreset>(() =>
     readThemePreference<ThemePreset>(
       THEME_STORAGE_KEYS.preset,
       THEME_PRESET_VALUES,
-      DEFAULT_THEME_CUSTOMIZATION.preset
+      effectiveDefaults.preset
     )
   )
   const [font, _setFont] = useState<ThemeFont>(() =>
@@ -107,7 +143,7 @@ export function ThemeCustomizationProvider(props: {
     readThemePreference<ThemeRadius>(
       THEME_STORAGE_KEYS.radius,
       THEME_RADIUS_VALUES,
-      DEFAULT_THEME_CUSTOMIZATION.radius
+      effectiveDefaults.radius
     )
   )
   const [scale, _setScale] = useState<ThemeScale>(() =>
@@ -124,6 +160,18 @@ export function ThemeCustomizationProvider(props: {
       DEFAULT_THEME_CUSTOMIZATION.contentLayout
     )
   )
+
+  useEffect(() => {
+    if (!hasManualPreset.current) {
+      _setPreset(effectiveDefaults.preset)
+    }
+  }, [effectiveDefaults.preset])
+
+  useEffect(() => {
+    if (!hasManualRadius.current) {
+      _setRadius(effectiveDefaults.radius)
+    }
+  }, [effectiveDefaults.radius])
 
   // Mirror state to the <body> via data-* attributes so theme-presets.css can
   // override CSS variables at the right cascade layer.
@@ -158,13 +206,18 @@ export function ThemeCustomizationProvider(props: {
     applyAttribute('data-theme-content-layout', contentLayout)
   }, [contentLayout])
 
-  const setPreset = useCallback((value: ThemePreset) => {
-    _setPreset(value)
-    writeThemePreference(
-      THEME_STORAGE_KEYS.preset,
-      value === DEFAULT_THEME_CUSTOMIZATION.preset ? null : value
-    )
-  }, [])
+  const setPreset = useCallback(
+    (value: ThemePreset) => {
+      const matchesDefault = value === effectiveDefaults.preset
+      hasManualPreset.current = !matchesDefault
+      _setPreset(value)
+      writeThemePreference(
+        THEME_STORAGE_KEYS.preset,
+        matchesDefault ? null : value
+      )
+    },
+    [effectiveDefaults.preset]
+  )
 
   const setFont = useCallback((value: ThemeFont) => {
     _setFont(value)
@@ -174,13 +227,18 @@ export function ThemeCustomizationProvider(props: {
     )
   }, [])
 
-  const setRadius = useCallback((value: ThemeRadius) => {
-    _setRadius(value)
-    writeThemePreference(
-      THEME_STORAGE_KEYS.radius,
-      value === DEFAULT_THEME_CUSTOMIZATION.radius ? null : value
-    )
-  }, [])
+  const setRadius = useCallback(
+    (value: ThemeRadius) => {
+      const matchesDefault = value === effectiveDefaults.radius
+      hasManualRadius.current = !matchesDefault
+      _setRadius(value)
+      writeThemePreference(
+        THEME_STORAGE_KEYS.radius,
+        matchesDefault ? null : value
+      )
+    },
+    [effectiveDefaults.radius]
+  )
 
   const setScale = useCallback((value: ThemeScale) => {
     _setScale(value)
@@ -199,16 +257,26 @@ export function ThemeCustomizationProvider(props: {
   }, [])
 
   const resetCustomization = useCallback(() => {
-    setPreset(DEFAULT_THEME_CUSTOMIZATION.preset)
+    hasManualPreset.current = false
+    hasManualRadius.current = false
+    setPreset(effectiveDefaults.preset)
     setFont(DEFAULT_THEME_CUSTOMIZATION.font)
-    setRadius(DEFAULT_THEME_CUSTOMIZATION.radius)
+    setRadius(effectiveDefaults.radius)
     setScale(DEFAULT_THEME_CUSTOMIZATION.scale)
     setContentLayout(DEFAULT_THEME_CUSTOMIZATION.contentLayout)
-  }, [setPreset, setFont, setRadius, setScale, setContentLayout])
+  }, [
+    effectiveDefaults.preset,
+    effectiveDefaults.radius,
+    setPreset,
+    setFont,
+    setRadius,
+    setScale,
+    setContentLayout,
+  ])
 
   const value = useMemo<ThemeCustomizationContextType>(
     () => ({
-      defaults: DEFAULT_THEME_CUSTOMIZATION,
+      defaults: effectiveDefaults,
       customization: { preset, font, radius, scale, contentLayout },
       setPreset,
       setFont,
@@ -218,6 +286,7 @@ export function ThemeCustomizationProvider(props: {
       resetCustomization,
     }),
     [
+      effectiveDefaults,
       preset,
       font,
       radius,

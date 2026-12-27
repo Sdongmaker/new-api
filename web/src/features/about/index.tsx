@@ -23,8 +23,10 @@ import { useTranslation } from 'react-i18next'
 import { PublicLayout } from '@/components/layout'
 import { RichContent } from '@/components/rich-content'
 import { Skeleton } from '@/components/ui/skeleton'
+import { AgentSafeMarkdown } from '@/features/agent/components/agent-safe-markdown' // FORK-MOUNT: agent
 import { isHttpUrl, isLikelyHtml } from '@/lib/content-format'
 import { requireServerSuccess } from '@/lib/server-error-message'
+import { useSystemConfigStore } from '@/stores/system-config-store' // FORK-MOUNT: agent
 
 import { getAboutContent } from './api'
 
@@ -115,6 +117,7 @@ function EmptyAboutState() {
 
 export function About() {
   const { t } = useTranslation()
+  const agentSite = useSystemConfigStore((s) => s.config.agentSite) // FORK-MOUNT: agent
   const { data, isLoading } = useQuery({
     queryKey: ['about-content'],
     queryFn: async () => requireServerSuccess(await getAboutContent()),
@@ -133,6 +136,34 @@ export function About() {
           <Skeleton className='h-4 w-full' />
           <Skeleton className='h-4 w-[90%]' />
           <Skeleton className='h-4 w-[80%]' />
+        </div>
+      </PublicLayout>
+    )
+  }
+
+  // FORK-MOUNT: agent — strict safe Markdown on agent subdomains (never iframe or raw HTML)
+  if (agentSite) {
+    return (
+      <PublicLayout>
+        <div className='mx-auto max-w-4xl px-4 py-10'>
+          {hasContent ? (
+            <AgentSafeMarkdown content={rawContent} />
+          ) : (
+            <div className='bg-card mx-auto max-w-xl space-y-3 rounded-xl border p-6 text-center'>
+              <h2 className='text-xl font-semibold'>
+                {agentSite.brand_name || t('About')}
+              </h2>
+              {agentSite.contact_info ? (
+                <p className='text-muted-foreground text-sm'>
+                  {t('Contact Info')}: {agentSite.contact_info}
+                </p>
+              ) : (
+                <p className='text-muted-foreground text-sm'>
+                  {t('No about content has been configured yet.')}
+                </p>
+              )}
+            </div>
+          )}
         </div>
       </PublicLayout>
     )

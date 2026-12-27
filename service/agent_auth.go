@@ -155,9 +155,9 @@ func ApplyAgentStatusOverrides(c *gin.Context, data gin.H) {
 		if sanitized, err := SanitizeAgentFooterHTML(snap.FooterHTML); err == nil {
 			safeFooter = sanitized
 		}
-		data["footer_html"] = safeFooter
 	}
-	data["server_address"] = "https://" + snap.Prefix + "." + agent_setting.RootDomain()
+	subdomainURL := "https://" + snap.Prefix + "." + agent_setting.RootDomain()
+	data["server_address"] = subdomainURL
 	regEnabled, _ := data["register_enabled"].(bool)
 	data["register_enabled"] = regEnabled && snap.AllowSelfRegister
 	// Disable third-party OAuth and Passkey on agent subdomains to prevent cross-domain bypass.
@@ -170,15 +170,7 @@ func ApplyAgentStatusOverrides(c *gin.Context, data gin.H) {
 	data["passkey_login"] = false
 	data["checkin_enabled"] = false
 	delete(data, "custom_oauth_providers")
-	data["agent_site"] = gin.H{
-		"prefix":                     snap.Prefix,
-		"brand_name":                 snap.BrandName,
-		"logo_url":                   snap.LogoURL,
-		"footer_html":                safeFooter,
-		"contact_info":               snap.ContactInfo,
-		"allow_self_register":        snap.AllowSelfRegister,
-		"enforce_api_host_isolation": snap.EnforceAPIHostIsolation,
-	}
+	applyAgentPortalStatusOverrides(c, data, snap, subdomainURL, safeFooter)
 }
 
 // ResolveEmailBrandAndBaseURL resolves the display brand name and base URL for
