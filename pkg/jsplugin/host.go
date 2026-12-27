@@ -56,6 +56,9 @@ var reservedRouteNamespaces = []string{
 	"/usage-logs",
 	"/users",
 	"/wallet",
+	// FORK-MOUNT: agent
+	"/admin",
+	"/agent",
 }
 
 // The settings are read on every use, so values loaded from the environment
