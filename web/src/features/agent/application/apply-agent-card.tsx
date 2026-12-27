@@ -59,7 +59,7 @@ import {
   AGENT_STATUS,
   AGENT_STATUS_META,
 } from '../constants'
-import { resolvePreferredAgentOrigin } from '../lib/helpers'
+import { isSafeHttpsUrl, resolvePreferredAgentOrigin } from '../lib/helpers'
 import { ApplyAgentDialog } from './apply-agent-dialog'
 
 interface ApplyAgentCardProps {
@@ -147,11 +147,7 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
   if (isExistingAgent && user?.agent_info) {
     const agentInfo = user.agent_info
     const subdomainUrl = resolvePreferredAgentOrigin(agentInfo)
-    const isSafeSiteLink = Boolean(
-      subdomainUrl &&
-        (subdomainUrl.startsWith('https://') ||
-          subdomainUrl.startsWith('http://'))
-    )
+    const isSafeSiteLink = isSafeHttpsUrl(subdomainUrl)
     const statusCode =
       agentInfo.effective_status ?? agentInfo.agent_status ?? AGENT_STATUS.ACTIVE
     const statusMeta =

@@ -65,6 +65,15 @@ interface AdminReconcileDrawerProps {
 }
 
 export function AdminReconcileDrawer(props: AdminReconcileDrawerProps) {
+  return (
+    <AdminReconcileDrawerContent
+      key={props.agent?.id ?? 0}
+      {...props}
+    />
+  )
+}
+
+function AdminReconcileDrawerContent(props: AdminReconcileDrawerProps) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const queryClient = useQueryClient()

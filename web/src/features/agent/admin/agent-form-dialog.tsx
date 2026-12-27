@@ -227,12 +227,14 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
       if (!Number.isInteger(parsedMaxSub) || parsedMaxSub <= 0) {
         throw new Error(t('Max sub-users must be a positive integer'))
       }
-      const parsedMaxSubAgents = canHaveSubAgents ? Number(maxSubAgents) : 0
-      if (
-        canHaveSubAgents &&
-        (!Number.isInteger(parsedMaxSubAgents) || parsedMaxSubAgents < 0)
-      ) {
-        throw new Error(t('Max sub-agents must be a non-negative integer'))
+      const grantSubAgents = canHaveSubAgents && allowCreateSubAgent
+      let resolvedMaxSubAgents = 0
+      if (grantSubAgents) {
+        const parsedMaxSubAgents = Number(maxSubAgents)
+        if (!Number.isInteger(parsedMaxSubAgents) || parsedMaxSubAgents < 1) {
+          throw new Error(t('Max sub-agents must be a positive integer'))
+        }
+        resolvedMaxSubAgents = parsedMaxSubAgents
       }
 
       if (props.agent) {
@@ -245,9 +247,8 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
           allowed_groups: allowedGroups,
           default_sub_user_group: trimmedDefaultGroup,
           max_sub_users: parsedMaxSub,
-          allow_create_sub_agent:
-            canHaveSubAgents && allowCreateSubAgent ? 1 : 0,
-          max_sub_agents: canHaveSubAgents ? parsedMaxSubAgents : 0,
+          allow_create_sub_agent: grantSubAgents ? 1 : 0,
+          max_sub_agents: resolvedMaxSubAgents,
           brand_name: brandName.trim(),
           logo_url: logoUrl.trim(),
           contact_info: contactInfo.trim(),
@@ -273,8 +274,8 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
           allowed_groups: allowedGroups,
           default_sub_user_group: trimmedDefaultGroup,
           max_sub_users: parsedMaxSub,
-          allow_create_sub_agent: allowCreateSubAgent ? 1 : 0,
-          max_sub_agents: parsedMaxSubAgents,
+          allow_create_sub_agent: grantSubAgents ? 1 : 0,
+          max_sub_agents: resolvedMaxSubAgents,
           brand_name: brandName.trim(),
           logo_url: logoUrl.trim(),
           contact_info: contactInfo.trim(),
@@ -303,8 +304,8 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
         allowed_groups: allowedGroups,
         default_sub_user_group: trimmedDefaultGroup,
         max_sub_users: parsedMaxSub,
-        allow_create_sub_agent: allowCreateSubAgent ? 1 : 0,
-        max_sub_agents: parsedMaxSubAgents,
+        allow_create_sub_agent: grantSubAgents ? 1 : 0,
+        max_sub_agents: resolvedMaxSubAgents,
         brand_name: brandName.trim(),
         logo_url: logoUrl.trim(),
         contact_info: contactInfo.trim(),
@@ -759,7 +760,7 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
               <Input
                 id='agent-max-sub-agents'
                 type='number'
-                min={0}
+                min={1}
                 disabled={!allowCreateSubAgent}
                 value={maxSubAgents}
                 onChange={(e) => setMaxSubAgents(e.target.value)}

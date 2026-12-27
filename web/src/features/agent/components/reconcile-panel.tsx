@@ -945,6 +945,18 @@ export function TreeReconcilePanel(props: TreeReconcilePanelProps) {
             </Alert>
           )}
 
+          {report.batch_update_warning && (
+            <Alert>
+              <Info className='size-4' aria-hidden='true' />
+              <AlertTitle>{t('Batch update mode is enabled')}</AlertTitle>
+              <AlertDescription>
+                {t(
+                  'BATCH_UPDATE_ENABLED is active on the server; wallet snapshots may lag by up to 5 seconds.'
+                )}
+              </AlertDescription>
+            </Alert>
+          )}
+
           <div className='hidden md:block'>
             <StaticDataTable
               columns={columns}
@@ -993,6 +1005,11 @@ export function TreeReconcilePanel(props: TreeReconcilePanelProps) {
                   >
                     {formatAmount(row.quota)}
                   </div>
+                  {showTechnicalDetails && (
+                    <div className='text-muted-foreground font-mono text-[11px]'>
+                      {formatNumber(row.quota, locale)} {t('Quota')}
+                    </div>
+                  )}
                 </div>
               </div>
             ))}

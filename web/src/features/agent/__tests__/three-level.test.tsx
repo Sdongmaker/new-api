@@ -27,6 +27,7 @@ import {
 import userEvent from '@testing-library/user-event'
 import type { ReactNode } from 'react'
 import { afterEach, describe, expect, test, vi } from 'vitest'
+import { toast } from 'sonner'
 
 import { Wallet } from '@/features/wallet'
 import * as walletApi from '@/features/wallet/api'
@@ -41,8 +42,9 @@ import { AdminAgentsPage } from '../admin/index'
 import { AdminReconcileDrawer } from '../admin/reconcile-drawer'
 import * as agentApi from '../api'
 import { ApplyAgentCard } from '../application/apply-agent-card'
+import { AgentContactRechargeCard } from '../components/agent-contact-recharge-card'
 import { AgentOnlineWallet } from '../components/agent-online-wallet'
-import { ReconcilePanel } from '../components/reconcile-panel'
+import { ReconcilePanel, TreeReconcilePanel } from '../components/reconcile-panel'
 import { AgentConsole } from '../console/index'
 import { AgentLedgerTab } from '../console/ledger-tab'
 import { AgentPricingTab } from '../console/pricing-tab'
@@ -345,6 +347,10 @@ describe('3-Level Agent System PR-3 Frontend UI', () => {
 
     expect(screen.getByText('L1')).toBeVisible()
     expect(screen.getByRole('tab', { name: 'Sub-Agents' })).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Open My Site' })).toHaveAttribute(
+      'href',
+      'https://alice.28.al'
+    )
     expect(await screen.findByText('Direct Sub-Agents')).toBeVisible()
 
     // Switch to L3 agent with cascaded parent suspension (raw status 1, effective status 2)
@@ -374,12 +380,13 @@ describe('3-Level Agent System PR-3 Frontend UI', () => {
 
     expect(screen.getByText('L3')).toBeVisible()
     expect(screen.queryByRole('tab', { name: 'Sub-Agents' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Open My Site' })).toBeNull()
     expect(
       screen.getByText('Agent Account Suspended (via Parent)')
     ).toBeVisible()
   })
 
-  test('CreateSubAgentDialog hides Allow Creating Sub-Agents for L2 parent, normalizes prefix preview, and rotates idempotency key', async () => {
+  test('CreateSubAgentDialog clamps max_sub_agents to min(parent, 100), hides for L2, normalizes prefix preview, and rotates idempotency key', async () => {
     const user = userEvent.setup()
     vi.spyOn(agentApi, 'getAgentPricingCatalog').mockResolvedValue({
       default_wholesale_ratio: '0.800000',
@@ -395,25 +402,40 @@ describe('3-Level Agent System PR-3 Frontend UI', () => {
           open
           onOpenChange={() => undefined}
           parentLevel={1}
+          parentMaxSubAgents={5}
           rootDomain='28.al'
         />
       </QueryClientProvider>
     )
 
-    // L1 parent sees Allow Creating Sub-Agents and toggling ON defaults max to 10
+    // L1 parent with max_sub_agents=5 clamps toggle-ON default to 5 (never 10!)
     const allowSwitch = screen.getByRole('switch', {
       name: 'Allow Creating Sub-Agents',
     })
     expect(allowSwitch).toBeVisible()
     await user.click(allowSwitch)
-    expect(screen.getByLabelText('Max Direct Sub-Agents')).toHaveValue(10)
+    const maxInput = screen.getByLabelText('Max Direct Sub-Agents')
+    expect(maxInput).toHaveValue(5)
+    expect(screen.getByText('Allowed range: 1–5')).toBeVisible()
 
-    // Subdomain prefix strips https:// and .28.al on paste and shows live preview
+    // Exceeding parent limit (6 > 5) triggers client-side range validation
+    await user.type(screen.getByLabelText('Username'), 'bob_new')
+    await user.type(screen.getByLabelText('Password'), 'StrongPass123!')
+    await user.type(screen.getByLabelText('Agent Name'), 'Bob New')
     const prefixInput = screen.getByLabelText('Subdomain Prefix')
     await user.click(prefixInput)
     await user.paste('https://Bob-Sub.28.al/login')
     expect(prefixInput).toHaveValue('bob-sub')
     expect(screen.getByText('https://bob-sub.28.al')).toBeVisible()
+
+    await user.clear(maxInput)
+    await user.type(maxInput, '6')
+    await user.click(screen.getByRole('button', { name: 'Create Sub-Agent' }))
+    expect(
+      await screen.findByText(
+        'Max sub-agents must be an integer between 1 and 5'
+      )
+    ).toBeVisible()
 
     // Initial transfer rotates idempotency key on amount change
     const initialInput = screen.getByLabelText(
@@ -433,6 +455,7 @@ describe('3-Level Agent System PR-3 Frontend UI', () => {
           open
           onOpenChange={() => undefined}
           parentLevel={2}
+          parentMaxSubAgents={5}
           rootDomain='28.al'
         />
       </QueryClientProvider>
@@ -442,8 +465,11 @@ describe('3-Level Agent System PR-3 Frontend UI', () => {
     ).toBeNull()
   })
 
-  test('EditSubAgentDialog keeps subdomain prefix read-only, shows localized SelectValue, and confirms cascade on status downgrade', async () => {
+  test('EditSubAgentDialog handles PR #9 has_downstream_inversions boolean, sends max_sub_agents=0 when disabled, and confirms cascade', async () => {
     const user = userEvent.setup()
+    const toastWarningSpy = vi
+      .spyOn(toast, 'warning')
+      .mockImplementation(() => '')
     vi.spyOn(agentApi, 'getAgentPricingCatalog').mockResolvedValue({
       default_wholesale_ratio: '0.800000',
       effective_default_wholesale_ratio: '0.800000',
@@ -453,15 +479,10 @@ describe('3-Level Agent System PR-3 Frontend UI', () => {
     const updateSpy = vi.spyOn(agentApi, 'updateSubAgent').mockResolvedValue({
       ...sampleSubAgentRow,
       status: 2,
-      inversion_warnings: [
-        {
-          template_id: 1,
-          template_name: 'Default',
-          model_name: 'gpt-4o',
-          wholesale_eff: '1.1',
-          retail_eff: '1.0',
-        },
-      ],
+      allow_create_sub_agent: 0,
+      max_sub_agents: 0,
+      has_downstream_inversions: true,
+      inversion_warnings: [],
     })
 
     const qc = createQueryClient()
@@ -472,6 +493,7 @@ describe('3-Level Agent System PR-3 Frontend UI', () => {
           onOpenChange={() => undefined}
           subAgent={sampleSubAgentRow}
           parentLevel={1}
+          parentMaxSubAgents={10}
         />
       </QueryClientProvider>
     )
@@ -494,6 +516,11 @@ describe('3-Level Agent System PR-3 Frontend UI', () => {
     if (!statusTrigger) throw new Error('Expected status combobox')
     expect(statusTrigger.textContent?.trim()).not.toBe('1')
 
+    // Toggle Allow Creating Sub-Agents OFF -> payload must send max_sub_agents: 0
+    await user.click(
+      screen.getByRole('switch', { name: 'Allow Creating Sub-Agents' })
+    )
+
     // Change status to Suspended and click Save -> must open ConfirmDialog cascade warning
     await user.click(statusTrigger)
     await user.click(await screen.findByRole('option', { name: 'Suspended' }))
@@ -506,6 +533,13 @@ describe('3-Level Agent System PR-3 Frontend UI', () => {
 
     await user.click(screen.getByRole('button', { name: 'Suspend Sub-Agent' }))
     await waitFor(() => expect(updateSpy).toHaveBeenCalledTimes(1))
+    expect(updateSpy.mock.calls[0]?.[1]).toMatchObject({
+      allow_create_sub_agent: 0,
+      max_sub_agents: 0,
+    })
+    expect(toastWarningSpy).toHaveBeenCalledWith(
+      'One or more downstream pricing rules hit the cost floor (0% margin) due to the wholesale increase.'
+    )
   })
 
   test('SubAgentQuotaDialog enforces max_recallable_quota cap and rotates idempotency key', async () => {
@@ -1085,5 +1119,254 @@ describe('3-Level Agent System PR-3 Frontend UI', () => {
       const txt = cb.textContent?.trim() ?? ''
       expect(['all', '1', '2', '3', 'ratio', 'fixed_price']).not.toContain(txt)
     }
+  })
+
+  test('SubAgentWholesaleDrawer handles has_downstream_inversions boolean and disables Save on rulesQuery or catalogQuery error', async () => {
+    const user = userEvent.setup()
+    vi.spyOn(agentApi, 'getSubAgentWholesaleRules').mockResolvedValueOnce({
+      agent_id: 2,
+      default_wholesale_ratio: '0.900000',
+      parent_wholesale_ratio: '0.800000',
+      rules: [],
+    })
+    vi.spyOn(agentApi, 'getAgentPricingCatalog').mockResolvedValueOnce({
+      default_wholesale_ratio: '0.800000',
+      effective_default_wholesale_ratio: '0.800000',
+      items: [],
+    })
+    vi.spyOn(agentApi, 'updateSubAgentWholesaleRules').mockResolvedValueOnce({
+      agent_id: 2,
+      default_wholesale_ratio: '0.950000',
+      rules: [],
+      has_downstream_inversions: true,
+      inversion_warnings: [],
+    })
+
+    const qc = createQueryClient()
+    render(
+      <QueryClientProvider client={qc}>
+        <SubAgentWholesaleDrawer
+          open
+          onOpenChange={() => undefined}
+          subAgent={sampleSubAgentRow}
+          readOnly={false}
+        />
+      </QueryClientProvider>
+    )
+
+    const saveBtn = await screen.findByRole('button', {
+      name: 'Save Wholesale Rules',
+    })
+    await waitFor(() => expect(saveBtn).toBeEnabled())
+    await user.click(saveBtn)
+    expect(
+      await screen.findByText('Downstream Cost-Floor Warning')
+    ).toBeVisible()
+    expect(
+      screen.getByText(
+        'One or more downstream pricing rules hit the cost floor (0% margin) due to the wholesale increase.'
+      )
+    ).toBeVisible()
+
+    cleanup()
+
+    // rulesQuery.isError disables Save and shows retryable ErrorState
+    vi.spyOn(agentApi, 'getSubAgentWholesaleRules').mockRejectedValueOnce(
+      new Error('network error')
+    )
+    vi.spyOn(agentApi, 'getAgentPricingCatalog').mockResolvedValueOnce({
+      default_wholesale_ratio: '0.800000',
+      effective_default_wholesale_ratio: '0.800000',
+      items: [],
+    })
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <SubAgentWholesaleDrawer
+          open
+          onOpenChange={() => undefined}
+          subAgent={sampleSubAgentRow}
+          readOnly={false}
+        />
+      </QueryClientProvider>
+    )
+    expect(await screen.findByRole('button', { name: 'Retry' })).toBeVisible()
+    expect(
+      screen.getByRole('button', { name: 'Save Wholesale Rules' })
+    ).toBeDisabled()
+
+    cleanup()
+
+    // catalogQuery.isError also disables Save and shows retryable ErrorState
+    vi.spyOn(agentApi, 'getSubAgentWholesaleRules').mockResolvedValueOnce({
+      agent_id: 2,
+      default_wholesale_ratio: '0.900000',
+      parent_wholesale_ratio: '0.800000',
+      rules: [],
+    })
+    vi.spyOn(agentApi, 'getAgentPricingCatalog').mockRejectedValueOnce(
+      new Error('catalog down')
+    )
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <SubAgentWholesaleDrawer
+          open
+          onOpenChange={() => undefined}
+          subAgent={sampleSubAgentRow}
+          readOnly={false}
+        />
+      </QueryClientProvider>
+    )
+    expect(await screen.findByRole('button', { name: 'Retry' })).toBeVisible()
+    expect(
+      screen.getByRole('button', { name: 'Save Wholesale Rules' })
+    ).toBeDisabled()
+  })
+
+  test('CreateSubAgentDialog shows ErrorState and disables submit when pricingCatalog fails to load', async () => {
+    vi.spyOn(agentApi, 'getAgentPricingCatalog').mockRejectedValueOnce(
+      new Error('catalog failed')
+    )
+    vi.spyOn(agentApi, 'listAgentUsableGroups').mockResolvedValueOnce([
+      'default',
+    ])
+
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <CreateSubAgentDialog
+          open
+          onOpenChange={() => undefined}
+          parentLevel={1}
+          parentMaxSubAgents={10}
+          rootDomain='28.al'
+        />
+      </QueryClientProvider>
+    )
+
+    expect(await screen.findByRole('button', { name: 'Retry' })).toBeVisible()
+    expect(
+      screen.getByRole('button', { name: 'Create Sub-Agent' })
+    ).toBeDisabled()
+  })
+
+  test('L2/L3 wallet states prioritize suspended notice over disabled self-topup and emit zero platform admin/operator copy', async () => {
+    vi.spyOn(libApi, 'getSelf').mockResolvedValue({
+      success: true,
+      data: {
+        id: 20,
+        username: 'bob_l2',
+        quota: 5000000,
+        used_quota: 0,
+        request_count: 0,
+        aff_quota: 0,
+        aff_history_quota: 0,
+        aff_count: 0,
+        group: 'default',
+      },
+    } as never)
+    vi.spyOn(walletApi, 'getTopupInfo').mockResolvedValue({
+      success: true,
+      data: {
+        enable_online_topup: false,
+        enable_stripe_topup: false,
+        enable_creem_topup: false,
+        enable_waffo_topup: false,
+        enable_waffo_pancake_topup: false,
+        enable_redemption: false,
+        payment_compliance_confirmed: false,
+        pay_methods: [],
+        min_topup: 1,
+        stripe_min_topup: 1,
+        amount_options: [],
+        discount: {},
+        topup_link: '',
+      },
+    })
+
+    // 1. Suspended L2 with effective_allow_self_online_topup=false MUST show suspended notice, NOT "disabled"
+    const suspendedL2 = {
+      is_agent: true,
+      is_sub_user: false,
+      agent_id: 2,
+      agent_code: 'AG-20002',
+      agent_status: 2,
+      effective_status: 2,
+      level: 2,
+      allow_self_online_topup: true,
+      effective_allow_self_online_topup: false,
+      subdomain_url: 'https://bob.28.al',
+    }
+    const { container, rerender } = render(
+      <QueryClientProvider client={createQueryClient()}>
+        <AgentContactRechargeCard agentInfo={suspendedL2} />
+      </QueryClientProvider>
+    )
+    expect(
+      screen.getByText(
+        'Online self-funding is unavailable while your agent account is inactive or suspended. Please contact your parent agent for assistance.'
+      )
+    ).toBeVisible()
+    expect(container.textContent).not.toMatch(/administrator|operator/i)
+
+    // 2. Active L2 with no payment gateways configured -> parent-agent guidance, zero platform operator/admin copy
+    const activeL2 = {
+      ...suspendedL2,
+      agent_status: 1,
+      effective_status: 1,
+      effective_allow_self_online_topup: true,
+    }
+    rerender(
+      <QueryClientProvider client={createQueryClient()}>
+        <AgentOnlineWallet agentInfo={activeL2} />
+      </QueryClientProvider>
+    )
+    expect(
+      await screen.findByText(
+        'Online top-up is currently unavailable. Please contact your parent agent for quota allocation.'
+      )
+    ).toBeVisible()
+    expect(container.textContent).not.toMatch(/administrator|operator/i)
+  })
+
+  test('TreeReconcilePanel renders batch_update_warning alert and SubAgentsTab blocks non-HTTPS subdomain URLs', async () => {
+    vi.spyOn(agentApi, 'listSubAgents').mockResolvedValue({
+      page: 1,
+      page_size: 20,
+      total: 1,
+      items: [
+        {
+          ...sampleSubAgentRow,
+          subdomain_url: 'http://insecure.28.al',
+        },
+      ],
+    })
+    useAuthStore.getState().auth.setUser({
+      id: 10,
+      username: 'alice_l1',
+      role: ROLE.USER,
+      agent_info: {
+        is_agent: true,
+        is_sub_user: false,
+        agent_id: 1,
+        level: 1,
+        allow_create_sub_agent: true,
+        max_sub_agents: 10,
+        subdomain_url: 'https://alice.28.al',
+      },
+    })
+
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <TreeReconcilePanel
+          report={{ ...sampleTreeReconcile, batch_update_warning: true }}
+        />
+        <AgentSubAgentsTab readOnly={false} directSubAgentCount={1} />
+      </QueryClientProvider>
+    )
+
+    expect(screen.getByText('Batch update mode is enabled')).toBeVisible()
+    expect(await screen.findByText('http://insecure.28.al')).toBeVisible()
+    expect(
+      screen.queryByRole('link', { name: /insecure\.28\.al/ })
+    ).toBeNull()
   })
 })

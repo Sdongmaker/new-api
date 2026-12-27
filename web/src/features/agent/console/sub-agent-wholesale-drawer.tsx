@@ -96,12 +96,15 @@ export function SubAgentWholesaleDrawer(props: SubAgentWholesaleDrawerProps) {
     enabled: props.open && subAgentId > 0,
   })
 
-  const { data: catalog } = useQuery({
+  const catalogQuery = useQuery({
     queryKey: AGENT_QUERY_KEYS.pricingCatalog,
     queryFn: getAgentPricingCatalog,
     enabled: props.open,
     staleTime: 60 * 1000,
   })
+  const catalog = catalogQuery.data
+  const queriesLoading = rulesQuery.isLoading || catalogQuery.isLoading
+  const queriesError = rulesQuery.isError || catalogQuery.isError
 
   const parentCatalogMap = useMemo(() => {
     const map = new Map<
@@ -358,11 +361,16 @@ export function SubAgentWholesaleDrawer(props: SubAgentWholesaleDrawerProps) {
             </Alert>
           )}
 
-          {rulesQuery.isLoading && <LoadingState />}
-          {!rulesQuery.isLoading && rulesQuery.isError && (
-            <ErrorState onRetry={() => void rulesQuery.refetch()} />
+          {queriesLoading && <LoadingState />}
+          {!queriesLoading && queriesError && (
+            <ErrorState
+              onRetry={() => {
+                void rulesQuery.refetch()
+                void catalogQuery.refetch()
+              }}
+            />
           )}
-          {!rulesQuery.isLoading && !rulesQuery.isError && (
+          {!queriesLoading && !queriesError && (
             <>
               <div className='space-y-1.5 rounded-lg border p-3'>
                 <div className='flex items-center justify-between gap-2'>
@@ -557,9 +565,10 @@ export function SubAgentWholesaleDrawer(props: SubAgentWholesaleDrawerProps) {
               disabled={
                 saveMutation.isPending ||
                 hasValidationErrors ||
-                rulesQuery.isLoading ||
-                rulesQuery.isError ||
-                !rulesQuery.data
+                queriesLoading ||
+                queriesError ||
+                !rulesQuery.data ||
+                !catalog
               }
             >
               {saveMutation.isPending

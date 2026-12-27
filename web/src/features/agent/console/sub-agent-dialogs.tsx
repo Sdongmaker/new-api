@@ -25,6 +25,7 @@ import { toast } from 'sonner'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { CopyButton } from '@/components/copy-button'
 import { Dialog } from '@/components/dialog'
+import { ErrorState } from '@/components/error-state'
 import { MultiSelect, type Option } from '@/components/multi-select'
 import { PasswordInput } from '@/components/password-input'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -46,6 +47,7 @@ import { formatQuotaWithCurrency } from '@/lib/currency'
 import { formatNumber } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import { getServerErrorMessage } from '@/lib/server-error-message'
+import { useAuthStore } from '@/stores/auth-store'
 
 import {
   createSubAgent,
@@ -93,6 +95,7 @@ interface CreateSubAgentDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   parentLevel: number
+  parentMaxSubAgents?: number
   rootDomain: string
 }
 
@@ -107,6 +110,15 @@ function CreateSubAgentDialogContent(props: CreateSubAgentDialogProps) {
   const queryClient = useQueryClient()
   const { currency } = useSystemConfig()
   const quotaPerUnit = currency.quotaPerUnit || 500000
+  const storeMaxSubAgents = useAuthStore(
+    (s) => s.auth.user?.agent_info?.max_sub_agents
+  )
+  const effectiveParentMaxSubAgents =
+    props.parentMaxSubAgents ?? storeMaxSubAgents ?? 0
+  const maxAllowedChildSubAgents = Math.min(
+    Math.max(0, effectiveParentMaxSubAgents),
+    100
+  )
   const canGrantSubAgents = props.parentLevel === AGENT_LEVEL.L1
 
   const [username, setUsername] = useState('')
@@ -133,19 +145,27 @@ function CreateSubAgentDialogContent(props: CreateSubAgentDialogProps) {
   const [remark, setRemark] = useState('')
   const [formError, setFormError] = useState<string | null>(null)
 
-  const { data: catalog } = useQuery({
+  const catalogQuery = useQuery({
     queryKey: AGENT_QUERY_KEYS.pricingCatalog,
     queryFn: getAgentPricingCatalog,
     enabled: props.open,
     staleTime: 60 * 1000,
   })
+  const catalog = catalogQuery.data
 
-  const { data: usableGroups = [] } = useQuery({
+  const groupsQuery = useQuery({
     queryKey: AGENT_QUERY_KEYS.agentUsableGroups,
     queryFn: listAgentUsableGroups,
     enabled: props.open,
     staleTime: 5 * 60 * 1000,
   })
+  const usableGroups = useMemo(
+    () => groupsQuery.data ?? [],
+    [groupsQuery.data]
+  )
+  const referenceLoadError = catalogQuery.isError || groupsQuery.isError
+  const catalogUnavailable =
+    catalogQuery.isLoading || catalogQuery.isError || !catalog
 
   const parentEffWholesaleStr =
     catalog?.effective_default_wholesale_ratio ??
@@ -232,12 +252,23 @@ function CreateSubAgentDialogContent(props: CreateSubAgentDialogProps) {
       if (!Number.isInteger(parsedMaxSub) || parsedMaxSub <= 0) {
         throw new Error(t('Max sub-users must be a positive integer'))
       }
-      const parsedMaxSubAgents = canGrantSubAgents ? Number(maxSubAgents) : 0
-      if (
-        canGrantSubAgents &&
-        (!Number.isInteger(parsedMaxSubAgents) || parsedMaxSubAgents < 0)
-      ) {
-        throw new Error(t('Max sub-agents must be a non-negative integer'))
+      const grantSubAgents = canGrantSubAgents && allowCreateSubAgent
+      let resolvedMaxSubAgents = 0
+      if (grantSubAgents) {
+        const parsedMaxSubAgents = Number(maxSubAgents)
+        if (
+          maxAllowedChildSubAgents < 1 ||
+          !Number.isInteger(parsedMaxSubAgents) ||
+          parsedMaxSubAgents < 1 ||
+          parsedMaxSubAgents > maxAllowedChildSubAgents
+        ) {
+          throw new Error(
+            t('Max sub-agents must be an integer between 1 and {{max}}', {
+              max: Math.max(1, maxAllowedChildSubAgents),
+            })
+          )
+        }
+        resolvedMaxSubAgents = parsedMaxSubAgents
       }
       if (initialTransferQuota < 0) {
         throw new Error(
@@ -259,9 +290,8 @@ function CreateSubAgentDialogContent(props: CreateSubAgentDialogProps) {
         allowed_groups: allowedGroups,
         default_sub_user_group: trimmedDefaultGroup,
         max_sub_users: parsedMaxSub,
-        allow_create_sub_agent:
-          canGrantSubAgents && allowCreateSubAgent ? 1 : 0,
-        max_sub_agents: canGrantSubAgents ? parsedMaxSubAgents : 0,
+        allow_create_sub_agent: grantSubAgents ? 1 : 0,
+        max_sub_agents: resolvedMaxSubAgents,
         allow_sub_online_topup: allowSubOnlineTopUp,
         allow_self_online_topup: allowSelfOnlineTopUp,
         initial_transfer_quota: initialTransferQuota,
@@ -313,13 +343,22 @@ function CreateSubAgentDialogContent(props: CreateSubAgentDialogProps) {
               setFormError(null)
               saveMutation.mutate()
             }}
-            disabled={saveMutation.isPending}
+            disabled={saveMutation.isPending || catalogUnavailable}
           >
             {saveMutation.isPending ? t('Creating...') : t('Create Sub-Agent')}
           </Button>
         </>
       }
     >
+      {referenceLoadError && (
+        <ErrorState
+          onRetry={() => {
+            void catalogQuery.refetch()
+            void groupsQuery.refetch()
+          }}
+        />
+      )}
+
       {formError && (
         <div className='bg-destructive/10 text-destructive rounded-md border border-destructive/30 px-3 py-2 text-sm'>
           {formError}
@@ -514,17 +553,32 @@ function CreateSubAgentDialogContent(props: CreateSubAgentDialogProps) {
                   {t('Allow Creating Sub-Agents')}
                 </Label>
                 <p className='text-muted-foreground text-xs'>
-                  {t('Permit this L2 sub-agent to create Level-3 sub-agents.')}
+                  {maxAllowedChildSubAgents < 1
+                    ? t('Your account sub-agent limit does not permit delegation.')
+                    : t('Permit this L2 sub-agent to create Level-3 sub-agents.')}
                 </p>
               </div>
               <Switch
                 id='subag-allow-children'
-                disabled={saveMutation.isPending}
+                disabled={
+                  saveMutation.isPending || maxAllowedChildSubAgents < 1
+                }
                 checked={allowCreateSubAgent}
                 onCheckedChange={(checked) => {
                   setAllowCreateSubAgent(checked)
-                  if (checked && Number(maxSubAgents) <= 0) {
-                    setMaxSubAgents('10')
+                  if (checked) {
+                    const current = Number(maxSubAgents)
+                    if (
+                      !Number.isInteger(current) ||
+                      current < 1 ||
+                      current > maxAllowedChildSubAgents
+                    ) {
+                      setMaxSubAgents(
+                        String(
+                          Math.min(10, Math.max(1, maxAllowedChildSubAgents))
+                        )
+                      )
+                    }
                   }
                 }}
               />
@@ -536,11 +590,23 @@ function CreateSubAgentDialogContent(props: CreateSubAgentDialogProps) {
               <Input
                 id='subag-max-children'
                 type='number'
-                min={0}
-                disabled={saveMutation.isPending || !allowCreateSubAgent}
+                min={1}
+                max={Math.max(1, maxAllowedChildSubAgents)}
+                disabled={
+                  saveMutation.isPending ||
+                  !allowCreateSubAgent ||
+                  maxAllowedChildSubAgents < 1
+                }
                 value={maxSubAgents}
                 onChange={(e) => setMaxSubAgents(e.target.value)}
               />
+              {maxAllowedChildSubAgents >= 1 && (
+                <p className='text-muted-foreground text-xs'>
+                  {t('Allowed range: 1–{{max}}', {
+                    max: maxAllowedChildSubAgents,
+                  })}
+                </p>
+              )}
             </div>
           </div>
         )}
@@ -643,6 +709,7 @@ interface EditSubAgentDialogProps {
   onOpenChange: (open: boolean) => void
   subAgent: SubAgentRow | null
   parentLevel: number
+  parentMaxSubAgents?: number
 }
 
 export function EditSubAgentDialog(props: EditSubAgentDialogProps) {
@@ -654,6 +721,7 @@ export function EditSubAgentDialog(props: EditSubAgentDialogProps) {
       onOpenChange={props.onOpenChange}
       subAgent={props.subAgent}
       parentLevel={props.parentLevel}
+      parentMaxSubAgents={props.parentMaxSubAgents}
     />
   )
 }
@@ -663,9 +731,19 @@ function EditSubAgentDialogContent(props: {
   onOpenChange: (open: boolean) => void
   subAgent: SubAgentRow
   parentLevel: number
+  parentMaxSubAgents?: number
 }) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
+  const storeMaxSubAgents = useAuthStore(
+    (s) => s.auth.user?.agent_info?.max_sub_agents
+  )
+  const effectiveParentMaxSubAgents =
+    props.parentMaxSubAgents ?? storeMaxSubAgents ?? 0
+  const maxAllowedChildSubAgents = Math.min(
+    Math.max(0, effectiveParentMaxSubAgents),
+    100
+  )
   const canGrantSubAgents =
     props.parentLevel === AGENT_LEVEL.L1 &&
     props.subAgent.level < AGENT_LEVEL.L3
@@ -723,19 +801,27 @@ function EditSubAgentDialogContent(props: {
     props.subAgent.status === AGENT_STATUS.ACTIVE &&
     Number(status) !== AGENT_STATUS.ACTIVE
 
-  const { data: catalog } = useQuery({
+  const catalogQuery = useQuery({
     queryKey: AGENT_QUERY_KEYS.pricingCatalog,
     queryFn: getAgentPricingCatalog,
     enabled: props.open,
     staleTime: 60 * 1000,
   })
+  const catalog = catalogQuery.data
 
-  const { data: usableGroups = [] } = useQuery({
+  const groupsQuery = useQuery({
     queryKey: AGENT_QUERY_KEYS.agentUsableGroups,
     queryFn: listAgentUsableGroups,
     enabled: props.open,
     staleTime: 5 * 60 * 1000,
   })
+  const usableGroups = useMemo(
+    () => groupsQuery.data ?? [],
+    [groupsQuery.data]
+  )
+  const referenceLoadError = catalogQuery.isError || groupsQuery.isError
+  const catalogUnavailable =
+    catalogQuery.isLoading || catalogQuery.isError || !catalog
 
   const parentEffWholesaleNum =
     parsePositiveDecimal(
@@ -798,12 +884,23 @@ function EditSubAgentDialogContent(props: {
       if (!Number.isInteger(parsedMaxSub) || parsedMaxSub <= 0) {
         throw new Error(t('Max sub-users must be a positive integer'))
       }
-      const parsedMaxSubAgents = canGrantSubAgents ? Number(maxSubAgents) : 0
-      if (
-        canGrantSubAgents &&
-        (!Number.isInteger(parsedMaxSubAgents) || parsedMaxSubAgents < 0)
-      ) {
-        throw new Error(t('Max sub-agents must be a non-negative integer'))
+      const grantSubAgents = canGrantSubAgents && allowCreateSubAgent
+      let resolvedMaxSubAgents = 0
+      if (grantSubAgents) {
+        const parsedMaxSubAgents = Number(maxSubAgents)
+        if (
+          maxAllowedChildSubAgents < 1 ||
+          !Number.isInteger(parsedMaxSubAgents) ||
+          parsedMaxSubAgents < 1 ||
+          parsedMaxSubAgents > maxAllowedChildSubAgents
+        ) {
+          throw new Error(
+            t('Max sub-agents must be an integer between 1 and {{max}}', {
+              max: Math.max(1, maxAllowedChildSubAgents),
+            })
+          )
+        }
+        resolvedMaxSubAgents = parsedMaxSubAgents
       }
 
       return updateSubAgent(props.subAgent.id, {
@@ -814,9 +911,8 @@ function EditSubAgentDialogContent(props: {
         allowed_groups: allowedGroups,
         default_sub_user_group: trimmedDefaultGroup,
         max_sub_users: parsedMaxSub,
-        allow_create_sub_agent:
-          canGrantSubAgents && allowCreateSubAgent ? 1 : 0,
-        max_sub_agents: canGrantSubAgents ? parsedMaxSubAgents : 0,
+        allow_create_sub_agent: grantSubAgents ? 1 : 0,
+        max_sub_agents: resolvedMaxSubAgents,
         brand_name: brandName.trim(),
         logo_url: logoUrl.trim(),
         contact_info: contactInfo.trim(),
@@ -888,13 +984,22 @@ function EditSubAgentDialogContent(props: {
               type='button'
               variant={isStatusDowngrade ? 'destructive' : 'default'}
               onClick={handleSubmitClick}
-              disabled={saveMutation.isPending}
+              disabled={saveMutation.isPending || catalogUnavailable}
             >
               {saveMutation.isPending ? t('Saving...') : t('Save Changes')}
             </Button>
           </>
         }
       >
+        {referenceLoadError && (
+          <ErrorState
+            onRetry={() => {
+              void catalogQuery.refetch()
+              void groupsQuery.refetch()
+            }}
+          />
+        )}
+
         {formError && (
           <div className='bg-destructive/10 text-destructive rounded-md border border-destructive/30 px-3 py-2 text-sm'>
             {formError}
@@ -1042,17 +1147,33 @@ function EditSubAgentDialogContent(props: {
                     {t('Allow Creating Sub-Agents')}
                   </Label>
                   <p className='text-muted-foreground text-xs'>
-                    {t('Permit this L2 sub-agent to create Level-3 sub-agents.')}
+                    {maxAllowedChildSubAgents < 1
+                      ? t('Your account sub-agent limit does not permit delegation.')
+                      : t('Permit this L2 sub-agent to create Level-3 sub-agents.')}
                   </p>
                 </div>
                 <Switch
                   id='edit-subag-allow-children'
-                  disabled={saveMutation.isPending}
+                  disabled={
+                    saveMutation.isPending ||
+                    (!allowCreateSubAgent && maxAllowedChildSubAgents < 1)
+                  }
                   checked={allowCreateSubAgent}
                   onCheckedChange={(checked) => {
                     setAllowCreateSubAgent(checked)
-                    if (checked && Number(maxSubAgents) <= 0) {
-                      setMaxSubAgents('10')
+                    if (checked) {
+                      const current = Number(maxSubAgents)
+                      if (
+                        !Number.isInteger(current) ||
+                        current < 1 ||
+                        current > maxAllowedChildSubAgents
+                      ) {
+                        setMaxSubAgents(
+                          String(
+                            Math.min(10, Math.max(1, maxAllowedChildSubAgents))
+                          )
+                        )
+                      }
                     }
                   }}
                 />
@@ -1064,11 +1185,23 @@ function EditSubAgentDialogContent(props: {
                 <Input
                   id='edit-subag-max-children'
                   type='number'
-                  min={0}
-                  disabled={saveMutation.isPending || !allowCreateSubAgent}
+                  min={1}
+                  max={Math.max(1, maxAllowedChildSubAgents)}
+                  disabled={
+                    saveMutation.isPending ||
+                    !allowCreateSubAgent ||
+                    maxAllowedChildSubAgents < 1
+                  }
                   value={maxSubAgents}
                   onChange={(e) => setMaxSubAgents(e.target.value)}
                 />
+                {maxAllowedChildSubAgents >= 1 && (
+                  <p className='text-muted-foreground text-xs'>
+                    {t('Allowed range: 1–{{max}}', {
+                      max: maxAllowedChildSubAgents,
+                    })}
+                  </p>
+                )}
               </div>
             </div>
           )}
@@ -1454,6 +1587,11 @@ function SubAgentQuotaDialogContent(props: {
           }}
           placeholder={unit === 'usd' ? '10.00' : '5000000'}
         />
+        {amountInput.trim() !== '' && parsedQuota === null && (
+          <p className='text-destructive text-xs'>
+            {t('Please enter a valid positive number')}
+          </p>
+        )}
         {parsedQuota !== null && parsedQuota > 0 && (
           <p className='text-muted-foreground text-xs tabular-nums'>
             {t('Converted')}:{' '}

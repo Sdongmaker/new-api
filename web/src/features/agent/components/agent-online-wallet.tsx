@@ -55,6 +55,7 @@ import { getSelf } from '@/lib/api'
 import { parseHeaderNavModulesFromStatus } from '@/lib/nav-modules'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
+import { AGENT_STATUS } from '../constants'
 import { resolveWalletPayableCurrencySymbol } from '../lib/helpers'
 import type { SelfAgentInfo } from '../types'
 import { AgentContactRechargeCard } from './agent-contact-recharge-card'
@@ -228,10 +229,36 @@ export function AgentOnlineWallet(props: AgentOnlineWalletProps) {
   }
 
   const isAgent = props.agentInfo.is_agent
-  const isSelfOnlineTopUpDisabled =
+  const isSubLevelAgent = isAgent && (props.agentInfo.level ?? 1) > 1
+  const effectiveStatus =
+    props.agentInfo.effective_status ??
+    props.agentInfo.agent_status ??
+    AGENT_STATUS.ACTIVE
+  const isAgentRestricted =
     isAgent &&
-    (props.agentInfo.effective_allow_self_online_topup === false ||
+    (effectiveStatus !== AGENT_STATUS.ACTIVE ||
+      props.agentInfo.effective_allow_self_online_topup === false ||
       props.agentInfo.allow_self_online_topup === false)
+  let agentOnlineNotice = t(
+    'Online self-funding credits your agent wallet directly at the platform base rate (identical to administrator funding). Wholesale profit margins settle automatically into your wallet as customers consume API quota.'
+  )
+  if (isSubLevelAgent) {
+    agentOnlineNotice = t(
+      'Online self-funding credits your agent wallet directly at your current wholesale rate. Profit margins from your customers and sub-agents settle automatically into your wallet.'
+    )
+  }
+  let unavailableTopupMessage = t(
+    'Online top-up is currently unavailable. Please use the agent contact information below to recharge.'
+  )
+  if (isSubLevelAgent) {
+    unavailableTopupMessage = t(
+      'Online top-up is currently unavailable. Please contact your parent agent for quota allocation.'
+    )
+  } else if (isAgent) {
+    unavailableTopupMessage = t(
+      'Online top-up is currently unavailable. Please contact the platform operator to fund your agent wallet.'
+    )
+  }
   const headerNav = parseHeaderNavModulesFromStatus(
     status as Record<string, unknown> | null
   )
@@ -269,7 +296,7 @@ export function AgentOnlineWallet(props: AgentOnlineWalletProps) {
               />
             )}
 
-            {isSelfOnlineTopUpDisabled ? (
+            {isAgentRestricted ? (
               <AgentContactRechargeCard agentInfo={props.agentInfo} />
             ) : (
               <>
@@ -282,11 +309,7 @@ export function AgentOnlineWallet(props: AgentOnlineWalletProps) {
                   </AlertTitle>
                   <AlertDescription className='flex flex-wrap items-center gap-x-2 gap-y-1'>
                     {isAgent ? (
-                      <span>
-                        {t(
-                          'Online self-funding credits your agent wallet directly at the platform base rate (identical to administrator funding). Wholesale profit margins settle automatically into your wallet as customers consume API quota.'
-                        )}
-                      </span>
+                      <span>{agentOnlineNotice}</span>
                     ) : (
                       <>
                         <span>
@@ -360,13 +383,7 @@ export function AgentOnlineWallet(props: AgentOnlineWalletProps) {
                     >
                       <Alert>
                         <AlertDescription>
-                          {isAgent
-                            ? t(
-                                'Online top-up is currently unavailable. Please contact the platform operator to fund your agent wallet.'
-                              )
-                            : t(
-                                'Online top-up is currently unavailable. Please use the agent contact information below to recharge.'
-                              )}
+                          {unavailableTopupMessage}
                         </AlertDescription>
                       </Alert>
                     </TitledCard>

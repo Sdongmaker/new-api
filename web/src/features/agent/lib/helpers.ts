@@ -178,15 +178,21 @@ export function validateSubdomainPrefix(
   return { valid: true, normalized }
 }
 
-export function validateHttpsLogoUrl(raw: string): boolean {
-  const trimmed = raw.trim()
-  if (!trimmed) return true
+export function isSafeHttpsUrl(raw?: string | null): boolean {
+  const trimmed = (raw ?? '').trim()
+  if (!trimmed) return false
   try {
     const parsed = new URL(trimmed)
     return parsed.protocol === 'https:' && parsed.hostname.length > 0
   } catch {
     return false
   }
+}
+
+export function validateHttpsLogoUrl(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed) return true
+  return isSafeHttpsUrl(trimmed)
 }
 
 export function parseQuotaFromInput(
@@ -381,6 +387,7 @@ export function buildLedgerCsv(rows: readonly AgentLedger[]): string {
     'ID',
     'Type',
     'SubUserID',
+    'RelatedAgentID',
     'AmountQuota',
     'AgentQuotaBefore',
     'AgentQuotaAfter',
@@ -394,16 +401,19 @@ export function buildLedgerCsv(rows: readonly AgentLedger[]): string {
   ]
   const lines = [headers.join(',')]
   for (const row of rows) {
+    const isMaskedCounterparty =
+      row.type === 'parent_fund' || row.type === 'parent_recall'
     lines.push(
       [
         row.id,
         row.type,
         row.sub_user_id,
+        row.related_agent_id ?? 0,
         row.amount,
         row.agent_quota_before,
         row.agent_quota_after,
-        row.sub_quota_before,
-        row.sub_quota_after,
+        isMaskedCounterparty ? '' : row.sub_quota_before,
+        isMaskedCounterparty ? '' : row.sub_quota_after,
         row.idempotency_key,
         row.operator_role,
         row.ref_id,

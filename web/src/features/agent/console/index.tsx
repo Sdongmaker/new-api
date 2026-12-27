@@ -41,6 +41,7 @@ import {
   AGENT_STATUS_META,
   type AgentConsoleTab,
 } from '../constants'
+import { isSafeHttpsUrl } from '../lib/helpers'
 import { AgentAuditLogsTab } from './audit-logs-tab'
 import { AgentLedgerTab } from './ledger-tab'
 import { AgentOverviewTab } from './overview-tab'
@@ -154,20 +155,22 @@ export function AgentConsole(props: AgentConsoleProps) {
               tooltip={t('Copy domain')}
             />
           </div>
-          <Button
-            variant='outline'
-            size='sm'
-            render={
-              <a
-                href={agentInfo.subdomain_url}
-                target='_blank'
-                rel='noopener noreferrer'
-              />
-            }
-          >
-            <ExternalLink className='size-3.5' aria-hidden='true' />
-            {t('Open My Site')}
-          </Button>
+          {!isSuspended && isSafeHttpsUrl(agentInfo.subdomain_url) && (
+            <Button
+              variant='outline'
+              size='sm'
+              render={
+                <a
+                  href={agentInfo.subdomain_url}
+                  target='_blank'
+                  rel='noopener noreferrer'
+                />
+              }
+            >
+              <ExternalLink className='size-3.5' aria-hidden='true' />
+              {t('Open My Site')}
+            </Button>
+          )}
         </SectionPageLayout.Actions>
       )}
 

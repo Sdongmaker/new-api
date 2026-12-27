@@ -79,7 +79,10 @@ import {
   AGENT_STATUS,
   AGENT_STATUS_META,
 } from '../constants'
-import { extractRootDomainFromSubdomainUrl } from '../lib/helpers'
+import {
+  extractRootDomainFromSubdomainUrl,
+  isSafeHttpsUrl,
+} from '../lib/helpers'
 import { formatRatioNumber } from '../lib/pricing'
 import type { SubAgentRow } from '../types'
 import {
@@ -214,15 +217,21 @@ export function AgentSubAgentsTab(props: AgentSubAgentsTabProps) {
         header: t('Dedicated Domain'),
         cell: (row) => (
           <div className='flex items-center gap-1'>
-            <a
-              href={row.subdomain_url}
-              target='_blank'
-              rel='noopener noreferrer'
-              className='bg-muted hover:text-primary inline-flex max-w-44 items-center gap-1 truncate rounded px-1.5 py-0.5 font-mono text-xs underline-offset-2 hover:underline'
-            >
-              <span className='truncate'>{row.subdomain_url}</span>
-              <ExternalLink className='size-3 shrink-0' aria-hidden='true' />
-            </a>
+            {isSafeHttpsUrl(row.subdomain_url) ? (
+              <a
+                href={row.subdomain_url}
+                target='_blank'
+                rel='noopener noreferrer'
+                className='bg-muted hover:text-primary inline-flex max-w-44 items-center gap-1 truncate rounded px-1.5 py-0.5 font-mono text-xs underline-offset-2 hover:underline'
+              >
+                <span className='truncate'>{row.subdomain_url}</span>
+                <ExternalLink className='size-3 shrink-0' aria-hidden='true' />
+              </a>
+            ) : (
+              <code className='bg-muted max-w-44 truncate rounded px-1.5 py-0.5 font-mono text-xs'>
+                {row.subdomain_url}
+              </code>
+            )}
             <CopyButton
               value={row.subdomain_url}
               size='sm'
@@ -505,6 +514,7 @@ export function AgentSubAgentsTab(props: AgentSubAgentsTabProps) {
         open={createOpen}
         onOpenChange={setCreateOpen}
         parentLevel={parentLevel}
+        parentMaxSubAgents={maxSubAgents}
         rootDomain={rootDomain}
       />
 
@@ -515,6 +525,7 @@ export function AgentSubAgentsTab(props: AgentSubAgentsTabProps) {
         }}
         subAgent={editingSubAgent}
         parentLevel={parentLevel}
+        parentMaxSubAgents={maxSubAgents}
       />
 
       <SubAgentQuotaDialog
