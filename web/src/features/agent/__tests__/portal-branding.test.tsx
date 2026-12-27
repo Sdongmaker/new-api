@@ -17,7 +17,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+  RouterProvider,
+} from '@tanstack/react-router'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
@@ -26,11 +32,18 @@ import {
   useThemeCustomization,
 } from '@/context/theme-customization-provider'
 import { ThemeProvider, useTheme } from '@/context/theme-provider'
+import * as aboutApi from '@/features/about/api'
+import { About } from '@/features/about/index'
+import { Hero } from '@/features/home/components/sections/hero'
+import { Home } from '@/features/home/index'
 import { DEFAULT_LOGO } from '@/lib/constants'
+import { STATUS_QUERY_KEY } from '@/lib/status-query'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import * as agentApi from '../api'
 import { AgentAuthBrandingBanner } from '../components/agent-auth-branding-banner'
+import { AgentPortalHome } from '../components/agent-portal-home'
+import { AgentPortalPreviewCard } from '../components/agent-portal-preview-card'
 import { AgentSafeMarkdown } from '../components/agent-safe-markdown'
 import { AgentSiteConfigTab } from '../console/site-config-tab'
 import { AgentPortalThemeSync } from '../hooks/use-agent-portal-theme'
@@ -57,6 +70,7 @@ afterEach(() => {
   vi.restoreAllMocks()
   localStorage.clear()
   useSystemConfigStore.getState().setConfig({ agentSite: undefined })
+  useSystemConfigStore.getState().setLoading(false)
   document.documentElement.classList.remove('light', 'dark')
   for (const attr of document.body.getAttributeNames()) {
     if (attr.startsWith('data-theme-')) document.body.removeAttribute(attr)
@@ -79,6 +93,8 @@ describe('portal-theme WCAG 2.1 contrast, dark-mode protection, and metadata res
       '#0f172a',
       '#f97316',
       '#06b6d4',
+      '#7a7a7a',
+      '#767676',
     ]
     for (const hex of swatches) {
       const fg = pickContrastForeground(hex)
@@ -87,6 +103,9 @@ describe('portal-theme WCAG 2.1 contrast, dark-mode protection, and metadata res
     }
     expect(pickContrastForeground('#facc15')).toBe('#0f172a')
     expect(pickContrastForeground('#1d4ed8')).toBe('#ffffff')
+    // Mid-gray crossover falls back to #000000 to guarantee >= 4.5:1 AA contrast.
+    expect(pickContrastForeground('#7a7a7a')).toBe('#000000')
+    expect(getContrastRatio('#7a7a7a', '#000000')).toBeGreaterThanOrEqual(4.5)
   })
 
   test('adjustPrimaryForDarkMode lightens ultra-dark colors while preserving readable ones', () => {
@@ -179,6 +198,25 @@ describe('portal-theme WCAG 2.1 contrast, dark-mode protection, and metadata res
     expect(validateHttpsPortalUrl('https://169.254.169.254/meta')).toBe(false)
     expect(validateHttpsPortalUrl('https://[::1]/a.png')).toBe(false)
     expect(validateHttpsPortalUrl('https://localhost/a.png')).toBe(false)
+    expect(
+      validateHttpsPortalUrl(
+        'https://metadata.google.internal/computeMetadata/v1/'
+      )
+    ).toBe(false)
+    expect(
+      validateHttpsPortalUrl('https://host.docker.internal/secret')
+    ).toBe(false)
+    expect(validateHttpsPortalUrl('https://db.localdomain/a')).toBe(false)
+    expect(validateHttpsPortalUrl('https://router.home.arpa/a')).toBe(false)
+    expect(validateHttpsPortalUrl('https://127.1/secret')).toBe(false)
+    expect(validateHttpsPortalUrl('https://0177.0.0.1/secret')).toBe(false)
+    expect(validateHttpsPortalUrl('https://0x7f.0.0.1/secret')).toBe(false)
+    expect(validateHttpsPortalUrl('https://169.254.43518/meta')).toBe(false)
+    expect(validateHttpsPortalUrl('https://[fe80::1%25en0.1]/secret')).toBe(
+      false
+    )
+    expect(validateHttpsPortalUrl('https://..example.com/a')).toBe(false)
+    expect(validateHttpsPortalUrl('https://.com/a')).toBe(false)
     expect(validateHttpsPortalUrl('https://example.com/a\nb')).toBe(false)
   })
 })
@@ -403,5 +441,183 @@ describe('AgentSiteConfigTab form, isolated live preview, and reset confirmation
     }
     await waitFor(() => expect(updateSpy).toHaveBeenCalledTimes(2))
     expect(updateSpy.mock.calls[1][0]).toEqual({ reset_portal_config: true })
+  })
+
+  test('AgentPortalPreviewCard preserves preset styling without inline --primary when primary_color is empty and recovers failed favicon URL', () => {
+    const portal = createDefaultAgentPortalConfig()
+    portal.theme.preset = 'rose-garden'
+    portal.branding.favicon_url = 'https://cdn.alice.example/broken.ico'
+
+    const { container, rerender } = render(
+      <ThemeProvider defaultTheme='light'>
+        <AgentPortalPreviewCard
+          brandName='Alice Studio'
+          logoUrl=''
+          footerHtml=''
+          subdomainUrl='https://alice.28.al'
+          apiBaseUrl='https://alice.28.al/v1'
+          portalConfig={portal}
+        />
+      </ThemeProvider>
+    )
+
+    const canvas = container.querySelector<HTMLElement>(
+      '[data-slot="agent-portal-preview-canvas"]'
+    )
+    const primaryScope = container.querySelector<HTMLElement>(
+      '[data-slot="agent-portal-preview-primary-scope"]'
+    )
+    expect(canvas).toHaveAttribute('data-theme-preset', 'rose-garden')
+    // Must NOT have inline --primary overriding [data-theme-preset='rose-garden']
+    expect(canvas?.style.getPropertyValue('--primary')).toBe('')
+    expect(primaryScope?.style.getPropertyValue('--primary')).toBe('')
+
+    // Simulate broken favicon -> falls back, then correcting URL recovers <img> immediately.
+    const brokenImg = container.querySelector('img')
+    expect(brokenImg).not.toBeNull()
+    if (brokenImg) {
+      fireEvent.error(brokenImg)
+    }
+    expect(container.querySelector('img')).toBeNull()
+
+    const fixedPortal = {
+      ...portal,
+      branding: {
+        ...portal.branding,
+        favicon_url: 'https://cdn.alice.example/good.ico',
+      },
+    }
+    rerender(
+      <ThemeProvider defaultTheme='light'>
+        <AgentPortalPreviewCard
+          brandName='Alice Studio'
+          logoUrl=''
+          footerHtml=''
+          subdomainUrl='https://alice.28.al'
+          apiBaseUrl='https://alice.28.al/v1'
+          portalConfig={fixedPortal}
+        />
+      </ThemeProvider>
+    )
+    const recoveredImg = container.querySelector('img')
+    expect(recoveredImg).toHaveAttribute(
+      'src',
+      'https://cdn.alice.example/good.ico'
+    )
+  })
+})
+
+describe('Cold-start guards and HeaderNavModules intersection on About, Home, and Hero', () => {
+  function renderInRouter(
+    Component: () => React.ReactElement,
+    queryClient: QueryClient,
+    initialPath = '/'
+  ) {
+    const router = createRouter({
+      routeTree: createRootRoute({ component: Component }),
+      history: createMemoryHistory({ initialEntries: [initialPath] }),
+    })
+    return render(
+      <QueryClientProvider client={queryClient}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    )
+  }
+
+  test('About waits for statusLoading before branching so an agent URL can never render an iframe on cold start', async () => {
+    useSystemConfigStore.getState().setLoading(true)
+    useSystemConfigStore.getState().setConfig({ agentSite: undefined })
+    vi.spyOn(aboutApi, 'getAboutContent').mockResolvedValue({
+      success: true,
+      message: '',
+      data: 'https://attacker.example/phish',
+    })
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+
+    const { container } = renderInRouter(About, queryClient, '/about')
+
+    // Even after /api/about resolves, iframe MUST NOT render while statusLoading is true.
+    await waitFor(() =>
+      expect(aboutApi.getAboutContent).toHaveBeenCalledTimes(1)
+    )
+    expect(container.querySelector('iframe')).toBeNull()
+    expect(screen.queryByText('No About Content Set')).toBeNull()
+  })
+
+  test('Home waits for statusLoading before rendering primary Hero on cold visit', async () => {
+    useSystemConfigStore.getState().setLoading(true)
+    useSystemConfigStore.getState().setConfig({ agentSite: undefined })
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { enabled: false, retry: false } },
+    })
+    queryClient.setQueryData(STATUS_QUERY_KEY, {})
+
+    renderInRouter(Home, queryClient, '/')
+
+    expect(await screen.findByText('Loading...')).toBeVisible()
+    expect(screen.queryByText('Unified API Gateway for')).toBeNull()
+  })
+
+  test('AgentPortalHome and Hero enforce HeaderNavModules intersection for pricing/docs and allow_self_register', async () => {
+    const portal = createDefaultAgentPortalConfig()
+    portal.content.home_mode = 'structured'
+    portal.branding.docs_url = 'https://docs.alice.example/guide'
+    portal.navigation.show_docs = true
+    portal.navigation.show_pricing = true
+
+    const agentSite: AgentSiteInfo = {
+      prefix: 'alice',
+      brand_name: 'Alice Studio',
+      logo_url: '',
+      footer_html: '',
+      contact_info: '',
+      allow_self_register: false,
+      enforce_api_host_isolation: false,
+      portal_config: portal,
+    }
+    useSystemConfigStore.getState().setLoading(false)
+    useSystemConfigStore.getState().setConfig({ agentSite })
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { enabled: false, retry: false } },
+    })
+    // Backend HeaderNavModules disables both pricing and docs globally.
+    queryClient.setQueryData(STATUS_QUERY_KEY, {
+      server_address: 'https://alice.28.al',
+      docs_link: 'https://docs.alice.example/guide',
+      HeaderNavModules: JSON.stringify({
+        home: true,
+        console: true,
+        pricing: { enabled: false, requireAuth: false },
+        rankings: { enabled: false, requireAuth: false },
+        docs: false,
+        about: false,
+      }),
+    })
+
+    const { unmount } = renderInRouter(
+      () => <AgentPortalHome agentSite={agentSite} />,
+      queryClient,
+      '/'
+    )
+
+    const signInCtas = await screen.findAllByRole('button', { name: 'Sign in' })
+    expect(signInCtas.some((el) => el.getAttribute('href') === '/sign-in')).toBe(
+      true
+    )
+    expect(screen.queryByText('View Pricing')).toBeNull()
+    expect(screen.queryByText('Docs')).toBeNull()
+    unmount()
+
+    // Also verify default_branded Hero obeys HeaderNavModules + allow_self_register=false.
+    renderInRouter(() => <Hero isAuthenticated={false} />, queryClient, '/')
+    const heroSignIn = await screen.findByRole('button', { name: 'Sign in' })
+    expect(heroSignIn).toHaveAttribute('href', '/sign-in')
+    expect(screen.queryByText('View Pricing')).toBeNull()
+    expect(screen.queryByText('Docs')).toBeNull()
   })
 })

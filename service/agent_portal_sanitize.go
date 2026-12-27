@@ -2,7 +2,7 @@ package service
 
 import (
 	"io"
-	"net"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
@@ -33,77 +33,117 @@ const (
 	MaxAgentPortalEndpointLabelLen  = 60
 	MaxAgentPortalEndpointDescLen   = 160
 	MaxAgentPortalModelLen          = 100
+	maxHTMLStripIterations          = 10
 )
 
 var (
 	agentPortalHexColorRegex = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
 	agentPortalModelRegex    = regexp.MustCompile(`^[a-zA-Z0-9._:/-]+$`)
+	agentDNSLabelRegex       = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+	agentAlphaTLDRegex       = regexp.MustCompile(`^[a-z]{2,63}$`)
+	agentPunycodeTLDRegex    = regexp.MustCompile(`^xn--[a-z0-9][a-z0-9-]{0,57}[a-z0-9]$`)
 
-	agentPrivateIPv4Nets = []net.IPNet{
-		{IP: net.IPv4(0, 0, 0, 0), Mask: net.CIDRMask(8, 32)},
-		{IP: net.IPv4(10, 0, 0, 0), Mask: net.CIDRMask(8, 32)},
-		{IP: net.IPv4(100, 64, 0, 0), Mask: net.CIDRMask(10, 32)},
-		{IP: net.IPv4(127, 0, 0, 0), Mask: net.CIDRMask(8, 32)},
-		{IP: net.IPv4(169, 254, 0, 0), Mask: net.CIDRMask(16, 32)},
-		{IP: net.IPv4(172, 16, 0, 0), Mask: net.CIDRMask(12, 32)},
-		{IP: net.IPv4(192, 0, 0, 0), Mask: net.CIDRMask(24, 32)},
-		{IP: net.IPv4(192, 0, 2, 0), Mask: net.CIDRMask(24, 32)},
-		{IP: net.IPv4(192, 168, 0, 0), Mask: net.CIDRMask(16, 32)},
-		{IP: net.IPv4(198, 18, 0, 0), Mask: net.CIDRMask(15, 32)},
-		{IP: net.IPv4(198, 51, 100, 0), Mask: net.CIDRMask(24, 32)},
-		{IP: net.IPv4(203, 0, 113, 0), Mask: net.CIDRMask(24, 32)},
-		{IP: net.IPv4(224, 0, 0, 0), Mask: net.CIDRMask(4, 32)},
-		{IP: net.IPv4(240, 0, 0, 0), Mask: net.CIDRMask(4, 32)},
-		{IP: net.IPv4(255, 255, 255, 255), Mask: net.CIDRMask(32, 32)},
+	blockedInternalHostSuffixes = []string{
+		".localhost",
+		".local",
+		".internal",
+		".localdomain",
+		".home.arpa",
 	}
 
-	agentPrivateIPv6Nets = func() []net.IPNet {
-		cidrs := []string{
-			"::/128",
-			"::1/128",
-			"::ffff:0:0/96",
-			"64:ff9b::/96",
-			"100::/64",
-			"2001::/23",
-			"2001:db8::/32",
-			"fc00::/7",
-			"fe80::/10",
-			"ff00::/8",
-		}
-		nets := make([]net.IPNet, 0, len(cidrs))
-		for _, c := range cidrs {
-			if _, n, err := net.ParseCIDR(c); err == nil && n != nil {
-				nets = append(nets, *n)
-			}
-		}
-		return nets
-	}()
+	agentPrivateIPv4Prefixes = mustParsePrefixes([]string{
+		"0.0.0.0/8",
+		"10.0.0.0/8",
+		"100.64.0.0/10",
+		"127.0.0.0/8",
+		"169.254.0.0/16",
+		"172.16.0.0/12",
+		"192.0.0.0/24",
+		"192.0.2.0/24",
+		"192.168.0.0/16",
+		"198.18.0.0/15",
+		"198.51.100.0/24",
+		"203.0.113.0/24",
+		"224.0.0.0/4",
+		"240.0.0.0/4",
+		"255.255.255.255/32",
+	})
+
+	agentPrivateIPv6Prefixes = mustParsePrefixes([]string{
+		"::/128",
+		"::1/128",
+		"::ffff:0:0/96",
+		"64:ff9b::/96",
+		"100::/64",
+		"2001::/23",
+		"2001:db8::/32",
+		"fc00::/7",
+		"fe80::/10",
+		"ff00::/8",
+	})
 )
 
-func isPrivateOrReservedAgentIP(ip net.IP) bool {
-	if ip == nil || ip.IsUnspecified() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() || ip.IsPrivate() {
+func mustParsePrefixes(cidrs []string) []netip.Prefix {
+	out := make([]netip.Prefix, 0, len(cidrs))
+	for _, c := range cidrs {
+		if p, err := netip.ParsePrefix(c); err == nil {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func isPrivateOrReservedAgentAddr(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
 		return true
 	}
-	if v4 := ip.To4(); v4 != nil {
-		for _, n := range agentPrivateIPv4Nets {
-			if n.Contains(v4) {
+	unmapped := addr.Unmap()
+	if unmapped.IsUnspecified() ||
+		unmapped.IsLoopback() ||
+		unmapped.IsPrivate() ||
+		unmapped.IsLinkLocalUnicast() ||
+		unmapped.IsLinkLocalMulticast() ||
+		unmapped.IsInterfaceLocalMulticast() ||
+		unmapped.IsMulticast() {
+		return true
+	}
+	if unmapped.Is4() {
+		for _, p := range agentPrivateIPv4Prefixes {
+			if p.Contains(unmapped) {
 				return true
 			}
 		}
 		return false
 	}
-	for _, n := range agentPrivateIPv6Nets {
-		if n.Contains(ip) {
+	for _, p := range agentPrivateIPv6Prefixes {
+		if p.Contains(unmapped) {
 			return true
 		}
 	}
 	return false
 }
 
+func isValidPublicDNSHostname(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, label := range labels {
+		if !agentDNSLabelRegex.MatchString(label) {
+			return false
+		}
+	}
+	tld := labels[len(labels)-1]
+	return agentAlphaTLDRegex.MatchString(tld) || agentPunycodeTLDRegex.MatchString(tld)
+}
+
 // ValidateAgentHTTPSURL validates an optional agent portal URL (logo_url, favicon_url, docs_url).
 // Empty strings are allowed. Non-empty URLs must use https://, have a valid public host,
-// contain no userinfo or control characters, not exceed 512 runes, and not target
-// localhost or private/loopback/reserved IP literals.
+// contain no userinfo, zone IDs, or control characters, not exceed 512 runes, and not target
+// localhost, internal TLDs, or private/loopback/reserved/non-canonical IP literals.
 func ValidateAgentHTTPSURL(raw string, errMsgKey string) (string, error) {
 	if containsControlChar(raw) {
 		return "", common.NewMessage(errMsgKey)
@@ -119,12 +159,21 @@ func ValidateAgentHTTPSURL(raw string, errMsgKey string) (string, error) {
 	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
 		return "", common.NewMessage(errMsgKey)
 	}
-	if u.User != nil || strings.Contains(u.Host, "@") {
+	if u.User != nil || strings.ContainsAny(u.Host, "@%") {
 		return "", common.NewMessage(errMsgKey)
 	}
-	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
-	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") {
+	rawHostname := u.Hostname()
+	if strings.Contains(rawHostname, "%") {
 		return "", common.NewMessage(errMsgKey)
+	}
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rawHostname), "."))
+	if host == "" || host == "localhost" {
+		return "", common.NewMessage(errMsgKey)
+	}
+	for _, suffix := range blockedInternalHostSuffixes {
+		if strings.HasSuffix(host, suffix) {
+			return "", common.NewMessage(errMsgKey)
+		}
 	}
 	if portStr := u.Port(); portStr != "" {
 		port, err := strconv.Atoi(portStr)
@@ -132,14 +181,15 @@ func ValidateAgentHTTPSURL(raw string, errMsgKey string) (string, error) {
 			return "", common.NewMessage(errMsgKey)
 		}
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		if isPrivateOrReservedAgentIP(ip) {
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if isPrivateOrReservedAgentAddr(addr) {
 			return "", common.NewMessage(errMsgKey)
 		}
 		return cleaned, nil
 	}
-	// Require a dotted public hostname (blocks bare internal hostnames like "metadata" or "redis").
-	if !strings.Contains(host, ".") || strings.ContainsAny(host, " \t/\\") {
+	// Non-IP hostnames must be strict RFC 1123 public DNS names with a non-numeric TLD.
+	// This also blocks shortened/octal/hex IPv4 literals (127.1, 0177.0.0.1, 0x7f.0.0.1, 169.254.43518).
+	if !isValidPublicDNSHostname(host) {
 		return "", common.NewMessage(errMsgKey)
 	}
 	return cleaned, nil
@@ -334,8 +384,8 @@ func cleanAgentPlainText(raw string, maxRunes int, errKey string) (string, error
 }
 
 // sanitizeAgentMarkdownText trims control chars (preserving newlines/tabs),
-// strips raw HTML tags and dangerous HTML subtrees while preserving Markdown
-// syntax, and enforces the rune length limit.
+// strips raw HTML tags and dangerous HTML subtrees outside Markdown code spans
+// using a fixed-point loop + residual tag guard, and enforces the rune length limit.
 func sanitizeAgentMarkdownText(raw string, maxRunes int, errKey string) (string, error) {
 	cleaned := strings.ReplaceAll(raw, "\r\n", "\n")
 	cleaned = strings.ReplaceAll(cleaned, "\r", "\n")
@@ -343,7 +393,7 @@ func sanitizeAgentMarkdownText(raw string, maxRunes int, errKey string) (string,
 	if utf8.RuneCountInString(strings.TrimSpace(cleaned)) > maxRunes {
 		return "", common.NewMessage(errKey)
 	}
-	stripped := stripRawHTMLTags(cleaned)
+	stripped := stripRawHTMLOutsideCode(cleaned)
 	stripped = strings.TrimSpace(stripped)
 	if utf8.RuneCountInString(stripped) > maxRunes {
 		return "", common.NewMessage(errKey)
@@ -351,7 +401,211 @@ func sanitizeAgentMarkdownText(raw string, maxRunes int, errKey string) (string,
 	return stripped, nil
 }
 
-func stripRawHTMLTags(input string) string {
+// stripRawHTMLOutsideCode preserves Markdown fenced code blocks and inline
+// backtick code spans (e.g. `Array<string>`) while stripping raw HTML in all
+// prose segments to a fixed point.
+func stripRawHTMLOutsideCode(input string) string {
+	if !strings.Contains(input, "<") {
+		return input
+	}
+	var out strings.Builder
+	out.Grow(len(input))
+
+	lines := strings.Split(input, "\n")
+	var proseBuf strings.Builder
+	flushProse := func() {
+		if proseBuf.Len() == 0 {
+			return
+		}
+		out.WriteString(stripRawHTMLInInlineMarkdown(proseBuf.String()))
+		proseBuf.Reset()
+	}
+
+	inFence := false
+	fenceChar := byte(0)
+	fenceLen := 0
+
+	for i, line := range lines {
+		if !inFence {
+			if fc, fl, ok := parseFenceOpener(line); ok {
+				flushProse()
+				inFence = true
+				fenceChar = fc
+				fenceLen = fl
+				out.WriteString(line)
+				if i < len(lines)-1 {
+					out.WriteByte('\n')
+				}
+				continue
+			}
+			proseBuf.WriteString(line)
+			if i < len(lines)-1 {
+				proseBuf.WriteByte('\n')
+			}
+		} else {
+			out.WriteString(line)
+			if i < len(lines)-1 {
+				out.WriteByte('\n')
+			}
+			if isFenceCloser(line, fenceChar, fenceLen) {
+				inFence = false
+				fenceChar = 0
+				fenceLen = 0
+			}
+		}
+	}
+	flushProse()
+	return out.String()
+}
+
+func parseFenceOpener(line string) (byte, int, bool) {
+	trimmed := strings.TrimLeft(line, " ")
+	if len(line)-len(trimmed) > 3 || len(trimmed) < 3 {
+		return 0, 0, false
+	}
+	ch := trimmed[0]
+	if ch != '`' && ch != '~' {
+		return 0, 0, false
+	}
+	n := 0
+	for n < len(trimmed) && trimmed[n] == ch {
+		n++
+	}
+	if n < 3 {
+		return 0, 0, false
+	}
+	info := trimmed[n:]
+	if ch == '`' && strings.ContainsRune(info, '`') {
+		return 0, 0, false
+	}
+	return ch, n, true
+}
+
+func isFenceCloser(line string, ch byte, minLen int) bool {
+	trimmed := strings.TrimLeft(line, " ")
+	if len(line)-len(trimmed) > 3 {
+		return false
+	}
+	n := 0
+	for n < len(trimmed) && trimmed[n] == ch {
+		n++
+	}
+	if n < minLen {
+		return false
+	}
+	return strings.TrimSpace(trimmed[n:]) == ""
+}
+
+func stripRawHTMLInInlineMarkdown(input string) string {
+	if !strings.Contains(input, "<") {
+		return input
+	}
+	if !strings.Contains(input, "`") {
+		return stripRawHTMLProse(input)
+	}
+	var out strings.Builder
+	out.Grow(len(input))
+	var prose strings.Builder
+	flush := func() {
+		if prose.Len() == 0 {
+			return
+		}
+		out.WriteString(stripRawHTMLProse(prose.String()))
+		prose.Reset()
+	}
+
+	i := 0
+	for i < len(input) {
+		if input[i] == '`' {
+			start := i
+			for i < len(input) && input[i] == '`' {
+				i++
+			}
+			tickLen := i - start
+			delim := input[start:i]
+			// Find exact matching closing backtick run of the same length.
+			closeIdx := findClosingBackticks(input, i, tickLen)
+			if closeIdx >= 0 {
+				flush()
+				out.WriteString(input[start : closeIdx+tickLen])
+				i = closeIdx + tickLen
+				continue
+			}
+			prose.WriteString(delim)
+			continue
+		}
+		prose.WriteByte(input[i])
+		i++
+	}
+	flush()
+	return out.String()
+}
+
+func findClosingBackticks(s string, from int, tickLen int) int {
+	for i := from; i < len(s); {
+		if s[i] == '`' {
+			start := i
+			for i < len(s) && s[i] == '`' {
+				i++
+			}
+			if i-start == tickLen {
+				return start
+			}
+			continue
+		}
+		i++
+	}
+	return -1
+}
+
+// stripRawHTMLProse iteratively strips raw HTML tags/comments/subtrees until a
+// fixed point is reached, then neutralizes any remaining tag-like '<' sequences
+// so nested/comment-split reconstruction bypasses can never survive.
+func stripRawHTMLProse(input string) string {
+	if !strings.Contains(input, "<") {
+		return input
+	}
+	cur := input
+	converged := false
+	for range maxHTMLStripIterations {
+		next := stripRawHTMLTagsOnce(cur)
+		if next == cur {
+			converged = true
+			break
+		}
+		cur = next
+		if !strings.Contains(cur, "<") {
+			return cur
+		}
+	}
+	if !converged {
+		cur = strings.ReplaceAll(cur, "<", "&lt;")
+		cur = strings.ReplaceAll(cur, ">", "&gt;")
+		return cur
+	}
+	return escapeResidualHTMLTagStarts(cur)
+}
+
+func escapeResidualHTMLTagStarts(input string) string {
+	if !strings.Contains(input, "<") {
+		return input
+	}
+	var b strings.Builder
+	b.Grow(len(input))
+	for i := 0; i < len(input); i++ {
+		if input[i] == '<' && i+1 < len(input) {
+			next := input[i+1]
+			if (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') || next == '/' || next == '!' || next == '?' {
+				b.WriteString("&lt;")
+				continue
+			}
+		}
+		b.WriteByte(input[i])
+	}
+	return b.String()
+}
+
+func stripRawHTMLTagsOnce(input string) string {
 	if !strings.Contains(input, "<") {
 		return input
 	}

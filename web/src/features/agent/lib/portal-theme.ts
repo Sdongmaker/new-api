@@ -35,9 +35,83 @@ import type {
 } from '../types'
 
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/
+const MODEL_NAME_RE = /^[a-zA-Z0-9._:/-]+$/
+const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
+const ALPHA_TLD_RE = /^[a-z]{2,63}$/
+const PUNYCODE_TLD_RE = /^xn--[a-z0-9][a-z0-9-]{0,57}[a-z0-9]$/
 const WHITE_HEX = '#ffffff'
 const DARK_INK_HEX = '#0f172a'
+const BLACK_HEX = '#000000'
 const MAX_PORTAL_URL_LENGTH = 512
+
+const BLOCKED_INTERNAL_SUFFIXES = [
+  '.localhost',
+  '.local',
+  '.internal',
+  '.localdomain',
+  '.home.arpa',
+] as const
+
+/**
+ * Light-mode palette overrides used exclusively by AgentPortalPreviewCard when
+ * the host console is in dark mode (<html class="dark">) while the preview is
+ * toggled to Light, preventing ancestor `.dark [data-theme-preset]` rules from
+ * bleeding dark tokens into the Light preview.
+ */
+export const PRESET_LIGHT_PREVIEW_TOKENS: Readonly<
+  Record<string, Record<string, string>>
+> = {
+  anthropic: {
+    '--background': 'oklch(0.984 0.004 95)',
+    '--foreground': 'oklch(0.205 0.005 60)',
+    '--card': 'oklch(0.945 0.008 92)',
+    '--card-foreground': 'oklch(0.205 0.005 60)',
+    '--muted': 'oklch(0.94 0.007 92)',
+    '--muted-foreground': 'oklch(0.51 0.006 75)',
+    '--border': 'oklch(0.895 0.008 92)',
+    '--primary': 'oklch(0.685 0.142 38)',
+    '--primary-foreground': 'oklch(0.99 0.005 95)',
+  },
+  'simple-large': {
+    '--background': 'oklch(0.99 0 0)',
+    '--foreground': 'oklch(0.15 0 0)',
+    '--card': 'oklch(1 0 0)',
+    '--card-foreground': 'oklch(0.15 0 0)',
+    '--muted': 'oklch(0.95 0 0)',
+    '--muted-foreground': 'oklch(0.36 0 0)',
+    '--border': 'oklch(0.82 0 0)',
+    '--primary': 'oklch(0.22 0 0)',
+    '--primary-foreground': 'oklch(1 0 0)',
+  },
+  underground: {
+    '--primary': 'oklch(0.5315 0.0694 156.19)',
+    '--primary-foreground': 'oklch(1 0 0)',
+  },
+  'rose-garden': {
+    '--primary': 'oklch(0.5827 0.2418 12.23)',
+    '--primary-foreground': 'oklch(1 0 0)',
+  },
+  'lake-view': {
+    '--primary': 'oklch(0.765 0.177 163.22)',
+    '--primary-foreground': 'oklch(0 0 0)',
+  },
+  'sunset-glow': {
+    '--primary': 'oklch(0.5591 0.1882 25.33)',
+    '--primary-foreground': 'oklch(1 0 0)',
+  },
+  'forest-whisper': {
+    '--primary': 'oklch(0.5276 0.1072 182.22)',
+    '--primary-foreground': 'oklch(1 0 0)',
+  },
+  'ocean-breeze': {
+    '--primary': 'oklch(0.5461 0.2152 262.88)',
+    '--primary-foreground': 'oklch(1 0 0)',
+  },
+  'lavender-dream': {
+    '--primary': 'oklch(0.5709 0.1808 306.89)',
+    '--primary-foreground': 'oklch(1 0 0)',
+  },
+}
 
 export const CONTROLLED_PORTAL_CSS_VARS = [
   '--primary',
@@ -223,6 +297,12 @@ export function isValidHexColor(raw: string): boolean {
   return HEX_COLOR_RE.test(raw.trim())
 }
 
+export function isValidRecommendedModel(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed) return true
+  return trimmed.length <= 100 && MODEL_NAME_RE.test(trimmed)
+}
+
 export function parseHexColor(
   hex: string
 ): { r: number; g: number; b: number } | null {
@@ -302,15 +382,20 @@ export function adjustPrimaryForDarkMode(hex: string): string {
 }
 
 /**
- * Picks either pure white (#ffffff) or deep slate (#0f172a) with higher
- * WCAG 2.1 contrast ratio against the given background color (always >= 4.58:1).
+ * Picks pure white (#ffffff), deep slate (#0f172a), or pure black (#000000)
+ * guaranteeing WCAG 2.1 AA contrast >= 4.5:1 across all 24-bit RGB colors
+ * (fallback to #000000 resolves the ~4.23-4.5 mid-tone crossover band).
  */
 export function pickContrastForeground(
   bgHex: string
-): typeof WHITE_HEX | typeof DARK_INK_HEX {
+): typeof WHITE_HEX | typeof DARK_INK_HEX | typeof BLACK_HEX {
   const whiteContrast = getContrastRatio(bgHex, WHITE_HEX)
   const darkContrast = getContrastRatio(bgHex, DARK_INK_HEX)
-  return whiteContrast >= darkContrast ? WHITE_HEX : DARK_INK_HEX
+  if (Math.max(whiteContrast, darkContrast) >= 4.5) {
+    return whiteContrast >= darkContrast ? WHITE_HEX : DARK_INK_HEX
+  }
+  const blackContrast = getContrastRatio(bgHex, BLACK_HEX)
+  return blackContrast >= whiteContrast ? BLACK_HEX : WHITE_HEX
 }
 
 /**
@@ -384,6 +469,17 @@ function isPrivateOrReservedIpv4(host: string): boolean {
   return false
 }
 
+function isValidPublicDnsHostname(host: string): boolean {
+  if (!host || host.length > 253) return false
+  const labels = host.split('.')
+  if (labels.length < 2) return false
+  for (const label of labels) {
+    if (!DNS_LABEL_RE.test(label)) return false
+  }
+  const tld = labels.at(-1) ?? ''
+  return ALPHA_TLD_RE.test(tld) || PUNYCODE_TLD_RE.test(tld)
+}
+
 export function validateHttpsPortalUrl(raw: string): boolean {
   // Reject any ASCII control characters.
   for (let i = 0; i < raw.length; i += 1) {
@@ -397,18 +493,17 @@ export function validateHttpsPortalUrl(raw: string): boolean {
     const parsed = new URL(trimmed)
     if (parsed.protocol !== 'https:') return false
     if (parsed.username || parsed.password) return false
+    // Reject percent-encoded zone IDs or characters in the host portion.
+    if (parsed.host.includes('%') || parsed.hostname.includes('%')) return false
     const host = parsed.hostname.toLowerCase().replace(/\.+$/, '')
-    if (!host) return false
-    if (
-      host === 'localhost' ||
-      host.endsWith('.localhost') ||
-      host.endsWith('.local')
-    ) {
-      return false
+    if (!host || host === 'localhost') return false
+    for (const suffix of BLOCKED_INTERNAL_SUFFIXES) {
+      if (host.endsWith(suffix)) return false
     }
     if (host.startsWith('[') && host.endsWith(']')) {
       const inner = host.slice(1, -1).toLowerCase()
       if (
+        inner.includes('%') ||
         inner === '::' ||
         inner === '::1' ||
         inner.startsWith('fc') ||
@@ -418,7 +513,10 @@ export function validateHttpsPortalUrl(raw: string): boolean {
         inner.startsWith('fea') ||
         inner.startsWith('feb') ||
         inner.startsWith('ff') ||
-        inner.startsWith('::ffff:')
+        inner.startsWith('::ffff:') ||
+        inner.startsWith('64:ff9b::') ||
+        inner.startsWith('100::') ||
+        inner.startsWith('2001:db8:')
       ) {
         return false
       }
@@ -427,7 +525,7 @@ export function validateHttpsPortalUrl(raw: string): boolean {
     if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
       return !isPrivateOrReservedIpv4(host)
     }
-    return host.includes('.')
+    return isValidPublicDnsHostname(host)
   } catch {
     return false
   }

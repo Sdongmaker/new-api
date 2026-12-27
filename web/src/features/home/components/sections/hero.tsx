@@ -23,6 +23,7 @@ import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
 import { useStatus } from '@/hooks/use-status'
+import { parseHeaderNavModulesFromStatus } from '@/lib/nav-modules' // FORK-MOUNT: agent
 import { useSystemConfigStore } from '@/stores/system-config-store' // FORK-MOUNT: agent
 
 import { HeroTerminalDemo } from '../hero-terminal-demo'
@@ -52,9 +53,20 @@ export function Hero(props: HeroProps) {
   // FORK-MOUNT: agent
   const agentSite = useSystemConfigStore((s) => s.config.agentSite)
   const portalContent = agentSite?.portal_config?.content
-  const docsUrl = agentSite
-    ? ((status?.docs_link as string | undefined) || '').trim()
-    : (status?.docs_link as string | undefined) || 'https://docs.newapi.pro'
+  const headerNav = parseHeaderNavModulesFromStatus(
+    status as Record<string, unknown> | null
+  )
+  const allowSelfRegister = agentSite
+    ? status?.register_enabled !== false && agentSite.allow_self_register
+    : true
+  const showPricing = !agentSite || headerNav.pricing.enabled
+  let docsUrl =
+    (status?.docs_link as string | undefined) || 'https://docs.newapi.pro'
+  if (agentSite) {
+    docsUrl = headerNav.docs
+      ? ((status?.docs_link as string | undefined) || '').trim()
+      : ''
+  }
 
   const renderDocsButton = () => {
     if (!docsUrl) return null
@@ -168,18 +180,22 @@ export function Hero(props: HeroProps) {
               <>
                 <Button
                   className='group h-11 rounded-lg px-5 text-sm font-medium'
-                  render={<Link to='/sign-up' />}
+                  render={
+                    <Link to={allowSelfRegister ? '/sign-up' : '/sign-in'} />
+                  }
                 >
-                  {t('Get Started')}
+                  {allowSelfRegister ? t('Get Started') : t('Sign in')}
                   <ArrowRight className='ml-1.5 size-4 transition-transform duration-200 group-hover:translate-x-0.5' />
                 </Button>
-                <Button
-                  variant='outline'
-                  className='border-border/50 hover:border-border hover:bg-muted/50 h-11 rounded-lg px-5 text-sm font-medium'
-                  render={<Link to='/pricing' />}
-                >
-                  {t('View Pricing')}
-                </Button>
+                {showPricing && (
+                  <Button
+                    variant='outline'
+                    className='border-border/50 hover:border-border hover:bg-muted/50 h-11 rounded-lg px-5 text-sm font-medium'
+                    render={<Link to='/pricing' />}
+                  >
+                    {t('View Pricing')}
+                  </Button>
+                )}
                 {renderDocsButton()}
               </>
             )}

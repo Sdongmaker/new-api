@@ -35,6 +35,7 @@ import {
 } from '@/components/ui/card'
 import { CTA, Features, Hero, HowItWorks, Stats } from '@/features/home/components'
 import { useStatus } from '@/hooks/use-status'
+import { parseHeaderNavModulesFromStatus } from '@/lib/nav-modules'
 import { useAuthStore } from '@/stores/auth-store'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
@@ -120,13 +121,20 @@ export function AgentPortalHome(props: AgentPortalHomeProps) {
     )
   }
 
+  const headerNav = parseHeaderNavModulesFromStatus(
+    status as Record<string, unknown> | null
+  )
   const brandName = props.agentSite.brand_name?.trim() || systemName
   const serverOrigin =
     (status?.server_address as string | undefined)?.replace(/\/+$/, '') ||
     (typeof window !== 'undefined' ? window.location.origin : '')
   const apiBaseUrl = `${serverOrigin}/v1`
-  const docsUrl = portal?.branding?.docs_url?.trim() || ''
-  const showPricing = portal?.navigation?.show_pricing !== false
+  const docsUrl =
+    headerNav.docs && portal?.navigation?.show_docs !== false
+      ? portal?.branding?.docs_url?.trim() || ''
+      : ''
+  const showPricing =
+    headerNav.pricing.enabled && portal?.navigation?.show_pricing !== false
   const allowSelfRegister =
     status?.register_enabled !== false && props.agentSite.allow_self_register
   const heroBadge = portal?.content?.hero_badge?.trim()

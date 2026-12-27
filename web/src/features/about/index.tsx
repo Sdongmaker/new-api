@@ -118,6 +118,7 @@ function EmptyAboutState() {
 export function About() {
   const { t } = useTranslation()
   const agentSite = useSystemConfigStore((s) => s.config.agentSite) // FORK-MOUNT: agent
+  const statusLoading = useSystemConfigStore((s) => s.loading) // FORK-MOUNT: agent
   const { data, isLoading } = useQuery({
     queryKey: ['about-content'],
     queryFn: async () => requireServerSuccess(await getAboutContent()),
@@ -128,7 +129,9 @@ export function About() {
   const isUrl = hasContent && isHttpUrl(rawContent)
   const contentIsHtml = hasContent && isLikelyHtml(rawContent)
 
-  if (isLoading) {
+  // FORK-MOUNT: agent — wait for /api/status before branching so agent subdomains
+  // can never execute primary iframe/RichContent/EmptyAboutState paths on cold load.
+  if (isLoading || statusLoading) {
     return (
       <PublicLayout>
         <div className='mx-auto flex max-w-4xl flex-col gap-4 py-12'>

@@ -143,6 +143,35 @@ func ResolveAgentHomePageContent(c *gin.Context) (string, bool) {
 	return "", true
 }
 
+// IsAgentHeaderNavModuleEnabled reports whether an active agent subdomain's
+// portal_config permits the given header navigation module (monotonic narrowing
+// on top of the primary platform's HeaderNavModules setting). Returns true on
+// non-agent requests so primary platform behavior is unaffected.
+func IsAgentHeaderNavModuleEnabled(c *gin.Context, module string) bool {
+	if !agent_setting.IsEnabled() {
+		return true
+	}
+	domainCtx := GetAgentDomainContext(c)
+	if domainCtx == nil || domainCtx.Kind != DomainKindAgent || domainCtx.Snapshot == nil {
+		return true
+	}
+	portal := domainCtx.Snapshot.PortalConfig.WithDefaults()
+	switch module {
+	case "rankings":
+		return portal.Navigation.EffectiveShowRankings()
+	case "pricing":
+		return portal.Navigation.EffectiveShowPricing()
+	case "docs":
+		return portal.Navigation.EffectiveShowDocs() && strings.TrimSpace(portal.Branding.DocsURL) != ""
+	case "about":
+		return portal.Navigation.EffectiveShowAbout()
+	case "home":
+		return portal.Navigation.EffectiveShowHome() && portal.Content.HomeMode != "redirect_login"
+	default:
+		return true
+	}
+}
+
 type headerModuleAccess struct {
 	Enabled     bool `json:"enabled"`
 	RequireAuth bool `json:"requireAuth"`

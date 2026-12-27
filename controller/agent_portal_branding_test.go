@@ -24,12 +24,21 @@ func TestAgentSubdomainLeakProtectionAll12Points(t *testing.T) {
 	fx := setupAgentPhase2Fixture(t)
 
 	// Configure rich primary platform settings that MUST NEVER leak onto agent subdomains.
+	oldSystemName := common.SystemName
+	oldLogo := common.Logo
 	oldFooter := common.Footer
 	oldWechatQR := common.WeChatAccountQRCodeImageURL
+	oldGitHubClientId := common.GitHubClientId
+	oldLinuxDOClientId := common.LinuxDOClientId
+	oldTelegramBotName := common.TelegramBotName
 	oldChats := setting.Chats
+	oldDemoSite := operation_setting.DemoSiteEnabled
 	oldConsole := *console_setting.GetConsoleSetting()
 	oldGeneral := *operation_setting.GetGeneralSetting()
 	oldLegal := *system_setting.GetLegalSettings()
+	oldOIDC := *system_setting.GetOIDCSettings()
+	oldDiscord := *system_setting.GetDiscordSettings()
+	oldPasskey := system_setting.PasskeySettingsSnapshot()
 	common.OptionMapRWMutex.Lock()
 	if common.OptionMap == nil {
 		common.OptionMap = make(map[string]string)
@@ -47,9 +56,27 @@ func TestAgentSubdomainLeakProtectionAll12Points(t *testing.T) {
 	common.OptionMap["SidebarModulesAdmin"] = `{"chat":{"enabled":true,"playground":false,"chat":true},"console":{"enabled":true,"detail":true,"token":true,"log":true,"audit":true,"midjourney":true,"task":true},"personal":{"enabled":true,"topup":true,"personal":true,"security":true}}`
 	common.OptionMapRWMutex.Unlock()
 
+	common.SystemName = "Primary Platform Corp"
+	common.Logo = "https://new.28.al/primary-logo.png"
 	common.Footer = "<div>Primary Platform Footer new.28.al</div>"
 	common.WeChatAccountQRCodeImageURL = "https://new.28.al/wechat-qr.png"
+	common.GitHubClientId = "gh-primary-client"
+	common.LinuxDOClientId = "ld-primary-client"
+	common.TelegramBotName = "primary_tg_bot"
 	setting.Chats = []map[string]string{{"PrimaryChat": "https://chat.new.28.al"}}
+	operation_setting.DemoSiteEnabled = true
+	oidcCfg := system_setting.GetOIDCSettings()
+	oidcCfg.Enabled = true
+	oidcCfg.ClientId = "oidc-primary-id"
+	oidcCfg.AuthorizationEndpoint = "https://sso.new.28.al/authorize"
+	oidcCfg.DisplayName = "Primary SSO"
+	discordCfg := system_setting.GetDiscordSettings()
+	discordCfg.Enabled = true
+	discordCfg.ClientId = "discord-primary-id"
+	passkeyCfg := system_setting.GetPasskeySettings()
+	passkeyCfg.Enabled = true
+	passkeyCfg.RPDisplayName = "Primary Passkey"
+	passkeyCfg.RPID = "new.28.al"
 	cs := console_setting.GetConsoleSetting()
 	cs.ApiInfoEnabled = true
 	cs.ApiInfo = `[{"url":"https://new.28.al/v1","route":"Primary Route","description":"Main","color":"green"}]`
@@ -65,12 +92,21 @@ func TestAgentSubdomainLeakProtectionAll12Points(t *testing.T) {
 	legal.PrivacyPolicy = "Primary Corp Privacy Policy (new.28.al)"
 
 	t.Cleanup(func() {
+		common.SystemName = oldSystemName
+		common.Logo = oldLogo
 		common.Footer = oldFooter
 		common.WeChatAccountQRCodeImageURL = oldWechatQR
+		common.GitHubClientId = oldGitHubClientId
+		common.LinuxDOClientId = oldLinuxDOClientId
+		common.TelegramBotName = oldTelegramBotName
 		setting.Chats = oldChats
+		operation_setting.DemoSiteEnabled = oldDemoSite
 		*console_setting.GetConsoleSetting() = oldConsole
 		*operation_setting.GetGeneralSetting() = oldGeneral
 		*system_setting.GetLegalSettings() = oldLegal
+		*system_setting.GetOIDCSettings() = oldOIDC
+		*system_setting.GetDiscordSettings() = oldDiscord
+		*system_setting.GetPasskeySettings() = oldPasskey
 		common.OptionMapRWMutex.Lock()
 		common.OptionMap["Notice"] = oldNotice
 		common.OptionMap["About"] = oldAbout
@@ -80,10 +116,12 @@ func TestAgentSubdomainLeakProtectionAll12Points(t *testing.T) {
 		common.OptionMapRWMutex.Unlock()
 	})
 
-	// Leave agentA.FooterHTML empty on purpose to verify the empty-footer leak bug is fixed.
-	emptyFooter := ""
+	// Leave agentA.FooterHTML, BrandName, and LogoURL empty on purpose to verify empty fallbacks never leak primary metadata.
+	emptyStr := ""
 	_, _, err := model.UpdateAgentTx(fx.agentA.ID, model.UpdateAgentParams{
-		FooterHTML: &emptyFooter,
+		BrandName:  &emptyStr,
+		LogoURL:    &emptyStr,
+		FooterHTML: &emptyStr,
 	})
 	require.NoError(t, err)
 	_ = service.InvalidateAgentDomainCache(t.Context())
@@ -114,8 +152,22 @@ func TestAgentSubdomainLeakProtectionAll12Points(t *testing.T) {
 	require.True(t, statusResp.Success)
 	d := statusResp.Data
 
-	// Empty agent footer_html MUST NOT fall back to common.Footer!
+	// Empty agent brand_name/logo_url/footer_html MUST NOT fall back to primary metadata!
+	assert.Equal(t, fx.agentA.Name, d["system_name"])
+	assert.Equal(t, "", d["logo"])
 	assert.Equal(t, "", d["footer_html"])
+	assert.Equal(t, false, d["demo_site_enabled"])
+	assert.Equal(t, "", d["passkey_rp_id"])
+	assert.Empty(t, d["passkey_rp_ids"])
+	assert.Equal(t, "", d["passkey_display_name"])
+	assert.Equal(t, "", d["oidc_client_id"])
+	assert.Equal(t, "", d["oidc_authorization_endpoint"])
+	assert.Equal(t, "", d["oidc_display_name"])
+	assert.Equal(t, "", d["telegram_bot_name"])
+	assert.Equal(t, false, d["telegram_oauth_configured"])
+	assert.Equal(t, "", d["github_client_id"])
+	assert.Equal(t, "", d["discord_client_id"])
+	assert.Equal(t, "", d["linuxdo_client_id"])
 	assert.Equal(t, "https://alice.28.al", d["server_address"])
 	assert.Equal(t, false, d["announcements_enabled"])
 	_, hasAnn := d["announcements"]
@@ -271,12 +323,13 @@ func TestAgentSubdomainLeakProtectionAll12Points(t *testing.T) {
 	assert.True(t, sidebar["console"]["log"], "core logs stays locked enabled")
 	assert.True(t, sidebar["personal"]["topup"], "core wallet stays locked enabled")
 
-	// 4. Primary domain requests remain completely unaffected!
+	// 4. Primary domain requests remain completely unaffected and carry symmetric Vary: Host!
 	wPrimary := httptest.NewRecorder()
 	rPrimary := httptest.NewRequest(http.MethodGet, "/api/status", nil)
 	rPrimary.Host = "new.28.al"
 	router.ServeHTTP(wPrimary, rPrimary)
 	require.Equal(t, http.StatusOK, wPrimary.Code)
+	assert.Contains(t, wPrimary.Header().Get("Vary"), "Host")
 	assert.Contains(t, wPrimary.Body.String(), "Primary Platform Footer")
 	assert.Contains(t, wPrimary.Body.String(), "docs.new.28.al")
 
@@ -284,13 +337,68 @@ func TestAgentSubdomainLeakProtectionAll12Points(t *testing.T) {
 	rPrimaryNotice := httptest.NewRequest(http.MethodGet, "/api/notice", nil)
 	rPrimaryNotice.Host = "new.28.al"
 	router.ServeHTTP(wPrimaryNotice, rPrimaryNotice)
+	assert.Equal(t, "Accept-Encoding, Host", wPrimaryNotice.Header().Get("Vary"))
 	assert.Contains(t, wPrimaryNotice.Body.String(), "PRIMARY SECRET NOTICE")
 
 	wPrimaryLegal := httptest.NewRecorder()
 	rPrimaryLegal := httptest.NewRequest(http.MethodGet, "/api/user-agreement", nil)
 	rPrimaryLegal.Host = "new.28.al"
 	router.ServeHTTP(wPrimaryLegal, rPrimaryLegal)
+	assert.Equal(t, "Accept-Encoding, Host", wPrimaryLegal.Header().Get("Vary"))
 	assert.Contains(t, wPrimaryLegal.Body.String(), "Primary Corp User Agreement")
+}
+
+func TestAgentHeaderNavModuleAuthBackendEnforcement(t *testing.T) {
+	fx := setupAgentPhase2Fixture(t)
+
+	common.OptionMapRWMutex.Lock()
+	if common.OptionMap == nil {
+		common.OptionMap = make(map[string]string)
+	}
+	oldHeaderNav := common.OptionMap["HeaderNavModules"]
+	// Primary allows both rankings and pricing publicly.
+	common.OptionMap["HeaderNavModules"] = `{"home":true,"console":true,"pricing":{"enabled":true,"requireAuth":false},"rankings":{"enabled":true,"requireAuth":false},"docs":true,"about":true}`
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap["HeaderNavModules"] = oldHeaderNav
+		common.OptionMapRWMutex.Unlock()
+	})
+
+	// Agent disables both rankings (default false) and pricing (explicit false).
+	portal := model.DefaultAgentPortalConfig()
+	portal.Navigation.ShowRankings = model.BoolPtr(false)
+	portal.Navigation.ShowPricing = model.BoolPtr(false)
+	_, _, err := model.UpdateAgentTx(fx.agentA.ID, model.UpdateAgentParams{PortalConfig: &portal})
+	require.NoError(t, err)
+	_ = service.InvalidateAgentDomainCache(t.Context())
+
+	router := gin.New()
+	router.Use(middleware.AgentDomainResolver())
+	router.GET("/api/rankings", middleware.HeaderNavModuleAuth("rankings"), func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"success": true})
+	})
+	router.GET("/api/pricing", middleware.HeaderNavModuleAuth("pricing"), func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"success": true})
+	})
+
+	// Agent subdomain must return 403 for both rankings and pricing.
+	for _, ep := range []string{"/api/rankings", "/api/pricing"} {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, ep, nil)
+		req.Host = "alice.28.al"
+		router.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusForbidden, w.Code, "agent subdomain %s must be blocked", ep)
+	}
+
+	// Primary domain continues returning 200 for both.
+	for _, ep := range []string{"/api/rankings", "/api/pricing"} {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, ep, nil)
+		req.Host = "new.28.al"
+		router.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusOK, w.Code, "primary domain %s must remain enabled", ep)
+	}
 }
 
 func TestAgentPortalConfigValidationSanitizationAndReset(t *testing.T) {
@@ -315,6 +423,17 @@ func TestAgentPortalConfigValidationSanitizationAndReset(t *testing.T) {
 		{"metadata_ip_url", `{"portal_config":{"branding":{"docs_url":"https://169.254.169.254/latest/meta-data"}}}`},
 		{"ipv6_loopback_url", `{"portal_config":{"branding":{"favicon_url":"https://[::1]/fav.ico"}}}`},
 		{"localhost_url", `{"portal_config":{"branding":{"docs_url":"https://localhost/docs"}}}`},
+		{"google_internal_url", `{"portal_config":{"branding":{"docs_url":"https://metadata.google.internal/computeMetadata/v1/"}}}`},
+		{"docker_internal_url", `{"portal_config":{"branding":{"favicon_url":"https://host.docker.internal/secret"}}}`},
+		{"localdomain_url", `{"portal_config":{"branding":{"docs_url":"https://db.localdomain/docs"}}}`},
+		{"home_arpa_url", `{"portal_config":{"branding":{"docs_url":"https://router.home.arpa/docs"}}}`},
+		{"short_ipv4_127_1", `{"portal_config":{"branding":{"docs_url":"https://127.1/secret"}}}`},
+		{"octal_ipv4", `{"portal_config":{"branding":{"docs_url":"https://0177.0.0.1/secret"}}}`},
+		{"hex_ipv4", `{"portal_config":{"branding":{"docs_url":"https://0x7f.0.0.1/secret"}}}`},
+		{"short_metadata_ipv4", `{"portal_config":{"branding":{"docs_url":"https://169.254.43518/latest/meta-data"}}}`},
+		{"ipv6_zone_id_url", `{"portal_config":{"branding":{"docs_url":"https://[fe80::1%25en0.1]/secret"}}}`},
+		{"malformed_double_dot_host", `{"portal_config":{"branding":{"docs_url":"https://..example.com/a"}}}`},
+		{"malformed_leading_dot_host", `{"portal_config":{"branding":{"docs_url":"https://.com/a"}}}`},
 		{"bare_internal_host", `{"portal_config":{"branding":{"docs_url":"https://redis/info"}}}`},
 		{"control_char_url", `{"portal_config":{"branding":{"docs_url":"https://example.com/a\r\nb"}}}`},
 		{"too_long_url", `{"portal_config":{"branding":{"docs_url":"https://example.com/` + strings.Repeat("a", 510) + `"}}}`},
@@ -382,8 +501,8 @@ func TestAgentPortalConfigValidationSanitizationAndReset(t *testing.T) {
 				"hero_title": "Create Stunning Visuals",
 				"hero_subtitle": "Pay-as-you-go API",
 				"highlights": [{"title": "Fast", "description": "Sub-second routing"}],
-				"notice_markdown": "## Notice\n<script>alert(1)</script><style>body{display:none}</style><svg onload=alert(2)></svg><img src=x onerror=alert(3)>Hello **World** [Docs](https://docs.alice.example)",
-				"about_text": "We build tools.<iframe src='https://evil.example'></iframe> **Reliable**"
+				"notice_markdown": "## Notice\n<script>alert(1)</script><style>body{display:none}</style><svg onload=alert(2)></svg><img src=x onerror=alert(3)><<!---->script>alert(4)<<!---->/script><<!---->img src=x onerror=alert(5)><<x>iframe src=https://evil.example><</x>/iframe>Hello **World** ` + "`" + `Array<string>` + "`" + ` [Docs](https://docs.alice.example)",
+				"about_text": "We build tools.<iframe src='https://evil.example'></iframe>\n` + "```" + `ts\nconst list: Array<string> = []\n` + "```" + `\n**Reliable**"
 			},
 			"navigation": {
 				"show_home": true,
@@ -423,8 +542,11 @@ func TestAgentPortalConfigValidationSanitizationAndReset(t *testing.T) {
 	assert.NotContains(t, saveResp.Data.PortalConfig.Content.NoticeMarkdown, "<style")
 	assert.NotContains(t, saveResp.Data.PortalConfig.Content.NoticeMarkdown, "<svg")
 	assert.NotContains(t, saveResp.Data.PortalConfig.Content.NoticeMarkdown, "<img")
+	assert.NotContains(t, saveResp.Data.PortalConfig.Content.NoticeMarkdown, "<iframe")
 	assert.Contains(t, saveResp.Data.PortalConfig.Content.NoticeMarkdown, "Hello **World**")
+	assert.Contains(t, saveResp.Data.PortalConfig.Content.NoticeMarkdown, "`Array<string>`")
 	assert.NotContains(t, saveResp.Data.PortalConfig.Content.AboutText, "<iframe")
+	assert.Contains(t, saveResp.Data.PortalConfig.Content.AboutText, "Array<string>")
 	assert.Contains(t, saveResp.Data.PortalConfig.Content.AboutText, "**Reliable**")
 
 	// Agent reset_portal_config preserves brand_name & logo_url while resetting portal_config.

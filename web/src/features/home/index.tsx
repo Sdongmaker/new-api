@@ -38,6 +38,7 @@ export function Home() {
   const { auth } = useAuthStore()
   const isAuthenticated = !!auth.user
   const agentSite = useSystemConfigStore((s) => s.config.agentSite) // FORK-MOUNT: agent
+  const statusLoading = useSystemConfigStore((s) => s.loading) // FORK-MOUNT: agent
   const { content, isLoaded, isUrl } = useHomePageContent()
 
   const syncIframePreferences = useCallback(() => {
@@ -60,6 +61,17 @@ export function Home() {
       syncIframePreferences()
     }
   }, [isUrl, syncIframePreferences])
+
+  // FORK-MOUNT: agent — avoid flashing primary landing page before /api/status resolves
+  if (statusLoading) {
+    return (
+      <PublicLayout showMainContainer={false}>
+        <main className='flex min-h-screen items-center justify-center'>
+          <div className='text-muted-foreground'>{t('Loading...')}</div>
+        </main>
+      </PublicLayout>
+    )
+  }
 
   // FORK-MOUNT: agent
   if (agentSite) {

@@ -82,6 +82,7 @@ import {
   AGENT_PORTAL_OPTIONAL_SIDEBAR_MODULES,
   getContrastRatio,
   isValidHexColor,
+  isValidRecommendedModel,
   normalizePortalConfig,
   pickContrastForeground,
   validateHttpsPortalUrl,
@@ -201,6 +202,20 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
 
   const primaryHex = portalConfig.theme.primary_color.trim()
   const primaryHexValid = primaryHex === '' || isValidHexColor(primaryHex)
+  const recommendedModelValid = isValidRecommendedModel(
+    portalConfig.api_guide.recommended_model
+  )
+  const presetImpliedHidden = useMemo(() => {
+    const set = new Set<AgentPortalOptionalSidebarModule>()
+    if (portalConfig.navigation.sidebar_preset === 'image_focus') {
+      set.add('chat')
+    } else if (portalConfig.navigation.sidebar_preset === 'minimal') {
+      for (const m of AGENT_PORTAL_OPTIONAL_SIDEBAR_MODULES) {
+        set.add(m)
+      }
+    }
+    return set
+  }, [portalConfig.navigation.sidebar_preset])
   const contrastInfo = useMemo(() => {
     if (!primaryHex || !isValidHexColor(primaryHex)) return null
     const fg = pickContrastForeground(primaryHex)
@@ -221,6 +236,9 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
       }
       if (!primaryHexValid) {
         throw new Error(t('Primary color must be a valid 6-digit hex color'))
+      }
+      if (!recommendedModelValid) {
+        throw new Error(t('Invalid recommended model name'))
       }
       if (parsedWelcomeQuota < 0) {
         throw new Error(t('Welcome quota must be non-negative'))
@@ -1437,23 +1455,38 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
                 </p>
                 <div className='flex flex-wrap gap-3 pt-1'>
                   {AGENT_PORTAL_OPTIONAL_SIDEBAR_MODULES.map((mod) => {
+                    const hiddenByPreset = presetImpliedHidden.has(mod)
                     const checked =
+                      hiddenByPreset ||
                       portalConfig.navigation.hidden_sidebar_modules.includes(
                         mod
                       )
                     return (
                       <label
                         key={mod}
-                        className='flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs'
+                        className={cn(
+                          'flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs',
+                          hiddenByPreset
+                            ? 'bg-muted/50 text-muted-foreground cursor-not-allowed'
+                            : 'cursor-pointer'
+                        )}
                       >
                         <Checkbox
-                          disabled={props.readOnly}
+                          disabled={props.readOnly || hiddenByPreset}
                           checked={checked}
                           onCheckedChange={(val) =>
                             toggleHiddenModule(mod, Boolean(val))
                           }
                         />
                         <span>{t(OPTIONAL_MODULE_LABELS[mod])}</span>
+                        {hiddenByPreset && (
+                          <Badge
+                            variant='secondary'
+                            className='px-1.5 py-0 text-[10px]'
+                          >
+                            {t('Preset')}
+                          </Badge>
+                        )}
                       </label>
                     )
                   })}
@@ -1505,6 +1538,11 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
                     placeholder='gpt-image-1'
                     className='font-mono text-xs'
                   />
+                  {!recommendedModelValid && (
+                    <p className='text-destructive text-xs'>
+                      {t('Invalid recommended model name')}
+                    </p>
+                  )}
                 </div>
 
                 <div className='space-y-1.5 sm:col-span-2'>

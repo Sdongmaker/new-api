@@ -30,10 +30,12 @@ import {
   CardTitle,
 } from '@/components/ui/card'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { useTheme } from '@/context/theme-provider'
 import { cn } from '@/lib/utils'
 
 import {
   buildPrimaryColorVariables,
+  PRESET_LIGHT_PREVIEW_TOKENS,
   validateHttpsPortalUrl,
 } from '../lib/portal-theme'
 import type { AgentPortalConfig } from '../types'
@@ -80,11 +82,13 @@ const DARK_SURFACE_VARS: Record<string, string> = {
 
 export function AgentPortalPreviewCard(props: AgentPortalPreviewCardProps) {
   const { t } = useTranslation()
+  const { resolvedTheme } = useTheme()
+  const hostIsDark = resolvedTheme === 'dark'
   const [view, setView] = useState<PreviewView>('home')
   const [previewDark, setPreviewDark] = useState(
     () => props.portalConfig.theme.default_color_mode === 'dark'
   )
-  const [faviconFailed, setFaviconFailed] = useState(false)
+  const [failedFaviconUrl, setFailedFaviconUrl] = useState<string | null>(null)
 
   const portal = props.portalConfig
   const displayBrand = props.brandName.trim() || t('Agent Portal')
@@ -100,16 +104,33 @@ export function AgentPortalPreviewCard(props: AgentPortalPreviewCardProps) {
       ? props.logoUrl.trim()
       : '')
 
-  const scopedStyle = useMemo<CSSProperties>(() => {
-    const surface = previewDark ? DARK_SURFACE_VARS : LIGHT_SURFACE_VARS
+  // Inheritable baseline surface variables sit on the outer wrapper so
+  // `[data-theme-preset='...']` CSS rules on the inner canvas always take effect
+  // without being overridden by inline styles on the same element.
+  const outerSurfaceStyle = useMemo<CSSProperties>(
+    () => (previewDark ? DARK_SURFACE_VARS : LIGHT_SURFACE_VARS) as CSSProperties,
+    [previewDark]
+  )
+
+  // Only needed when previewing Light mode while the outer host console is Dark,
+  // because `<html class="dark">` would otherwise match `.dark [data-theme-preset]`.
+  const lightInDarkOverrideStyle = useMemo<CSSProperties | undefined>(() => {
+    if (!hostIsDark || previewDark) return undefined
+    const tokens = PRESET_LIGHT_PREVIEW_TOKENS[portal.theme.preset]
+    if (!tokens) return undefined
+    return {
+      ...LIGHT_SURFACE_VARS,
+      ...tokens,
+    } as CSSProperties
+  }, [hostIsDark, portal.theme.preset, previewDark])
+
+  // Apply custom hex `--primary*` inline ONLY when primary_color is non-empty.
+  const customPrimaryStyle = useMemo<CSSProperties | undefined>(() => {
     const primaryVars = buildPrimaryColorVariables(
       portal.theme.primary_color,
       previewDark
     )
-    return {
-      ...surface,
-      ...primaryVars,
-    } as CSSProperties
+    return primaryVars ? (primaryVars as CSSProperties) : undefined
   }, [portal.theme.primary_color, previewDark])
 
   const effectiveHidden = useMemo(() => {
@@ -194,14 +215,14 @@ export function AgentPortalPreviewCard(props: AgentPortalPreviewCardProps) {
               <span className='bg-warning/60 size-2 rounded-full' />
               <span className='bg-success/60 size-2 rounded-full' />
               <div className='bg-background border-border/70 ml-1 flex min-w-0 flex-1 items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px]'>
-                {candidateFavicon && !faviconFailed ? (
+                {candidateFavicon && failedFaviconUrl !== candidateFavicon ? (
                   <img
                     key={candidateFavicon}
                     src={candidateFavicon}
                     alt=''
                     referrerPolicy='no-referrer'
                     className='size-3.5 shrink-0 rounded-xs object-contain'
-                    onError={() => setFaviconFailed(true)}
+                    onError={() => setFailedFaviconUrl(candidateFavicon)}
                   />
                 ) : (
                   <Globe
@@ -217,15 +238,23 @@ export function AgentPortalPreviewCard(props: AgentPortalPreviewCardProps) {
             </div>
           </div>
 
-          {/* Isolated preview canvas */}
-          <div className={previewDark ? 'dark' : undefined}>
+          {/* Isolated preview canvas: outer holds baseline surface vars, preset div lets CSS rules apply, inner applies optional custom primary_color */}
+          <div
+            className={previewDark ? 'dark' : undefined}
+            style={outerSurfaceStyle}
+          >
             <div
               data-slot='agent-portal-preview-canvas'
               data-theme-preset={presetAttr}
               data-theme-radius={radiusAttr}
-              style={scopedStyle}
-              className='bg-background text-foreground min-h-[290px] p-4 text-xs transition-colors'
+              style={lightInDarkOverrideStyle}
+              className='bg-background text-foreground min-h-[290px] transition-colors'
             >
+              <div
+                data-slot='agent-portal-preview-primary-scope'
+                style={customPrimaryStyle}
+                className='p-4 text-xs'
+              >
               {view === 'login' && (
                 <div className='mx-auto flex max-w-[260px] flex-col gap-3 py-2'>
                   <div className='flex items-center justify-center gap-2'>
@@ -493,6 +522,7 @@ export function AgentPortalPreviewCard(props: AgentPortalPreviewCardProps) {
                   </div>
                 </div>
               )}
+              </div>
             </div>
           </div>
         </div>
