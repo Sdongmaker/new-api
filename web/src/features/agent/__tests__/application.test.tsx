@@ -36,7 +36,7 @@ import { ApproveApplicationDialog } from '../admin/approve-application-dialog'
 import * as agentApi from '../api'
 import { ApplyAgentCard } from '../application/apply-agent-card'
 import { ApplyAgentDialog } from '../application/apply-agent-dialog'
-import { parseQuotaFromInput } from '../lib/helpers'
+import { isSafeHttpsUrl, parseQuotaFromInput } from '../lib/helpers'
 import { parsePositiveDecimal } from '../lib/pricing'
 import type { AgentApplicationRow } from '../types'
 
@@ -554,7 +554,9 @@ describe('self-service agent application UI and root approval workflow', () => {
 
     await user.clear(logoInput)
     await user.type(logoInput, 'https://cdn.example.com/logo.png')
-    expect(screen.getByAltText('Logo preview')).toBeVisible()
+    const logoImg = screen.getByAltText('Logo preview')
+    expect(logoImg).toBeVisible()
+    expect(logoImg).toHaveAttribute('referrerpolicy', 'no-referrer')
 
     // Fill remaining fields and submit full payload.
     await user.type(screen.getByLabelText('Agent Name'), 'Nebula Studio')
@@ -578,6 +580,120 @@ describe('self-service agent application UI and root approval workflow', () => {
         apply_reason: '',
       })
     })
+  })
+
+  test('ApplyAgentDialog disables Submit upfront for reserved prefix, combines blank-brand availability check into 1 request, and invalidates availability cache on 409 conflict', async () => {
+    const user = userEvent.setup()
+    let prefixCheckCount = 0
+    const checkSpy = vi
+      .spyOn(agentApi, 'checkAgentApplicationAvailability')
+      .mockImplementation(async (params) => {
+        if (params.prefix === 'freshprefix') {
+          prefixCheckCount += 1
+          if (prefixCheckCount === 1) {
+            return { prefix: { available: true, reason: 'AVAILABLE' } }
+          }
+          return {
+            prefix: {
+              available: false,
+              reason: 'TAKEN_BY_PENDING_APPLICATION',
+              message:
+                'Subdomain prefix is already taken by a pending application',
+            },
+          }
+        }
+        return {
+          name: params.name
+            ? { available: true, reason: 'AVAILABLE' }
+            : undefined,
+          brand_name: params.brand_name
+            ? { available: true, reason: 'AVAILABLE' }
+            : undefined,
+        }
+      })
+
+    const conflict409 = {
+      isAxiosError: true,
+      response: {
+        status: 409,
+        data: {
+          success: false,
+          code: 'AGENT_PREFIX_PENDING_CONFLICT',
+          field: 'desired_prefix',
+          message:
+            'Subdomain prefix is already taken by a pending application',
+        },
+      },
+    }
+    vi.spyOn(agentApi, 'submitAgentApplication').mockRejectedValueOnce(
+      conflict409
+    )
+
+    // P2-3: isSafeHttpsUrl rejects credentialed URLs.
+    expect(isSafeHttpsUrl('https://user:pass@cdn.example.com/logo.png')).toBe(
+      false
+    )
+    expect(isSafeHttpsUrl('https://cdn.example.com/logo.png')).toBe(true)
+
+    render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <ApplyAgentDialog
+          open
+          onOpenChange={() => undefined}
+          rootDomain='28.al'
+          reservedPrefixes={['admin', 'new']}
+        />
+      </QueryClientProvider>
+    )
+
+    const submitBtn = screen.getByRole('button', {
+      name: 'Submit Application',
+    })
+    const prefixInput = screen.getByLabelText('Desired Subdomain Prefix')
+
+    // P2-E2E: Reserved prefix disables Submit button upfront.
+    await user.type(prefixInput, 'admin')
+    expect(screen.getByText('Subdomain prefix is reserved')).toBeVisible()
+    expect(submitBtn).toBeDisabled()
+
+    // Switch to valid prefix -> check passes (Available).
+    await user.clear(prefixInput)
+    await user.type(prefixInput, 'freshprefix')
+    await user.tab()
+    await waitFor(() => expect(prefixCheckCount).toBe(1))
+    await waitFor(() => expect(submitBtn).toBeEnabled())
+
+    // P2-1: Typing Agent Name with blank brand fires ONE combined availability request (name + brand_name).
+    const nameInput = screen.getByLabelText('Agent Name')
+    await user.type(nameInput, 'Combined Brand Studio')
+    await user.tab()
+    await waitFor(() => {
+      expect(checkSpy).toHaveBeenCalledWith(
+        {
+          name: 'Combined Brand Studio',
+          brand_name: 'Combined Brand Studio',
+        },
+        expect.any(AbortSignal)
+      )
+    })
+    const brandOnlyCalls = checkSpy.mock.calls.filter(
+      ([p]) => Boolean(p.brand_name) && !p.name
+    )
+    expect(brandOnlyCalls).toHaveLength(0)
+
+    await user.type(
+      screen.getByLabelText('Contact Information'),
+      'Telegram @fresh'
+    )
+    await user.click(submitBtn)
+
+    // P1-3 & P2-6: 409 conflict maps inline error, shows alert, AND invalidates cached availability so fresh conflict is fetched!
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent(
+      'Subdomain prefix is already taken by a pending application'
+    )
+    await waitFor(() => expect(prefixCheckCount).toBeGreaterThanOrEqual(2))
+    expect(submitBtn).toBeDisabled()
   })
 
   test('ApplyAgentCard shows submitted distinct brand name and logo URL on pending application', async () => {

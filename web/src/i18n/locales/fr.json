@@ -513,6 +513,7 @@
     "Agent Management": "Gestion des agents",
     "Agent maximum hierarchy level exceeded": "Niveau hiérarchique maximal d'agent dépassé",
     "Agent Name": "Nom de l’agent",
+    "Agent name exceeds the maximum allowed length": "Le nom d'agent dépasse la longueur maximale autorisée",
     "Agent name is already in use": "Ce nom d'agent est déjà utilisé",
     "Agent name is already taken by a pending application": "Ce nom d'agent est déjà réservé par une demande en attente",
     "Agent name is required": "Le nom de l'agent est requis",

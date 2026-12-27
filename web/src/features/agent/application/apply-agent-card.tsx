@@ -440,6 +440,7 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
                               <img
                                 src={pendingApp.desired_logo_url}
                                 alt={t('Logo preview')}
+                                referrerPolicy='no-referrer'
                                 className='h-6 w-6 shrink-0 rounded border object-contain'
                                 onError={() =>
                                   setFailedLogoUrl(

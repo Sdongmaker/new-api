@@ -1274,3 +1274,196 @@ func TestAgentApplicationFieldsConflictsAvailabilityAnd3LevelApprove(t *testing.
 	require.Equal(t, http.StatusConflict, subUpdateDupBrand.Code, subUpdateDupBrand.Body.String())
 	assert.Contains(t, subUpdateDupBrand.Body.String(), `"field":"brand_name"`)
 }
+
+func TestAgentApplicationReviewHardeningAndConcurrency(t *testing.T) {
+	f := setupAgentApplicationFixture(t)
+
+	// P1-1(a): Clearing brand_name to "" when fallback name collides with another agent's brand_name -> 409!
+	agentAlpha, _, err := model.CreateAgentTx(model.CreateAgentParams{
+		Username:              "alpha_owner",
+		Password:              "StrongPass123!",
+		Email:                 "alpha@28.al",
+		Name:                  "Alpha Core",
+		BrandName:             "Alpha Unique Brand",
+		SubdomainPrefix:       "alphacore",
+		DefaultWholesaleRatio: decimal.RequireFromString("0.9"),
+		OperatorUserID:        f.rootUser.Id,
+		OperatorRole:          "root",
+	})
+	require.NoError(t, err)
+	agentOther, _, err := model.CreateAgentTx(model.CreateAgentParams{
+		Username:              "other_owner",
+		Password:              "StrongPass123!",
+		Email:                 "other@28.al",
+		Name:                  "Other Studio",
+		BrandName:             "Alpha Core", // matches agentAlpha.Name!
+		SubdomainPrefix:       "otherstudio",
+		DefaultWholesaleRatio: decimal.RequireFromString("0.9"),
+		OperatorUserID:        f.rootUser.Id,
+		OperatorRole:          "root",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, agentOther)
+
+	clearBrandRec := performAppJSON(newAgentApplicationTestEngine(f.rootUser), http.MethodPut, fmt.Sprintf("/api/admin/agents/%d", agentAlpha.ID), "new.28.al", map[string]any{
+		"brand_name": "",
+	})
+	require.Equal(t, http.StatusConflict, clearBrandRec.Code, clearBrandRec.Body.String())
+	assert.Contains(t, clearBrandRec.Body.String(), `"field":"brand_name"`)
+
+	// P1-1(b): Agent with brand_name == "" renaming name to collide with another agent's brand_name -> 409!
+	require.NoError(t, f.db.Model(&model.Agent{}).Where("id = ?", f.agentA.ID).Update("brand_name", "").Error)
+	renameToBrandRec := performAppJSON(newAgentApplicationTestEngine(f.rootUser), http.MethodPut, fmt.Sprintf("/api/admin/agents/%d", f.agentA.ID), "new.28.al", map[string]any{
+		"name": "Alpha Unique Brand",
+	})
+	require.Equal(t, http.StatusConflict, renameToBrandRec.Code, renameToBrandRec.Body.String())
+	assert.Contains(t, renameToBrandRec.Body.String(), `"field":"brand_name"`)
+
+	// P1-1(c): Agent A (name="Existing Agent", brand_name="") vs applicant (desired_name="Beta", desired_brand_name="Existing Agent") -> 409!
+	crossBrandAppRec := performAppJSON(newAgentApplicationTestEngine(f.directUserA), http.MethodPost, "/api/agent/application", "new.28.al", map[string]any{
+		"desired_name":       "Beta Unique",
+		"desired_brand_name": "Existing Agent",
+		"desired_prefix":     "betaunique",
+		"contact_info":       "tg:@beta",
+	})
+	require.Equal(t, http.StatusConflict, crossBrandAppRec.Code, crossBrandAppRec.Body.String())
+	assert.Contains(t, crossBrandAppRec.Body.String(), `"field":"desired_brand_name"`)
+
+	// P2-2: Eligibility thresholds gate check-availability with 403.
+	prevCfg := agent_setting.GetConfig()
+	agent_setting.SetConfig(agent_setting.Config{
+		Enabled:          true,
+		RootDomain:       "28.al",
+		PrimaryDomain:    "new.28.al",
+		SelfApplyEnabled: true,
+		ApplyMinQuota:    500_000,
+	})
+	threshRec := performAppJSON(newAgentApplicationTestEngine(f.directUserA), http.MethodGet, "/api/agent/application/check-availability?prefix=freeprobe", "new.28.al", nil)
+	assert.Equal(t, http.StatusForbidden, threshRec.Code)
+	agent_setting.SetConfig(prevCfg)
+
+	// P2-4: Distinct error message for oversized agent name vs brand name & CreateChildAgentTx rune check.
+	long65 := string(bytes.Repeat([]byte("a"), 65))
+	longNameRec := performAppJSON(newAgentApplicationTestEngine(f.directUserA), http.MethodPost, "/api/agent/application", "new.28.al", map[string]any{
+		"desired_name":   long65,
+		"desired_prefix": "longnameok",
+		"contact_info":   "tg:@long",
+	})
+	assert.Equal(t, http.StatusBadRequest, longNameRec.Code)
+	assert.Contains(t, longNameRec.Body.String(), "Agent name exceeds the maximum allowed length")
+
+	_, _, _, childErr := model.CreateChildAgentTx(model.CreateChildAgentParams{
+		ParentAgentID:   agentAlpha.ID,
+		Username:        "child_long_name",
+		Password:        "StrongPass123!",
+		Name:            long65,
+		SubdomainPrefix: "childlong",
+	})
+	require.Error(t, childErr)
+	assert.Contains(t, childErr.Error(), "Agent name exceeds the maximum allowed length")
+
+	// P2-5: Omitted logo_url on approve still re-validates inherited desired_logo_url via ValidateAgentHTTPSURL!
+	appBadLogo, err := model.SubmitAgentApplicationTx(model.SubmitAgentApplicationParams{
+		UserID:        f.directUserA.Id,
+		DesiredName:   "Inherited Logo Test",
+		DesiredPrefix: "inheritedlogo",
+		ContactInfo:   "tg:@logo",
+	})
+	require.NoError(t, err)
+	require.NoError(t, f.db.Model(&model.AgentApplication{}).Where("id = ?", appBadLogo.ID).Update("desired_logo_url", "https://127.0.0.1/ssrf.png").Error)
+	approveBadLogoRec := performAppJSON(newAgentApplicationTestEngine(f.rootUser), http.MethodPost, fmt.Sprintf("/api/admin/agent-applications/%d/approve", appBadLogo.ID), "new.28.al", map[string]any{
+		"name":             "Inherited Logo Test",
+		"subdomain_prefix": "inheritedlogo",
+	})
+	assert.Equal(t, http.StatusBadRequest, approveBadLogoRec.Code, approveBadLogoRec.Body.String())
+
+	// P1-2: Multi-user concurrent SubmitAgentApplicationTx race on SQLite -> strictly 1 succeeds, 7 conflict!
+	pwHash, err := common.HashAccountPassword("StrongPass123!")
+	require.NoError(t, err)
+	const racers = 8
+	racerUsers := make([]*model.User, racers)
+	for i := range racers {
+		u := &model.User{
+			Username:    fmt.Sprintf("racer_app_%d", i),
+			Password:    pwHash,
+			Email:       fmt.Sprintf("racer_app_%d@example.com", i),
+			DisplayName: fmt.Sprintf("racer_%d", i),
+			Role:        common.RoleCommonUser,
+			Status:      common.UserStatusEnabled,
+			Quota:       100_000,
+			Group:       "default",
+			AffCode:     common.GetRandomString(6),
+			AuthVersion: 1,
+		}
+		require.NoError(t, f.db.Create(u).Error)
+		racerUsers[i] = u
+	}
+
+	var submitOK atomic.Int32
+	var submitConflict atomic.Int32
+	var submitOtherErr atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range racers {
+		uid := racerUsers[i].Id
+		wg.Go(func() {
+			<-start
+			_, submitErr := model.SubmitAgentApplicationTx(model.SubmitAgentApplicationParams{
+				UserID:           uid,
+				DesiredName:      "Race Winner Studio",
+				DesiredBrandName: "Race Winner Brand",
+				DesiredPrefix:    "racewinner",
+				ContactInfo:      "tg:@racer",
+			})
+			switch submitErr {
+			case nil:
+				submitOK.Add(1)
+			case model.ErrAgentPrefixPendingConflict, model.ErrAgentNamePendingConflict, model.ErrAgentBrandNamePendingConflict:
+				submitConflict.Add(1)
+			default:
+				submitOtherErr.Add(1)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	assert.Equal(t, int32(1), submitOK.Load(), "strictly 1 concurrent multi-user application should succeed")
+	assert.Equal(t, int32(racers-1), submitConflict.Load(), "all other racers must receive conflict error")
+	assert.Equal(t, int32(0), submitOtherErr.Load(), "zero unexpected/deadlock errors allowed")
+
+	// P1-2: Concurrent CreateAgentTx with distinct prefixes/usernames but identical name -> strictly 1 succeeds!
+	var createOK atomic.Int32
+	var createConflict atomic.Int32
+	var createOtherErr atomic.Int32
+	start2 := make(chan struct{})
+	for i := range racers {
+		idx := i
+		wg.Go(func() {
+			<-start2
+			_, _, createErr := model.CreateAgentTx(model.CreateAgentParams{
+				Username:              fmt.Sprintf("race_agent_%d", idx),
+				Password:              "StrongPass123!",
+				Email:                 fmt.Sprintf("race_agent_%d@28.al", idx),
+				Name:                  "Concurrent Agent Name",
+				BrandName:             fmt.Sprintf("Unique Brand %d", idx),
+				SubdomainPrefix:       fmt.Sprintf("raceag%d", idx),
+				DefaultWholesaleRatio: decimal.RequireFromString("0.9"),
+				OperatorUserID:        f.rootUser.Id,
+				OperatorRole:          "root",
+			})
+			switch createErr {
+			case nil:
+				createOK.Add(1)
+			case model.ErrAgentNameTaken, model.ErrAgentBrandNameTaken:
+				createConflict.Add(1)
+			default:
+				createOtherErr.Add(1)
+			}
+		})
+	}
+	close(start2)
+	wg.Wait()
+	assert.Equal(t, int32(1), createOK.Load(), "strictly 1 concurrent CreateAgentTx with same name should succeed")
+	assert.Equal(t, int32(racers-1), createConflict.Load())
+	assert.Equal(t, int32(0), createOtherErr.Load())
+}

@@ -227,7 +227,7 @@ func AgentCreateSubAgent(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, err)
 		return
 	}
-	cleanName, err := service.ValidateAgentBrandName(req.Name)
+	cleanName, err := service.ValidateAgentName(req.Name)
 	if err != nil {
 		common.ApiErrorStatus(c, http.StatusBadRequest, err)
 		return
@@ -371,7 +371,7 @@ func AgentUpdateSubAgent(c *gin.Context) {
 		req.LogoURL = &cleanLogo
 	}
 	if req.Name != nil {
-		cleanName, err := service.ValidateAgentBrandName(*req.Name)
+		cleanName, err := service.ValidateAgentName(*req.Name)
 		if err != nil {
 			common.ApiErrorStatus(c, http.StatusBadRequest, err)
 			return

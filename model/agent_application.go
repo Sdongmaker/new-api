@@ -352,6 +352,39 @@ func checkPendingApplicationBrandNameConflictTx(tx *gorm.DB, effectiveBrand stri
 	return nil
 }
 
+// CheckAgentApplicationProbeEligibility verifies that userID is an active
+// regular non-agent/non-sub-user account that meets configured self-apply
+// thresholds before allowing availability probing.
+func CheckAgentApplicationProbeEligibility(userID int) error {
+	if !agent_setting.IsSelfApplyEnabled() {
+		return ErrAgentApplicationDisabled
+	}
+	if userID <= 0 {
+		return ErrAgentInvalidUser
+	}
+	var user User
+	if err := DB.Where("id = ?", userID).First(&user).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrAgentInvalidUser
+		}
+		return err
+	}
+	if user.Status != common.UserStatusEnabled || user.Role != common.RoleCommonUser {
+		return ErrAgentInvalidUser
+	}
+	isAgent, isSubUser, err := IsUserAgentOrSubUser(userID)
+	if err != nil {
+		return err
+	}
+	if isAgent || isSubUser {
+		return ErrAgentInvalidUser
+	}
+	if _, _, threshErr := evaluateApplicationThresholds(&user); threshErr != nil {
+		return threshErr
+	}
+	return nil
+}
+
 // CheckAgentApplicationAvailability checks non-empty prefix, name, and
 // brand_name parameters against validation/reserved lists, existing agents, and
 // pending applications without disclosing owner or applicant metadata.
@@ -406,7 +439,7 @@ func CheckAgentApplicationAvailability(params CheckAgentApplicationAvailabilityP
 			result.Name = &FieldAvailabilityResult{
 				Available: false,
 				Reason:    AvailabilityReasonInvalid,
-				Message:   "Brand name exceeds the maximum allowed length",
+				Message:   "Agent name exceeds the maximum allowed length",
 			}
 		} else if err := checkAgentNameConflictTx(DB, rawName, 0); errors.Is(err, ErrAgentNameTaken) {
 			result.Name = &FieldAvailabilityResult{
@@ -482,7 +515,7 @@ func SubmitAgentApplicationTx(params SubmitAgentApplicationParams) (*AgentApplic
 		return nil, newAgentValidationError("Desired agent name is required")
 	}
 	if utf8.RuneCountInString(desiredName) > 64 {
-		return nil, newAgentValidationError("Brand name exceeds the maximum allowed length")
+		return nil, newAgentValidationError("Agent name exceeds the maximum allowed length")
 	}
 	desiredBrandName := strings.TrimSpace(params.DesiredBrandName)
 	if utf8.RuneCountInString(desiredBrandName) > 64 {
@@ -504,7 +537,8 @@ func SubmitAgentApplicationTx(params SubmitAgentApplicationParams) (*AgentApplic
 	now := common.GetTimestamp()
 	var created AgentApplication
 
-	err = DB.Transaction(func(tx *gorm.DB) error {
+	lockKeys := buildAgentUniquenessLockKeys(prefix, desiredName, effectiveBrand)
+	err = withAgentUniquenessLockTx(lockKeys, func(tx *gorm.DB) error {
 		// Lock users row to serialize concurrent submissions for the same user.
 		var user User
 		if err := lockForUpdate(tx).Where("id = ?", params.UserID).First(&user).Error; err != nil {
@@ -671,6 +705,7 @@ type ApproveAgentApplicationParams struct {
 	SubdomainPrefix               string
 	BrandName                     string
 	LogoURL                       *string
+	ValidateLogoURL               func(string) (string, error)
 	FooterHTML                    string
 	ContactInfo                   string
 	DefaultWholesaleRatio         decimal.Decimal
@@ -728,7 +763,7 @@ func ApproveAgentApplicationTx(params ApproveAgentApplicationParams) (*ApproveAg
 		return nil, newAgentValidationError("Wholesale ratio must be between 0.000001 and 100")
 	}
 	if utf8.RuneCountInString(name) > 64 {
-		return nil, newAgentValidationError("Brand name exceeds the maximum allowed length")
+		return nil, newAgentValidationError("Agent name exceeds the maximum allowed length")
 	}
 	if params.LogoURL != nil && utf8.RuneCountInString(strings.TrimSpace(*params.LogoURL)) > 512 {
 		return nil, newAgentValidationError("Logo URL exceeds the maximum allowed length")
@@ -781,6 +816,21 @@ func ApproveAgentApplicationTx(params ApproveAgentApplicationParams) (*ApproveAg
 		return nil, newAgentValidationError("Brand name exceeds the maximum allowed length")
 	}
 
+	var probeApp AgentApplication
+	if err := DB.Select("id, desired_brand_name").Where("id = ?", params.ApplicationID).First(&probeApp).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrAgentApplicationNotFound
+		}
+		return nil, err
+	}
+	probeBrandName := requestedBrandName
+	if probeBrandName == "" {
+		probeBrandName = strings.TrimSpace(probeApp.DesiredBrandName)
+	}
+	if probeBrandName == "" {
+		probeBrandName = name
+	}
+
 	now := common.GetTimestamp()
 	var beforeApp, afterApp AgentApplication
 	var createdAgent *Agent
@@ -788,7 +838,8 @@ func ApproveAgentApplicationTx(params ApproveAgentApplicationParams) (*ApproveAg
 	var fundLedger *AgentLedger
 	var fundDelta int64
 
-	err = DB.Transaction(func(tx *gorm.DB) error {
+	lockKeys := buildAgentUniquenessLockKeys(prefix, name, probeBrandName)
+	err = withAgentUniquenessLockTx(lockKeys, func(tx *gorm.DB) error {
 		// 1. Lock agent_applications row first (strictly precedes users/agents locks).
 		if err := lockForUpdate(tx).Where("id = ?", params.ApplicationID).First(&beforeApp).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -810,6 +861,12 @@ func ApproveAgentApplicationTx(params ApproveAgentApplicationParams) (*ApproveAg
 		logoURL := strings.TrimSpace(beforeApp.DesiredLogoURL)
 		if params.LogoURL != nil {
 			logoURL = strings.TrimSpace(*params.LogoURL)
+		} else if logoURL != "" && params.ValidateLogoURL != nil {
+			validatedLogo, valErr := params.ValidateLogoURL(logoURL)
+			if valErr != nil {
+				return newAgentValidationError(valErr.Error())
+			}
+			logoURL = validatedLogo
 		}
 		if utf8.RuneCountInString(logoURL) > 512 {
 			return newAgentValidationError("Logo URL exceeds the maximum allowed length")

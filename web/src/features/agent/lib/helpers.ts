@@ -184,6 +184,7 @@ export function isSafeHttpsUrl(raw?: string | null): boolean {
   if (!trimmed) return false
   try {
     const parsed = new URL(trimmed)
+    if (parsed.username || parsed.password) return false
     return parsed.protocol === 'https:' && parsed.hostname.length > 0
   } catch {
     return false

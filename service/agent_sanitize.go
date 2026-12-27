@@ -165,6 +165,15 @@ func extractSafeFooterHref(attrs []html.Attribute) string {
 	return ""
 }
 
+// ValidateAgentName trims, strips control characters, and enforces <= 64 runes.
+func ValidateAgentName(raw string) (string, error) {
+	cleaned := strings.TrimSpace(stripControlChars(raw, false))
+	if utf8.RuneCountInString(cleaned) > MaxAgentBrandNameLen {
+		return "", common.NewMessage("Agent name exceeds the maximum allowed length")
+	}
+	return cleaned, nil
+}
+
 // ValidateAgentBrandName trims, strips control characters, and enforces <= 64 runes.
 func ValidateAgentBrandName(raw string) (string, error) {
 	cleaned := strings.TrimSpace(stripControlChars(raw, false))

@@ -193,7 +193,7 @@ func AdminCreateAgent(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, err)
 		return
 	}
-	cleanName, err := service.ValidateAgentBrandName(req.Name)
+	cleanName, err := service.ValidateAgentName(req.Name)
 	if err != nil {
 		common.ApiErrorStatus(c, http.StatusBadRequest, err)
 		return
@@ -321,7 +321,7 @@ func AdminUpdateAgent(c *gin.Context) {
 		req.FooterHTML = &sanitizedFooter
 	}
 	if req.Name != nil {
-		cleanName, err := service.ValidateAgentBrandName(*req.Name)
+		cleanName, err := service.ValidateAgentName(*req.Name)
 		if err != nil {
 			common.ApiErrorStatus(c, http.StatusBadRequest, err)
 			return

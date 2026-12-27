@@ -513,6 +513,7 @@
     "Agent Management": "Quản lý đại lý",
     "Agent maximum hierarchy level exceeded": "Đã vượt quá cấp bậc đại lý tối đa",
     "Agent Name": "Tên đại lý",
+    "Agent name exceeds the maximum allowed length": "Tên đại lý vượt quá độ dài tối đa cho phép",
     "Agent name is already in use": "Tên đại lý này đã được sử dụng",
     "Agent name is already taken by a pending application": "Tên đại lý này đã được đăng ký trong một hồ sơ đang chờ duyệt",
     "Agent name is required": "Tên đại lý là bắt buộc",

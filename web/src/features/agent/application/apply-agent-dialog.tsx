@@ -99,18 +99,15 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
 
   const trimmedName = desiredName.trim()
   const trimmedBrand = desiredBrandName.trim()
-  const effectiveBrand = trimmedBrand || trimmedName
   const validPrefix = prefixCheck.valid ? prefixCheck.normalized : ''
   const validName =
     trimmedName.length > 0 && trimmedName.length <= 64 ? trimmedName : ''
-  const validBrand =
-    effectiveBrand.length > 0 && effectiveBrand.length <= 64
-      ? effectiveBrand
-      : ''
+  const validExplicitBrand =
+    trimmedBrand.length > 0 && trimmedBrand.length <= 64 ? trimmedBrand : ''
 
   const debouncedPrefix = useDebounce(validPrefix, 400)
   const debouncedName = useDebounce(validName, 400)
-  const debouncedBrand = useDebounce(validBrand, 400)
+  const debouncedExplicitBrand = useDebounce(validExplicitBrand, 400)
 
   const prefixQueryValue =
     validPrefix &&
@@ -122,10 +119,11 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
     (blurredTargets.name === validName || debouncedName === validName)
       ? validName
       : ''
-  const brandQueryValue =
-    validBrand &&
-    (blurredTargets.brandName === validBrand || debouncedBrand === validBrand)
-      ? validBrand
+  const explicitBrandQueryValue =
+    validExplicitBrand &&
+    (blurredTargets.brandName === validExplicitBrand ||
+      debouncedExplicitBrand === validExplicitBrand)
+      ? validExplicitBrand
       : ''
 
   const prefixAvailabilityQuery = useQuery({
@@ -144,6 +142,7 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
     meta: { errorToast: false },
   })
 
+  // Check Agent Name and fallback effective brand_name together in a single HTTP request.
   const nameAvailabilityQuery = useQuery({
     queryKey: [
       'agent',
@@ -153,27 +152,31 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
       nameQueryValue.toLowerCase(),
     ],
     queryFn: ({ signal }) =>
-      checkAgentApplicationAvailability({ name: nameQueryValue }, signal),
+      checkAgentApplicationAvailability(
+        { name: nameQueryValue, brand_name: nameQueryValue },
+        signal
+      ),
     enabled: Boolean(nameQueryValue),
     staleTime: 10_000,
     retry: false,
     meta: { errorToast: false },
   })
 
+  // Only fire a separate brand_name request when the user enters an explicit brand name.
   const brandAvailabilityQuery = useQuery({
     queryKey: [
       'agent',
       'application',
       'availability',
       'brand_name',
-      brandQueryValue.toLowerCase(),
+      explicitBrandQueryValue.toLowerCase(),
     ],
     queryFn: ({ signal }) =>
       checkAgentApplicationAvailability(
-        { brand_name: brandQueryValue },
+        { brand_name: explicitBrandQueryValue },
         signal
       ),
-    enabled: Boolean(brandQueryValue),
+    enabled: Boolean(explicitBrandQueryValue),
     staleTime: 10_000,
     retry: false,
     meta: { errorToast: false },
@@ -185,16 +188,22 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
   const nameAvailability = nameQueryValue
     ? nameAvailabilityQuery.data?.name
     : undefined
-  const brandAvailability = brandQueryValue
-    ? brandAvailabilityQuery.data?.brand_name
-    : undefined
+  let brandAvailability: FieldAvailabilityResult | undefined
+  if (trimmedBrand) {
+    brandAvailability = explicitBrandQueryValue
+      ? brandAvailabilityQuery.data?.brand_name
+      : undefined
+  } else if (nameQueryValue) {
+    brandAvailability = nameAvailabilityQuery.data?.brand_name
+  }
 
   const checkingPrefix =
     Boolean(prefixQueryValue) && prefixAvailabilityQuery.isFetching
   const checkingName =
     Boolean(nameQueryValue) && nameAvailabilityQuery.isFetching
-  const checkingBrand =
-    Boolean(brandQueryValue) && brandAvailabilityQuery.isFetching
+  const checkingBrand = trimmedBrand
+    ? Boolean(explicitBrandQueryValue) && brandAvailabilityQuery.isFetching
+    : checkingName
 
   const submitMutation = useMutation({
     mutationFn: (payload: SubmitAgentApplicationPayload) =>
@@ -217,6 +226,11 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
       )
       setServerError(msg)
       const conflict = extractAgentServerConflict(err, msg)
+      if (conflict) {
+        void queryClient.invalidateQueries({
+          queryKey: ['agent', 'application', 'availability'],
+        })
+      }
       if (conflict?.field) {
         if (
           conflict.field === 'desired_prefix' ||
@@ -294,6 +308,7 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
   const nameConflict = nameAvailability?.available === false
   const brandConflict = brandAvailability?.available === false
   const prefixConflict = prefixAvailability?.available === false
+  const prefixInvalid = Boolean(desiredPrefix.trim() && !prefixCheck.valid)
   const logoTrimmed = desiredLogoUrl.trim()
   const logoInvalid =
     logoTrimmed.length > 0 &&
@@ -308,7 +323,7 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
     if (!cleanName) {
       nextErrors.desiredName = t('Desired agent name is required')
     } else if (cleanName.length > 64) {
-      nextErrors.desiredName = t('Brand name exceeds the maximum allowed length')
+      nextErrors.desiredName = t('Agent name exceeds the maximum allowed length')
     } else if (nameConflict) {
       nextErrors.desiredName = getAvailabilityMessage(
         nameAvailability,
@@ -444,6 +459,7 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
             disabled={
               submitMutation.isPending ||
               hasAvailabilityConflict ||
+              prefixInvalid ||
               logoInvalid
             }
           >
@@ -477,7 +493,6 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
             setBlurredTargets((prev) => ({
               ...prev,
               name: validName,
-              brandName: trimmedBrand ? prev.brandName : validName,
             }))
           }}
           placeholder={t('e.g. Studio AI')}
@@ -514,8 +529,11 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
           value={desiredBrandName}
           onChange={(e) => handleBrandNameChange(e.target.value)}
           onBlur={() => {
-            if (!validBrand) return
-            setBlurredTargets((prev) => ({ ...prev, brandName: validBrand }))
+            if (!validExplicitBrand) return
+            setBlurredTargets((prev) => ({
+              ...prev,
+              brandName: validExplicitBrand,
+            }))
           }}
           placeholder={t('Leave blank to match Agent Name')}
         />
@@ -628,6 +646,7 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
             <img
               src={logoTrimmed}
               alt={t('Logo preview')}
+              referrerPolicy='no-referrer'
               className='h-8 w-8 shrink-0 rounded object-contain'
               onError={() => setLogoPreviewFailed(true)}
             />

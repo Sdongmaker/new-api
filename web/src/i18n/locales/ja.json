@@ -513,6 +513,7 @@
     "Agent Management": "代理店管理",
     "Agent maximum hierarchy level exceeded": "代理店の最大階層レベルを超えています",
     "Agent Name": "代理店名",
+    "Agent name exceeds the maximum allowed length": "代理店名が最大文字数を超えています",
     "Agent name is already in use": "この代理店名は既に使用されています",
     "Agent name is already taken by a pending application": "この代理店名は審査待ちの申請で使用中です",
     "Agent name is required": "代理店名は必須です",

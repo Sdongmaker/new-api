@@ -513,6 +513,7 @@
     "Agent Management": "Управление агентами",
     "Agent maximum hierarchy level exceeded": "Превышен максимальный уровень иерархии агентов",
     "Agent Name": "Название агента",
+    "Agent name exceeds the maximum allowed length": "Название агента превышает максимально допустимую длину",
     "Agent name is already in use": "Это название агента уже занято",
     "Agent name is already taken by a pending application": "Это название агента уже занято заявкой на рассмотрении",
     "Agent name is required": "Необходимо указать имя агента",

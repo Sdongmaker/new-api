@@ -513,6 +513,7 @@
     "Agent Management": "Agent Management",
     "Agent maximum hierarchy level exceeded": "Agent maximum hierarchy level exceeded",
     "Agent Name": "Agent Name",
+    "Agent name exceeds the maximum allowed length": "Agent name exceeds the maximum allowed length",
     "Agent name is already in use": "Agent name is already in use",
     "Agent name is already taken by a pending application": "Agent name is already taken by a pending application",
     "Agent name is required": "Agent name is required",

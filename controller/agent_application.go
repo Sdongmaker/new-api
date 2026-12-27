@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -91,13 +92,21 @@ func AgentCheckApplicationAvailability(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Only regular accounts can apply to become an agent"))
 		return
 	}
-	isAgent, isSubUser, err := model.IsUserAgentOrSubUser(userID)
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	if isAgent || isSubUser {
-		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Account is not eligible to apply"))
+	if err := model.CheckAgentApplicationProbeEligibility(userID); err != nil {
+		switch {
+		case errors.Is(err, model.ErrAgentApplicationDisabled):
+			writeAgentModelError(c, err)
+		case errors.Is(err, model.ErrAgentApplicationMinQuotaNotMet):
+			common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Account balance does not meet the minimum requirement for agent application"))
+		case errors.Is(err, model.ErrAgentApplicationMinUsedNotMet):
+			common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Historical usage does not meet the minimum requirement for agent application"))
+		case errors.Is(err, model.ErrAgentApplicationEmailRequired):
+			common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Please bind an email address to your account before applying"))
+		case errors.Is(err, model.ErrAgentInvalidUser):
+			common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Account is not eligible to apply"))
+		default:
+			common.ApiError(c, err)
+		}
 		return
 	}
 
@@ -110,7 +119,7 @@ func AgentCheckApplicationAvailability(c *gin.Context) {
 	}
 	var nameInvalidResult *model.FieldAvailabilityResult
 	if rawName != "" {
-		cleanName, nameErr := service.ValidateAgentBrandName(rawName)
+		cleanName, nameErr := service.ValidateAgentName(rawName)
 		if nameErr != nil {
 			nameInvalidResult = &model.FieldAvailabilityResult{
 				Available: false,
@@ -186,7 +195,7 @@ func AgentSubmitApplication(c *gin.Context) {
 		return
 	}
 
-	cleanName, err := service.ValidateAgentBrandName(req.DesiredName)
+	cleanName, err := service.ValidateAgentName(req.DesiredName)
 	if err != nil {
 		common.ApiErrorStatus(c, http.StatusBadRequest, err)
 		return
@@ -200,7 +209,7 @@ func AgentSubmitApplication(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, err)
 		return
 	}
-	if len(strings.TrimSpace(req.DesiredLogoURL)) > 512 {
+	if utf8.RuneCountInString(strings.TrimSpace(req.DesiredLogoURL)) > 512 {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Logo URL exceeds the maximum allowed length"))
 		return
 	}
@@ -333,7 +342,7 @@ func AdminApproveAgentApplication(c *gin.Context) {
 	}
 	var logoURLPtr *string
 	if req.LogoURL != nil {
-		if len(strings.TrimSpace(*req.LogoURL)) > 512 {
+		if utf8.RuneCountInString(strings.TrimSpace(*req.LogoURL)) > 512 {
 			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Logo URL exceeds the maximum allowed length"))
 			return
 		}
@@ -349,7 +358,7 @@ func AdminApproveAgentApplication(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, err)
 		return
 	}
-	cleanName, err := service.ValidateAgentBrandName(req.Name)
+	cleanName, err := service.ValidateAgentName(req.Name)
 	if err != nil {
 		common.ApiErrorStatus(c, http.StatusBadRequest, err)
 		return
@@ -407,11 +416,14 @@ func AdminApproveAgentApplication(c *gin.Context) {
 
 	actorRole := roleNameForAudit(c.GetInt("role"))
 	res, err := model.ApproveAgentApplicationTx(model.ApproveAgentApplicationParams{
-		ApplicationID:                 appID,
-		Name:                          cleanName,
-		SubdomainPrefix:               req.SubdomainPrefix,
-		BrandName:                     cleanBrand,
-		LogoURL:                       logoURLPtr,
+		ApplicationID:   appID,
+		Name:            cleanName,
+		SubdomainPrefix: req.SubdomainPrefix,
+		BrandName:       cleanBrand,
+		LogoURL:         logoURLPtr,
+		ValidateLogoURL: func(raw string) (string, error) {
+			return service.ValidateAgentHTTPSURL(raw, "Logo URL must be a valid HTTPS URL")
+		},
 		FooterHTML:                    sanitizedFooter,
 		ContactInfo:                   cleanContact,
 		DefaultWholesaleRatio:         ratio,

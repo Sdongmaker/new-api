@@ -513,6 +513,7 @@
     "Agent Management": "代理商管理",
     "Agent maximum hierarchy level exceeded": "已達到代理商最大層級上限",
     "Agent Name": "代理名稱",
+    "Agent name exceeds the maximum allowed length": "代理名稱超過允許的最大長度",
     "Agent name is already in use": "此代理名稱已被使用",
     "Agent name is already taken by a pending application": "此代理名稱已被待審核申請佔用",
     "Agent name is required": "代理商名稱不能為空",
