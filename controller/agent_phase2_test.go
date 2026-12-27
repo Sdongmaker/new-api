@@ -756,6 +756,9 @@ func TestAgentOnlineTopUpPricingRoutingGuardsAndSwitch(t *testing.T) {
 	oldTopUpLink := common.TopUpLink
 	oldStripeUnit := setting.StripeUnitPrice
 	oldStripeMin := setting.StripeMinTopUp
+	oldStripePromo := setting.StripePromotionCodesEnabled
+	oldCreemKey := setting.CreemApiKey
+	oldCreemProducts := setting.CreemProducts
 	oldWaffoUnit := setting.WaffoUnitPrice
 	oldWaffoMin := setting.WaffoMinTopUp
 	oldWaffoReturn := setting.WaffoReturnUrl
@@ -774,6 +777,9 @@ func TestAgentOnlineTopUpPricingRoutingGuardsAndSwitch(t *testing.T) {
 		common.TopUpLink = oldTopUpLink
 		setting.StripeUnitPrice = oldStripeUnit
 		setting.StripeMinTopUp = oldStripeMin
+		setting.StripePromotionCodesEnabled = oldStripePromo
+		setting.CreemApiKey = oldCreemKey
+		setting.CreemProducts = oldCreemProducts
 		setting.WaffoUnitPrice = oldWaffoUnit
 		setting.WaffoMinTopUp = oldWaffoMin
 		setting.WaffoReturnUrl = oldWaffoReturn
@@ -793,6 +799,9 @@ func TestAgentOnlineTopUpPricingRoutingGuardsAndSwitch(t *testing.T) {
 	common.TopUpLink = "https://shop.example.com"
 	setting.StripeUnitPrice = 1
 	setting.StripeMinTopUp = 1
+	setting.StripePromotionCodesEnabled = true
+	setting.CreemApiKey = "creem_test_key"
+	setting.CreemProducts = `[{"productId":"prod_bundle","name":"Discount Pack","price":80,"currency":"USD","quota":50000000}]`
 	setting.WaffoUnitPrice = 1
 	setting.WaffoMinTopUp = 1
 	setting.WaffoReturnUrl = "https://new.28.al/custom-waffo-return"
@@ -825,15 +834,41 @@ func TestAgentOnlineTopUpPricingRoutingGuardsAndSwitch(t *testing.T) {
 
 	directInfo := callTopUpInfo(f.directUser.Id)
 	assert.Equal(t, true, directInfo["enable_redemption"])
+	assert.Equal(t, true, directInfo["enable_creem_topup"])
 	assert.NotEmpty(t, directInfo["discount"])
 	assert.Equal(t, "https://shop.example.com", directInfo["topup_link"])
 
 	for _, uid := range []int{f.agentAUser.Id, f.subAUser.Id} {
 		info := callTopUpInfo(uid)
 		assert.Equal(t, false, info["enable_redemption"])
+		assert.Equal(t, false, info["enable_creem_topup"], "P0-1: Creem must be disabled for agents and sub-users")
+		assert.Equal(t, "[]", info["creem_products"], "P0-1: Creem products must be stripped for agents and sub-users")
 		assert.Empty(t, info["discount"], "discount must be stripped for agent/sub-user")
 		assert.Empty(t, info["topup_link"])
 	}
+
+	// P2-4: applyAgentTopUpInfoOverrides fails closed if DB lookup errors.
+	closedSQLDB, err := gorm.Open(sqlite.Open("file:closed_topup_info?mode=memory"), &gorm.Config{})
+	require.NoError(t, err)
+	rawClosed, err := closedSQLDB.DB()
+	require.NoError(t, err)
+	require.NoError(t, rawClosed.Close())
+	savedDB := model.DB
+	model.DB = closedSQLDB
+	failClosedData := gin.H{
+		"discount":           map[int]float64{100: 0.85},
+		"enable_redemption":  true,
+		"enable_creem_topup": true,
+		"creem_products":     setting.CreemProducts,
+		"topup_link":         "https://shop.example.com",
+	}
+	applyAgentTopUpInfoOverrides(f.directUser.Id, failClosedData)
+	model.DB = savedDB
+	assert.Empty(t, failClosedData["discount"])
+	assert.Equal(t, false, failClosedData["enable_redemption"])
+	assert.Equal(t, false, failClosedData["enable_creem_topup"])
+	assert.Equal(t, "[]", failClosedData["creem_products"])
+	assert.Empty(t, failClosedData["topup_link"])
 
 	// 2. Payment quoting endpoints force TopupGroupRatio=1.0 & AmountDiscount=1.0 for agents & sub-users.
 	quoteJSON := func(handler gin.HandlerFunc, uid int, host string, body string) string {
@@ -931,16 +966,22 @@ func TestAgentOnlineTopUpPricingRoutingGuardsAndSwitch(t *testing.T) {
 	assert.Equal(t, "https://alice.28.al/wallet", stripeReq.SuccessURL)
 	assert.Equal(t, "https://alice.28.al/wallet", stripeReq.CancelURL)
 
-	// Creem checkout request includes verified agent subdomain success_url
-	var capturedCreemReq CreemCheckoutRequest
-	creemBody, err := common.Marshal(CreemCheckoutRequest{
-		ProductId:  "prod_1",
-		RequestId:  "ref_1",
-		SuccessUrl: "https://alice.28.al/wallet",
-	})
-	require.NoError(t, err)
-	require.NoError(t, common.Unmarshal(creemBody, &capturedCreemReq))
-	assert.Equal(t, "https://alice.28.al/wallet", capturedCreemReq.SuccessUrl)
+	// P1-1: Stripe AllowPromotionCodes must be disabled when forceBaseRate is true, even if globally enabled.
+	agentStripeParams := buildStripeTopUpSessionParams(10, "https://alice.28.al/wallet", "https://alice.28.al/wallet", true)
+	require.NotNil(t, agentStripeParams.AllowPromotionCodes)
+	assert.False(t, *agentStripeParams.AllowPromotionCodes, "P1-1: Stripe promo codes must be disabled for agents and sub-users")
+	directStripeParams := buildStripeTopUpSessionParams(10, "", "", false)
+	require.NotNil(t, directStripeParams.AllowPromotionCodes)
+	assert.True(t, *directStripeParams.AllowPromotionCodes, "Direct platform users retain global StripePromotionCodesEnabled")
+
+	// P2-1: Waffo checkout AppName uses verified agent subdomain BrandName instead of primary SystemName.
+	waffoSubCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	waffoSubCtx.Request = httptest.NewRequest(http.MethodPost, "/api/user/waffo/pay", nil)
+	waffoSubCtx.Request.Host = "alice.28.al"
+	waffoGoods := buildWaffoTopUpGoodsInfoForRequest(waffoSubCtx, 50)
+	assert.Equal(t, f.agentA.BrandName, waffoGoods.AppName)
+
+	// P0-1: Creem payment endpoint stays behind RejectAgentOrSubUserPlatformFunding (403 for both agent and sub-user).
 
 	// 5. AllowAgentOrSubUserOnlineTopUp middleware matrix + non-online funding still blocked
 	checkOnlineGuard := func(uid int, host string) int {
@@ -1044,9 +1085,9 @@ func TestAgentOnlineTopUpPricingRoutingGuardsAndSwitch(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, recallRec.Code)
 	assert.Contains(t, recallRec.Body.String(), "Recall amount exceeds net quota transferred by agent")
 
-	// Non-online funding routes (redemption, checkin, aff_transfer, subscriptions) remain strictly 403
+	// Non-online funding + Creem routes (redemption, checkin, aff_transfer, subscriptions, creem) remain strictly 403
 	for _, uid := range []int{f.agentAUser.Id, f.subAUser.Id} {
-		for _, route := range []string{"/api/user/topup", "/api/user/checkin", "/api/user/aff_transfer", "/api/subscription/epay/pay"} {
+		for _, route := range []string{"/api/user/topup", "/api/user/creem/pay", "/api/user/checkin", "/api/user/aff_transfer", "/api/subscription/epay/pay"} {
 			eng := gin.New()
 			eng.POST(route, func(c *gin.Context) {
 				c.Set("id", uid)

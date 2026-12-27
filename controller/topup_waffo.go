@@ -71,6 +71,22 @@ func buildWaffoTopUpGoodsInfo(amount int64) *order.GoodsInfo {
 	}
 }
 
+// FORK-MOUNT: agent — use verified agent subdomain brand name on Waffo checkout
+func buildWaffoTopUpGoodsInfoForRequest(c *gin.Context, amount int64) *order.GoodsInfo {
+	info := buildWaffoTopUpGoodsInfo(amount)
+	if domainCtx := service.GetAgentDomainContext(c); domainCtx != nil &&
+		domainCtx.Kind == service.DomainKindAgent && domainCtx.Snapshot != nil {
+		brand := strings.TrimSpace(domainCtx.Snapshot.BrandName)
+		if brand == "" {
+			brand = strings.TrimSpace(domainCtx.Snapshot.Name)
+		}
+		if brand != "" {
+			info.AppName = brand
+		}
+	}
+	return info
+}
+
 // zeroDecimalCurrencies 零小数位币种，金额不能带小数点
 var zeroDecimalCurrencies = map[string]bool{
 	"IDR": true, "JPY": true, "KRW": true, "VND": true,
@@ -90,6 +106,7 @@ func getWaffoPayMoney(amount float64, group string) float64 {
 	return getWaffoPayMoneyWithOptions(amount, group, false)
 }
 
+// FORK-MOUNT: agent
 func getWaffoPayMoneyWithOptions(amount float64, group string, forceBaseRate bool) float64 {
 	originalAmount := amount
 	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
@@ -280,7 +297,8 @@ func RequestWaffoPay(c *gin.Context) {
 	}
 
 	currency := getWaffoCurrency()
-	goodsInfo := buildWaffoTopUpGoodsInfo(req.Amount)
+	// FORK-MOUNT: agent
+	goodsInfo := buildWaffoTopUpGoodsInfoForRequest(c, req.Amount)
 	createParams := &order.CreateOrderParams{
 		PaymentRequestID: paymentRequestId,
 		MerchantOrderID:  merchantOrderId,

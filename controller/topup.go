@@ -177,6 +177,7 @@ func getPayMoney(amount int64, group string) float64 {
 	return getPayMoneyWithOptions(amount, group, false)
 }
 
+// FORK-MOUNT: agent
 func getPayMoneyWithOptions(amount int64, group string, forceBaseRate bool) float64 {
 	dAmount := decimal.NewFromInt(amount)
 	// 充值金额以“展示类型”为准：

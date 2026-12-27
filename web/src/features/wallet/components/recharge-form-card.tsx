@@ -399,9 +399,12 @@ export function RechargeFormCard({
                 {!hasStandardPaymentMethods && !hasWaffoPaymentMethods && (
                   <Alert>
                     <AlertDescription>
-                      {t(
-                        'No payment methods available. Please contact administrator.'
-                      )}
+                      {/* FORK-MOUNT: agent */}
+                      {hideRedemption
+                        ? t('Online top-up is currently unavailable.')
+                        : t(
+                            'No payment methods available. Please contact administrator.'
+                          )}
                     </AlertDescription>
                   </Alert>
                 )}
@@ -492,9 +495,12 @@ export function RechargeFormCard({
       ) : (
         <Alert>
           <AlertDescription>
-            {t(
-              'Online topup is not enabled. Please use redemption code or contact administrator.'
-            )}
+            {/* FORK-MOUNT: agent */}
+            {hideRedemption
+              ? t('Online top-up is currently unavailable.')
+              : t(
+                  'Online topup is not enabled. Please use redemption code or contact administrator.'
+                )}
           </AlertDescription>
         </Alert>
       )}

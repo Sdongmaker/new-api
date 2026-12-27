@@ -63,6 +63,7 @@ func getWaffoPancakePayMoney(amount int64, group string) float64 {
 	return getWaffoPancakePayMoneyWithOptions(amount, group, false)
 }
 
+// FORK-MOUNT: agent
 func getWaffoPancakePayMoneyWithOptions(amount int64, group string, forceBaseRate bool) float64 {
 	dAmount := decimal.NewFromInt(amount)
 	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {

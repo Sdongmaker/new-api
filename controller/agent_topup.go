@@ -22,16 +22,19 @@ func shouldForceAgentBaseTopUpPricing(userID int) (bool, error) {
 
 // applyAgentTopUpInfoOverrides ensures /api/user/topup/info returns exact
 // parity with backend payment calculation for agents and sub-users (no tiered
-// amount discount and no redemption channel).
+// amount discount, no Creem fixed-price bundles, and no redemption channel).
+// Fails closed if agent/sub-user lookup errors.
 func applyAgentTopUpInfoOverrides(userID int, data gin.H) {
 	if data == nil {
 		return
 	}
 	forceBaseRate, err := shouldForceAgentBaseTopUpPricing(userID)
-	if err != nil || !forceBaseRate {
+	if err == nil && !forceBaseRate {
 		return
 	}
 	data["discount"] = map[int]float64{}
 	data["enable_redemption"] = false
+	data["enable_creem_topup"] = false
+	data["creem_products"] = "[]"
 	data["topup_link"] = ""
 }

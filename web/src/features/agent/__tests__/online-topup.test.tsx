@@ -31,6 +31,7 @@ import { useAuthStore } from '@/stores/auth-store'
 import { AgentFormDialog } from '../admin/agent-form-dialog'
 import * as agentApi from '../api'
 import { ReconcilePanel } from '../components/reconcile-panel'
+import { AgentLedgerTab } from '../console/ledger-tab'
 import { SubUserQuotaDialog } from '../console/sub-user-dialogs'
 import type {
   AdminAgentSummary,
@@ -417,5 +418,170 @@ describe('Agent & sub-user online top-up UI', () => {
     expect(
       screen.getByRole('switch', { name: 'Allow Customer Online Top-Up' })
     ).toHaveAttribute('aria-checked', 'false')
+  })
+
+  test('AgentOnlineWallet renders ErrorState with retry when getSelf fails (P1-2)', async () => {
+    const user = userEvent.setup()
+    useAuthStore.getState().auth.setUser({
+      id: 301,
+      username: 'sub_error',
+      role: 1,
+      agent_info: {
+        is_agent: false,
+        is_sub_user: true,
+        allow_sub_online_topup: true,
+        agent_contact_info: 'support@alice.28.al',
+      },
+    })
+    const getSelfSpy = vi
+      .spyOn(libApi, 'getSelf')
+      .mockResolvedValueOnce({
+        success: false,
+        message: 'Temporary error',
+      } as never)
+      .mockResolvedValueOnce({
+        success: true,
+        data: {
+          id: 301,
+          username: 'sub_error',
+          quota: 1000000,
+          used_quota: 0,
+          request_count: 0,
+          aff_quota: 0,
+          aff_history_quota: 0,
+          aff_count: 0,
+          group: 'default',
+        },
+      } as never)
+
+    const queryClient = createQueryClient()
+    render(
+      <QueryClientProvider client={queryClient}>
+        <Wallet />
+      </QueryClientProvider>
+    )
+
+    const retryButton = await screen.findByRole('button', { name: 'Retry' })
+    expect(retryButton).toBeVisible()
+    await user.click(retryButton)
+    await waitFor(() => expect(getSelfSpy).toHaveBeenCalledTimes(2))
+  })
+
+  test('AgentOnlineWallet shows agent-safe fallback without redemption/administrator copy when gateways are disabled (P1-2)', async () => {
+    vi.spyOn(walletApi, 'getTopupInfo').mockResolvedValue({
+      success: true,
+      data: {
+        enable_online_topup: false,
+        enable_stripe_topup: false,
+        enable_creem_topup: false,
+        enable_waffo_topup: false,
+        enable_waffo_pancake_topup: false,
+        enable_redemption: false,
+        payment_compliance_confirmed: false,
+        pay_methods: [],
+        min_topup: 1,
+        stripe_min_topup: 1,
+        amount_options: [],
+        discount: {},
+        topup_link: '',
+      },
+    })
+
+    useAuthStore.getState().auth.setUser({
+      id: 302,
+      username: 'sub_no_gateway',
+      role: 1,
+      agent_info: {
+        is_agent: false,
+        is_sub_user: true,
+        allow_sub_online_topup: true,
+        agent_contact_info: 'tg:@alice_agent',
+      },
+    })
+
+    const queryClient = createQueryClient()
+    render(
+      <QueryClientProvider client={queryClient}>
+        <Wallet />
+      </QueryClientProvider>
+    )
+
+    expect(
+      await screen.findByText(
+        'Online top-up is currently unavailable. Please use the agent contact information below to recharge.'
+      )
+    ).toBeVisible()
+    expect(screen.queryByText(/redemption code/i)).toBeNull()
+    expect(screen.queryByText(/contact administrator/i)).toBeNull()
+    expect(screen.getByText('tg:@alice_agent')).toBeVisible()
+  })
+
+  test('AgentOnlineWallet hides View Model Pricing link when pricing nav module is disabled (P2-3)', async () => {
+    useAuthStore.getState().auth.setUser({
+      id: 303,
+      username: 'sub_no_pricing',
+      role: 1,
+      agent_info: {
+        is_agent: false,
+        is_sub_user: true,
+        allow_sub_online_topup: true,
+      },
+    })
+
+    const queryClient = createQueryClient()
+    queryClient.setQueryData(STATUS_QUERY_KEY, {
+      price: 1,
+      quota_per_unit: 500000,
+      quota_display_type: 'USD',
+      usd_exchange_rate: 1,
+      HeaderNavModules: JSON.stringify({ pricing: false }),
+    })
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <Wallet />
+      </QueryClientProvider>
+    )
+
+    expect(await screen.findByText('Online Top-Up Notice')).toBeVisible()
+    expect(screen.queryByRole('link', { name: 'View Model Pricing' })).toBeNull()
+  })
+
+  test('AgentLedgerTab displays "-" in Agent Before -> After column for sub_online_topup rows (P2-2)', async () => {
+    vi.spyOn(agentApi, 'listAgentLedger').mockResolvedValue({
+      page: 1,
+      page_size: 20,
+      total: 1,
+      items: [
+        {
+          id: 10,
+          idempotency_key: 'sub_topup:ORDER-1',
+          agent_id: 1,
+          sub_user_id: 88,
+          type: 'sub_online_topup',
+          amount: 5000000,
+          agent_quota_before: 0,
+          agent_quota_after: 0,
+          sub_quota_before: 1000000,
+          sub_quota_after: 6000000,
+          operator_user_id: 0,
+          operator_role: 'system',
+          ref_id: 'ORDER-1',
+          remark: 'Sub-user online top-up (epay)',
+          created_at: 1700000000,
+        },
+      ],
+    })
+
+    const queryClient = createQueryClient()
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentLedgerTab />
+      </QueryClientProvider>
+    )
+
+    expect(await screen.findByText('Customer Online Top-Up')).toBeVisible()
+    expect(screen.queryByText('$0.00 -> $0.00')).toBeNull()
+    expect(screen.getByText('-')).toBeVisible()
   })
 })

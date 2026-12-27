@@ -17,6 +17,7 @@ import (
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -496,6 +497,16 @@ func TestAgentDisableSubOnlineTopUpLegacyUpgradeAndIdempotency(t *testing.T) {
 		})
 
 		require.NoError(t, db.AutoMigrate(&User{}, &UserSession{}, &SystemTask{}))
+		// Ensure clean legacy starting state when sharing a test database across subtests.
+		_ = db.Migrator().DropTable(
+			&AgentAuditLog{},
+			&AgentProfitRecord{},
+			&AgentLedger{},
+			&AgentPriceRule{},
+			&AgentPricingTemplate{},
+			&AgentSubUser{},
+			&Agent{},
+		)
 		// 1. Simulate legacy agents table WITHOUT disable_sub_online_topup column.
 		type LegacyAgent struct {
 			ID                      int64          `gorm:"primaryKey"`
@@ -568,17 +579,60 @@ func TestAgentDisableSubOnlineTopUpLegacyUpgradeAndIdempotency(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 1, reloadedOff2.DisableSubOnlineTopUp)
 
-		// 5. Verify ListAgentSubUsers + MaxRecallableQuota SQL runs cleanly on this dialect.
+		// 5. Verify non-zero SUM(CASE WHEN ...) scanning in ListAgentSubUsers AND
+		// TransferAgentSubUserQuotaTx("recall") on this dialect (including PG PreferSimpleProtocol).
+		require.NoError(t, db.AutoMigrate(&TopUp{}))
+		_, _, err = PlatformFundAgentTx(disabledAgent.ID, "fund", 10_000_000, "db-compat-fund-0001", 1, "root", "seed")
+		require.NoError(t, err)
 		subUser, _, _, err := CreateAgentSubUserTx(CreateAgentSubUserParams{
-			AgentID: disabledAgent.ID, Username: "pg_compat_sub", Password: "StrongPass123!",
+			AgentID:              disabledAgent.ID,
+			Username:             "pg_compat_sub",
+			Password:             "StrongPass123!",
+			InitialTransferQuota: 1_000_000,
+			TransferLedgerType:   AgentLedgerTypeRegisterBonus,
+			IdempotencyKey:       "db-compat-bonus-0001",
+			OperatorUserID:       disabledAgent.UserID,
+			OperatorRole:         "agent",
 		})
 		require.NoError(t, err)
+		_, _, err = TransferAgentSubUserQuotaTx(disabledAgent.ID, subUser.Id, "transfer", 3_000_000, "db-compat-xfer-0001", disabledAgent.UserID, "xfer")
+		require.NoError(t, err)
+		_, _, err = TransferAgentSubUserQuotaTx(disabledAgent.ID, subUser.Id, "recall", 500_000, "db-compat-rc1-0001", disabledAgent.UserID, "rc1")
+		require.NoError(t, err)
+		// Net transferred = 1M bonus + 3M transfer - 0.5M recall = 3.5M.
+		// Add 2M sub-user online top-up -> balance 5.5M, max_recallable_quota stays 3.5M.
+		require.NoError(t, db.Create(&TopUp{
+			UserId:          subUser.Id,
+			Amount:          4,
+			Money:           4,
+			TradeNo:         "DB-COMPAT-ONLINE-1",
+			PaymentMethod:   "alipay",
+			PaymentProvider: PaymentProviderEpay,
+			Status:          common.TopUpStatusPending,
+		}).Error)
+		_, err = RechargeEpay("DB-COMPAT-ONLINE-1", "alipay", "127.0.0.1")
+		require.NoError(t, err)
+
 		rows, total, err := ListAgentSubUsers(disabledAgent.ID, AgentSubUserListFilter{}, 0, 10)
 		require.NoError(t, err)
 		assert.Equal(t, int64(1), total)
 		require.Len(t, rows, 1)
 		assert.Equal(t, subUser.Id, rows[0].UserID)
-		assert.Equal(t, int64(0), rows[0].MaxRecallableQuota)
+		assert.Equal(t, int64(5_500_000), rows[0].Quota)
+		assert.Equal(t, int64(3_500_000), rows[0].MaxRecallableQuota)
+
+		// Recall exceeding net transferred (3.5M) must fail with ErrAgentRecallExceedsTransferred.
+		_, _, err = TransferAgentSubUserQuotaTx(disabledAgent.ID, subUser.Id, "recall", 3_500_001, "db-compat-over-0001", disabledAgent.UserID, "over")
+		assert.ErrorIs(t, err, ErrAgentRecallExceedsTransferred)
+
+		// Recall within net transferred succeeds and reduces max_recallable_quota accordingly.
+		_, _, err = TransferAgentSubUserQuotaTx(disabledAgent.ID, subUser.Id, "recall", 1_000_000, "db-compat-rc2-0001", disabledAgent.UserID, "rc2")
+		require.NoError(t, err)
+		rows, _, err = ListAgentSubUsers(disabledAgent.ID, AgentSubUserListFilter{}, 0, 10)
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		assert.Equal(t, int64(4_500_000), rows[0].Quota)
+		assert.Equal(t, int64(2_500_000), rows[0].MaxRecallableQuota)
 
 		// 6. Pass 2 AutoMigrate MUST be 100% idempotent (0 ALTER TABLE statements).
 		alterCount.Store(0)
@@ -598,15 +652,30 @@ func TestAgentDisableSubOnlineTopUpLegacyUpgradeAndIdempotency(t *testing.T) {
 		runUpgradeSuite(t, db, common.DatabaseTypeSQLite, &alters)
 	})
 
-	if pgDSN := strings.TrimSpace(os.Getenv("TEST_PG_DSN")); pgDSN != "" {
-		t.Run("postgres", func(t *testing.T) {
+	if pgDSN := strings.TrimSpace(os.Getenv("TEST_POSTGRES_DSN")); pgDSN != "" {
+		t.Run("postgres_simple_protocol", func(t *testing.T) {
 			var alters atomic.Int32
-			db, err := gorm.Open(postgres.Open(pgDSN), &gorm.Config{Logger: &alterCountingLogger{alters: &alters}})
+			db, err := gorm.Open(postgres.New(postgres.Config{
+				DSN:                  pgDSN,
+				PreferSimpleProtocol: true,
+			}), &gorm.Config{Logger: &alterCountingLogger{alters: &alters}})
 			require.NoError(t, err)
 			sqlDB, err := db.DB()
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = sqlDB.Close() })
 			runUpgradeSuite(t, db, common.DatabaseTypePostgreSQL, &alters)
+		})
+	}
+
+	if mysqlDSN := strings.TrimSpace(os.Getenv("TEST_MYSQL_DSN")); mysqlDSN != "" {
+		t.Run("mysql", func(t *testing.T) {
+			var alters atomic.Int32
+			db, err := gorm.Open(mysql.Open(mysqlDSN), &gorm.Config{Logger: &alterCountingLogger{alters: &alters}})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = sqlDB.Close() })
+			runUpgradeSuite(t, db, common.DatabaseTypeMySQL, &alters)
 		})
 	}
 }

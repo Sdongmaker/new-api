@@ -129,7 +129,7 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.POST("/amount", allowAgentOnlineTopUp, controller.RequestAmount)
 				selfRoute.POST("/stripe/pay", allowAgentOnlineTopUp, middleware.CriticalRateLimit(), controller.RequestStripePay)
 				selfRoute.POST("/stripe/amount", allowAgentOnlineTopUp, controller.RequestStripeAmount)
-				selfRoute.POST("/creem/pay", allowAgentOnlineTopUp, middleware.CriticalRateLimit(), controller.RequestCreemPay)
+				selfRoute.POST("/creem/pay", rejectSubFunding, middleware.CriticalRateLimit(), controller.RequestCreemPay)
 				selfRoute.POST("/waffo/amount", allowAgentOnlineTopUp, controller.RequestWaffoAmount)
 				selfRoute.POST("/waffo/pay", allowAgentOnlineTopUp, middleware.CriticalRateLimit(), controller.RequestWaffoPay)
 				selfRoute.POST("/waffo-pancake/amount", allowAgentOnlineTopUp, controller.RequestWaffoPancakeAmount)

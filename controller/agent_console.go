@@ -491,8 +491,8 @@ func AgentUpdateSiteConfig(c *gin.Context) {
 		Action:        "domain.update",
 		TargetType:    "domain",
 		TargetID:      strconv.FormatInt(agent.ID, 10),
-		Before:        before,
-		After:         after,
+		Before:        buildAgentAuditSnapshot(before),
+		After:         buildAgentAuditSnapshot(after),
 	})
 	subdomainURL := "https://" + after.SubdomainPrefix + "." + agent_setting.RootDomain()
 	common.ApiSuccess(c, gin.H{

@@ -12,7 +12,6 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
-	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"io"
 	"net/http"
@@ -133,13 +132,7 @@ func (*CreemAdaptor) RequestPay(c *gin.Context, req *CreemPayRequest) {
 	}
 
 	// 创建支付链接，传入用户邮箱
-	// FORK-MOUNT: agent
-	var checkoutUrl string
-	if service.IsAgentSubdomainRequest(c) {
-		checkoutUrl, err = genCreemLinkWithSuccessURL(c.Request.Context(), referenceId, selectedProduct, user.Email, user.Username, paymentReturnPathForRequest(c, "/wallet"))
-	} else {
-		checkoutUrl, err = genCreemLink(c.Request.Context(), referenceId, selectedProduct, user.Email, user.Username)
-	}
+	checkoutUrl, err := genCreemLink(c.Request.Context(), referenceId, selectedProduct, user.Email, user.Username)
 	if err != nil {
 		logger.LogError(c.Request.Context(), common.LogText("Creem failed to create payment link user_id=%d trade_no=%s product_id=%s error=%q", id, referenceId, selectedProduct.ProductId, err.Error()))
 		paymentError(c, common.NewMessage("Failed to start payment"))
@@ -375,10 +368,9 @@ func handleCheckoutCompleted(c *gin.Context, event *CreemWebhookEvent) {
 }
 
 type CreemCheckoutRequest struct {
-	ProductId  string `json:"product_id"`
-	RequestId  string `json:"request_id"`
-	SuccessUrl string `json:"success_url,omitempty"` // FORK-MOUNT: agent
-	Customer   struct {
+	ProductId string `json:"product_id"`
+	RequestId string `json:"request_id"`
+	Customer  struct {
 		Email string `json:"email"`
 	} `json:"customer"`
 	Metadata map[string]string `json:"metadata,omitempty"`
@@ -390,10 +382,6 @@ type CreemCheckoutResponse struct {
 }
 
 func genCreemLink(ctx context.Context, referenceId string, product *CreemProduct, email string, username string) (string, error) {
-	return genCreemLinkWithSuccessURL(ctx, referenceId, product, email, username, "")
-}
-
-func genCreemLinkWithSuccessURL(ctx context.Context, referenceId string, product *CreemProduct, email string, username string, successURL string) (string, error) {
 	if setting.CreemApiKey == "" {
 		return "", errors.New("Creem API key is not configured")
 	}
@@ -407,9 +395,8 @@ func genCreemLinkWithSuccessURL(ctx context.Context, referenceId string, product
 
 	// 构建请求数据，确保包含用户邮箱
 	requestData := CreemCheckoutRequest{
-		ProductId:  product.ProductId,
-		RequestId:  referenceId, // 这个作为订单ID传递给Creem
-		SuccessUrl: successURL,
+		ProductId: product.ProductId,
+		RequestId: referenceId, // 这个作为订单ID传递给Creem
 		Customer: struct {
 			Email string `json:"email"`
 		}{
