@@ -17,12 +17,21 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useNavigate } from '@tanstack/react-router'
-import { User, Wallet, LogOut, Settings, ShieldCheck } from 'lucide-react'
+import {
+  Building2, // FORK-MOUNT: agent
+  LogOut,
+  Settings,
+  ShieldCheck,
+  Store, // FORK-MOUNT: agent
+  User,
+  Wallet,
+} from 'lucide-react'
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { SignOutDialog } from '@/components/sign-out-dialog'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
+import { Badge } from '@/components/ui/badge' // FORK-MOUNT: agent
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
@@ -31,6 +40,8 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
+import { AGENT_STATUS } from '@/features/agent/constants' // FORK-MOUNT: agent
+import { useAgentSelfApplyEnabled } from '@/features/agent/hooks/use-agent-self-apply-enabled' // FORK-MOUNT: agent
 import useDialogState from '@/hooks/use-dialog'
 import { useIsSidebarModuleVisible } from '@/hooks/use-sidebar-config'
 import { useUserDisplay } from '@/hooks/use-user-display'
@@ -47,6 +58,11 @@ export function ProfileDropdown() {
   const user = useAuthStore((state) => state.auth.user)
   const { displayName, roleLabel } = useUserDisplay(user)
   const isSuperAdmin = user?.role === ROLE.SUPER_ADMIN
+  // FORK-MOUNT: agent
+  const isAgent = Boolean(user?.agent_info?.is_agent)
+  const agentStatus = user?.agent_info?.agent_status ?? AGENT_STATUS.ACTIVE
+  const canOpenAgentConsole = isAgent && agentStatus !== AGENT_STATUS.DISABLED
+  const canSelfApplyAgent = useAgentSelfApplyEnabled()
   const isWalletVisible = useIsSidebarModuleVisible('/wallet')
   const isSecurityVisible = useIsSidebarModuleVisible('/security')
   const avatarName = user?.username || displayName
@@ -89,6 +105,19 @@ export function ProfileDropdown() {
                 <span className='text-muted-foreground text-xs'>
                   {roleLabel}
                 </span>
+                {/* FORK-MOUNT: agent */}
+                {isAgent && (
+                  <Badge
+                    variant={
+                      agentStatus === AGENT_STATUS.DISABLED
+                        ? 'destructive'
+                        : 'secondary'
+                    }
+                    className='h-4 px-1.5 py-0 text-[10px] leading-none font-medium'
+                  >
+                    {t('Agent')}
+                  </Badge>
+                )}
                 {user?.group && (
                   <>
                     <span className='text-muted-foreground text-xs'>·</span>
@@ -119,6 +148,29 @@ export function ProfileDropdown() {
             <DropdownMenuItem onClick={() => navigate({ to: '/wallet' })}>
               <Wallet className='size-4' />
               {t('Wallet')}
+            </DropdownMenuItem>
+          )}
+
+          {/* FORK-MOUNT: agent */}
+          {canOpenAgentConsole && (
+            <DropdownMenuItem
+              onClick={() =>
+                navigate({ to: '/agent/$tab', params: { tab: 'overview' } })
+              }
+            >
+              <Building2 className='size-4' />
+              {t('Agent Console')}
+            </DropdownMenuItem>
+          )}
+
+          {!isAgent && canSelfApplyAgent && (
+            <DropdownMenuItem
+              onClick={() =>
+                navigate({ to: '/profile', hash: 'apply-agent' })
+              }
+            >
+              <Store className='size-4' />
+              {t('Become an Agent')}
             </DropdownMenuItem>
           )}
 

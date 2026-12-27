@@ -47,6 +47,7 @@ interface PaymentConfirmDialogProps {
   processing: boolean
   discountRate?: number
   usdExchangeRate?: number
+  payableCurrencySymbol?: string // FORK-MOUNT: agent
 }
 
 export function PaymentConfirmDialog({
@@ -60,8 +61,14 @@ export function PaymentConfirmDialog({
   processing,
   discountRate = DEFAULT_DISCOUNT_RATE,
   usdExchangeRate = 1,
+  payableCurrencySymbol = '', // FORK-MOUNT: agent
 }: PaymentConfirmDialogProps) {
   const { t } = useTranslation()
+  // FORK-MOUNT: agent
+  const formatPayable = (value: number) =>
+    payableCurrencySymbol
+      ? `${payableCurrencySymbol}${formatCurrency(value)}`
+      : formatCurrency(value)
   const hasDiscount = discountRate > 0 && discountRate < 1 && paymentAmount > 0
   const originalAmount = hasDiscount ? paymentAmount / discountRate : 0
   const discountAmount = hasDiscount ? originalAmount - paymentAmount : 0
@@ -100,12 +107,12 @@ export function PaymentConfirmDialog({
               <Skeleton className='h-6 w-24' />
             ) : (
               <div className='flex items-baseline gap-2'>
-                <span className='text-2xl font-semibold'>
-                  {formatCurrency(paymentAmount)}
+                <span className='text-2xl font-semibold tabular-nums'>
+                  {formatPayable(paymentAmount)}
                 </span>
                 {hasDiscount && (
-                  <span className='text-muted-foreground text-sm line-through'>
-                    {formatCurrency(originalAmount)}
+                  <span className='text-muted-foreground text-sm line-through tabular-nums'>
+                    {formatPayable(originalAmount)}
                   </span>
                 )}
               </div>
@@ -116,8 +123,8 @@ export function PaymentConfirmDialog({
             <div className='bg-muted/50 rounded-lg p-3'>
               <div className='flex items-center justify-between text-sm'>
                 <span className='text-muted-foreground'>{t('You save')}</span>
-                <span className='font-semibold text-green-600'>
-                  {formatCurrency(discountAmount)}
+                <span className='font-semibold text-green-600 tabular-nums'>
+                  {formatPayable(discountAmount)}
                 </span>
               </div>
             </div>

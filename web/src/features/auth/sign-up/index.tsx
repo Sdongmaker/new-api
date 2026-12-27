@@ -17,10 +17,17 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Link } from '@tanstack/react-router'
+import type { ReactNode } from 'react' // FORK-MOUNT: agent
 import { useTranslation } from 'react-i18next'
 
-import { AgentAuthBrandingBanner } from '@/features/agent/components/agent-auth-branding-banner' // FORK-MOUNT: agent
+import { Skeleton } from '@/components/ui/skeleton' // FORK-MOUNT: agent
+import {
+  AgentAuthBrandingBanner,
+  AgentSubdomainBookmarkTip,
+} from '@/features/agent/components/agent-auth-branding-banner' // FORK-MOUNT: agent
+import { AgentSignUpClosedCard } from '@/features/agent/components/agent-sign-up-closed-card' // FORK-MOUNT: agent
 import { useStatus } from '@/hooks/use-status'
+import { useSystemConfigStore } from '@/stores/system-config-store' // FORK-MOUNT: agent
 
 import { AuthLayout } from '../auth-layout'
 import { TermsFooter } from '../components/terms-footer'
@@ -28,7 +35,31 @@ import { SignUpForm } from './components/sign-up-form'
 
 export function SignUp() {
   const { t } = useTranslation()
-  const { status } = useStatus()
+  // FORK-MOUNT: agent — avoid mounting SignUpForm before cold-start /api/status resolves
+  const { status, loading: statusLoading } = useStatus()
+  const storeAgentSite = useSystemConfigStore((s) => s.config.agentSite)
+  const agentSite =
+    status?.agent_site ?? status?.data?.agent_site ?? storeAgentSite
+  const isStatusColdLoading = statusLoading && !status
+  const agentSelfRegisterClosed = Boolean(
+    agentSite &&
+      (status?.register_enabled === false ||
+        status?.data?.register_enabled === false ||
+        !agentSite.allow_self_register)
+  )
+
+  let formContent: ReactNode = <SignUpForm />
+  if (isStatusColdLoading) {
+    formContent = (
+      <div className='space-y-4' aria-busy='true' aria-label={t('Loading...')}>
+        <Skeleton className='h-10 w-full rounded-md' />
+        <Skeleton className='h-10 w-full rounded-md' />
+        <Skeleton className='h-10 w-full rounded-md' />
+      </div>
+    )
+  } else if (agentSelfRegisterClosed && agentSite) {
+    formContent = <AgentSignUpClosedCard agentSite={agentSite} />
+  }
 
   return (
     <AuthLayout>
@@ -51,7 +82,11 @@ export function SignUp() {
           </p>
         </div>
 
-        <SignUpForm />
+        {/* FORK-MOUNT: agent */}
+        {formContent}
+
+        {/* FORK-MOUNT: agent */}
+        <AgentSubdomainBookmarkTip />
 
         <TermsFooter
           variant='sign-up'

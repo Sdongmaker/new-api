@@ -17,9 +17,15 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+  RouterProvider,
+} from '@tanstack/react-router'
 import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, describe, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
@@ -33,6 +39,10 @@ import { parseQuotaFromInput } from '../lib/helpers'
 import { parsePositiveDecimal } from '../lib/pricing'
 import type { AgentApplicationRow } from '../types'
 
+beforeEach(() => {
+  useSystemConfigStore.getState().setLoading(false)
+})
+
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
@@ -40,6 +50,7 @@ afterEach(() => {
   useSystemConfigStore.getState().setConfig({
     agentSite: undefined,
   })
+  useSystemConfigStore.getState().setLoading(false)
 })
 
 function createTestQueryClient() {
@@ -49,6 +60,22 @@ function createTestQueryClient() {
       mutations: { retry: false },
     },
   })
+}
+
+async function renderApplyAgentCard(
+  queryClient = createTestQueryClient(),
+  initialPath = '/profile'
+) {
+  const router = createRouter({
+    routeTree: createRootRoute({ component: ApplyAgentCard }),
+    history: createMemoryHistory({ initialEntries: [initialPath] }),
+  })
+  await router.load()
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>
+  )
 }
 
 const samplePendingApp: AgentApplicationRow = {
@@ -77,22 +104,35 @@ const samplePendingApp: AgentApplicationRow = {
 }
 
 describe('self-service agent application UI and root approval workflow', () => {
-  test('ApplyAgentCard is hidden for agents, sub-users, admins, and agent subdomains without calling eligibility API', () => {
+  test('ApplyAgentCard shows Active Agent Account for existing agents and is hidden for sub-users and agent subdomains without calling eligibility API', async () => {
     const eligSpy = vi.spyOn(agentApi, 'getAgentApplicationEligibility')
 
-    // Existing agent
+    // Existing agent on primary site sees post-approval Active Agent Account card (zero eligibility API calls)
     useAuthStore.getState().auth.setUser({
       id: 10,
       username: 'agent_owner',
       role: ROLE.USER,
-      agent_info: { is_agent: true, is_sub_user: false, agent_id: 1 },
+      agent_info: {
+        is_agent: true,
+        is_sub_user: false,
+        agent_id: 1,
+        agent_code: 'AG-10001',
+        agent_brand_name: 'Alice Studio',
+        subdomain_url: 'https://alice.28.al',
+      },
     })
-    const { container: c1 } = render(
-      <QueryClientProvider client={createTestQueryClient()}>
-        <ApplyAgentCard />
-      </QueryClientProvider>
+    await renderApplyAgentCard()
+    expect(await screen.findByText('Active Agent Account')).toBeVisible()
+    expect(screen.getByText('Alice Studio')).toBeVisible()
+    expect(screen.getByText('AG-10001')).toBeVisible()
+    expect(screen.getByText('https://alice.28.al')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Open Site' })).toHaveAttribute(
+      'href',
+      'https://alice.28.al'
     )
-    expect(c1.firstChild).toBeNull()
+    expect(
+      screen.getByRole('button', { name: 'Open Agent Console' })
+    ).toHaveAttribute('href', '/agent/overview')
     cleanup()
 
     // Sub-user
@@ -102,11 +142,7 @@ describe('self-service agent application UI and root approval workflow', () => {
       role: ROLE.USER,
       agent_info: { is_agent: false, is_sub_user: true, sub_user_agent_id: 1 },
     })
-    const { container: c2 } = render(
-      <QueryClientProvider client={createTestQueryClient()}>
-        <ApplyAgentCard />
-      </QueryClientProvider>
-    )
+    const { container: c2 } = await renderApplyAgentCard()
     expect(c2.firstChild).toBeNull()
     cleanup()
 
@@ -128,11 +164,7 @@ describe('self-service agent application UI and root approval workflow', () => {
         enforce_api_host_isolation: false,
       },
     })
-    const { container: c3 } = render(
-      <QueryClientProvider client={createTestQueryClient()}>
-        <ApplyAgentCard />
-      </QueryClientProvider>
-    )
+    const { container: c3 } = await renderApplyAgentCard()
     expect(c3.firstChild).toBeNull()
     expect(eligSpy).not.toHaveBeenCalled()
   })
@@ -168,11 +200,7 @@ describe('self-service agent application UI and root approval workflow', () => {
       },
     ])
 
-    render(
-      <QueryClientProvider client={createTestQueryClient()}>
-        <ApplyAgentCard />
-      </QueryClientProvider>
-    )
+    await renderApplyAgentCard()
 
     expect(
       await screen.findByText('Previous Application Rejected')
@@ -217,11 +245,7 @@ describe('self-service agent application UI and root approval workflow', () => {
         status: 'withdrawn',
       })
 
-    render(
-      <QueryClientProvider client={createTestQueryClient()}>
-        <ApplyAgentCard />
-      </QueryClientProvider>
-    )
+    await renderApplyAgentCard()
 
     await user.click(
       await screen.findByRole('button', { name: 'Withdraw Application' })
@@ -370,11 +394,7 @@ describe('self-service agent application UI and root approval workflow', () => {
       .mockRejectedValueOnce(new Error('network error'))
       .mockResolvedValueOnce([])
 
-    render(
-      <QueryClientProvider client={createTestQueryClient()}>
-        <ApplyAgentCard />
-      </QueryClientProvider>
-    )
+    await renderApplyAgentCard()
 
     // Even when mineQuery errors, cooldown banner and Retry button are shown (never an empty card).
     expect(

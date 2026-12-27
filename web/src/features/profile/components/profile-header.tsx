@@ -24,9 +24,14 @@ import { Avatar, AvatarFallback } from '@/components/ui/avatar'
 import { Card, CardContent } from '@/components/ui/card'
 import { IconBadge, type IconBadgeTone } from '@/components/ui/icon-badge'
 import { Skeleton } from '@/components/ui/skeleton'
+import {
+  AGENT_STATUS,
+  AGENT_STATUS_META,
+} from '@/features/agent/constants' // FORK-MOUNT: agent
 import { getUserAvatarFallback, getUserAvatarStyle } from '@/lib/avatar'
 import { formatCompactNumber, formatQuota } from '@/lib/format'
 import { getRoleLabel } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store' // FORK-MOUNT: agent
 
 import { getDisplayName } from '../lib'
 import type { UserProfile } from '../types'
@@ -42,6 +47,12 @@ interface ProfileHeaderProps {
 
 export function ProfileHeader({ profile, loading }: ProfileHeaderProps) {
   const { t } = useTranslation()
+  // FORK-MOUNT: agent
+  const agentInfo = useAuthStore((s) => s.auth.user?.agent_info)
+  const isAgent = Boolean(agentInfo?.is_agent)
+  const agentBadgeVariant =
+    AGENT_STATUS_META[agentInfo?.agent_status ?? AGENT_STATUS.ACTIVE]
+      ?.variant ?? 'success'
 
   if (loading) {
     return (
@@ -137,6 +148,14 @@ export function ProfileHeader({ profile, loading }: ProfileHeaderProps) {
                 variant='neutral'
                 copyable={false}
               />
+              {/* FORK-MOUNT: agent */}
+              {isAgent && (
+                <StatusBadge
+                  label={t('Agent')}
+                  variant={agentBadgeVariant}
+                  copyable={false}
+                />
+              )}
               <StatusBadge
                 label={`${t('User ID')} ${profile.id}`}
                 variant='info'

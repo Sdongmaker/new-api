@@ -19,16 +19,26 @@ For commercial licensing, please contact support@quantumnous.com
 import { useRef, useEffect, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { useSystemConfigStore } from '@/stores/system-config-store' // FORK-MOUNT: agent
+
 interface CounterProps {
   end: number
   suffix?: string
   prefix?: string
   duration?: number
   decimals?: number
+  immediate?: boolean // FORK-MOUNT: agent
 }
 
 function Counter(props: CounterProps) {
-  const { end, suffix = '', prefix = '', duration = 1600, decimals = 0 } = props
+  const {
+    end,
+    suffix = '',
+    prefix = '',
+    duration = 1600,
+    decimals = 0,
+    immediate = false, // FORK-MOUNT: agent
+  } = props
   const ref = useRef<HTMLSpanElement>(null)
   const startedRef = useRef(false)
 
@@ -52,6 +62,7 @@ function Counter(props: CounterProps) {
   }, [end, duration, prefix, suffix, formatValue])
 
   useEffect(() => {
+    if (immediate) return
     const el = ref.current
     if (!el) return
 
@@ -74,11 +85,14 @@ function Counter(props: CounterProps) {
 
     observer.observe(el)
     return () => observer.disconnect()
-  }, [animate, end, prefix, suffix, formatValue])
+  }, [animate, end, immediate, prefix, suffix, formatValue])
 
   return (
     <span ref={ref} className='tabular-nums'>
-      {prefix}0{suffix}
+      {/* FORK-MOUNT: agent */}
+      {prefix}
+      {immediate ? formatValue(end) : 0}
+      {suffix}
     </span>
   )
 }
@@ -96,6 +110,10 @@ interface StatItem {
 
 export function Stats(_props: StatsProps) {
   const { t } = useTranslation()
+  // FORK-MOUNT: agent
+  const isAgentSubdomain = useSystemConfigStore((s) =>
+    Boolean(s.config.agentSite)
+  )
 
   const stats: StatItem[] = [
     { end: 50, suffix: '+', label: t('upstream services integrated') },
@@ -114,7 +132,12 @@ export function Stats(_props: StatsProps) {
               className='flex flex-col items-center text-center'
             >
               <span className='text-2xl font-bold tracking-tight md:text-3xl'>
-                <Counter end={s.end} suffix={s.suffix} decimals={s.decimals} />
+                <Counter
+                  end={s.end}
+                  suffix={s.suffix}
+                  decimals={s.decimals}
+                  immediate={isAgentSubdomain} // FORK-MOUNT: agent
+                />
               </span>
               <span className='text-muted-foreground mt-1.5 text-xs'>
                 {s.label}

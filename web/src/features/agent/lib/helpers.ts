@@ -48,6 +48,81 @@ export function generateIdempotencyKey(prefix = 'ag'): string {
   return `${cleanPrefix}-${Date.now().toString(36)}-${randomPart}`
 }
 
+const NON_EPAY_PAYMENT_METHODS = new Set(['stripe', 'waffo', 'waffo_pancake'])
+
+export function normalizeSubdomainPrefixInput(
+  raw: string,
+  rootDomain?: string
+): { value: string; stripped: boolean } {
+  let value = raw.trim().toLowerCase()
+  let stripped = false
+  const cleanRoot = rootDomain?.trim().toLowerCase().replace(/^\.+/, '')
+
+  const hasScheme = value.startsWith('https://') || value.startsWith('http://')
+  const hasRootDomain = Boolean(cleanRoot && value.includes(`.${cleanRoot}`))
+
+  if (hasScheme) {
+    stripped = true
+    value = value.replace(/^https?:\/\//, '')
+  }
+
+  if (hasScheme || hasRootDomain) {
+    const delimiterIdx = value.search(/[/?#]/)
+    if (delimiterIdx !== -1) {
+      stripped = true
+      value = value.slice(0, delimiterIdx)
+    }
+    const colonIdx = value.indexOf(':')
+    if (colonIdx !== -1) {
+      stripped = true
+      value = value.slice(0, colonIdx)
+    }
+  }
+
+  if (cleanRoot) {
+    const suffix = `.${cleanRoot}`
+    if (value.endsWith(suffix)) {
+      stripped = true
+      value = value.slice(0, -suffix.length)
+    }
+  }
+
+  return { value, stripped }
+}
+
+/**
+ * Resolve an unambiguous currency symbol for payable amounts in agent/sub-user wallets.
+ * Only emits '¥' when the active gateway is unambiguously Epay; gateways whose billing
+ * currency is server-configured and omitted from GetTopUpInfo (Waffo, Waffo Pancake,
+ * Stripe, or mixed multi-gateway configs without an explicit Epay selection) return ''
+ * so we never display the wrong currency symbol.
+ */
+export function resolveWalletPayableCurrencySymbol(args: {
+  paymentMethodType?: string
+  enableOnlineTopup?: boolean
+  enableStripeTopup?: boolean
+  enableWaffoTopup?: boolean
+  enableWaffoPancakeTopup?: boolean
+}): string {
+  const methodType = args.paymentMethodType?.trim().toLowerCase()
+  if (methodType) {
+    if (NON_EPAY_PAYMENT_METHODS.has(methodType)) {
+      return ''
+    }
+    return args.enableOnlineTopup ? '¥' : ''
+  }
+
+  const hasNonEpayGateway = Boolean(
+    args.enableStripeTopup ||
+      args.enableWaffoTopup ||
+      args.enableWaffoPancakeTopup
+  )
+  if (args.enableOnlineTopup && !hasNonEpayGateway) {
+    return '¥'
+  }
+  return ''
+}
+
 export function validateSubdomainPrefix(
   raw: string,
   reservedPrefixes: readonly string[] = []

@@ -87,12 +87,26 @@ export function checkIsActive(
         }
         return false
       })
-    )
+    ) {
       return true
+    }
   }
 
   // For regular link items, check the item's URL
   if (!item.url) return false
+
+  // FORK-MOUNT: agent — hash-targeted shortcuts (e.g. /profile#apply-agent) match pathname + hash independently of query params
+  if (item.hash) {
+    const baseItemUrl = urlToString(item.url)
+    if (!baseItemUrl) {
+      return false
+    }
+    const [hrefPathAndQuery, hrefHash = ''] = href.split('#')
+    return (
+      normalizeHref(hrefPathAndQuery) === normalizeHref(baseItemUrl) &&
+      hrefHash === item.hash
+    )
+  }
 
   const itemUrl = urlToString(item.url)
   if (!itemUrl) return false

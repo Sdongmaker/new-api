@@ -171,7 +171,8 @@ function MobileSignInButton({ onNavigate }: MobileSignInButtonProps) {
   const { t } = useTranslation()
   return (
     <Button
-      variant='secondary'
+      // FORK-MOUNT: agent
+      variant='default'
       size='sm'
       className='h-10 w-full'
       render={<Link to='/sign-in' onClick={onNavigate} />}

@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Gift, ExternalLink, Loader2, Receipt, WalletCards } from 'lucide-react'
-import { useState, useEffect } from 'react'
+import { useState } from 'react'
 import { Trans, useTranslation } from 'react-i18next'
 
 import { Alert, AlertDescription } from '@/components/ui/alert'
@@ -82,6 +82,7 @@ interface RechargeFormCardProps {
   onWaffoMethodSelect?: (method: WaffoPayMethod, index: number) => void
   enableWaffoPancakeTopup?: boolean
   hideRedemption?: boolean // FORK-MOUNT: agent
+  payableCurrencySymbol?: string // FORK-MOUNT: agent
 }
 
 export function RechargeFormCard({
@@ -113,19 +114,21 @@ export function RechargeFormCard({
   onWaffoMethodSelect,
   enableWaffoPancakeTopup,
   hideRedemption = false, // FORK-MOUNT: agent
+  payableCurrencySymbol = '', // FORK-MOUNT: agent
 }: RechargeFormCardProps) {
   const { t } = useTranslation()
-  const [localAmount, setLocalAmount] = useState(topupAmount.toString())
-
-  useEffect(() => {
-    // Empty string must survive, otherwise the field can never be cleared
-    setLocalAmount((prev) =>
-      prev === '' && topupAmount === 0 ? prev : topupAmount.toString()
-    )
-  }, [topupAmount])
+  // FORK-MOUNT: agent
+  const formatPayable = (value: number) =>
+    payableCurrencySymbol
+      ? `${payableCurrencySymbol}${formatCurrency(value)}`
+      : formatCurrency(value)
+  // FORK-MOUNT: agent — derive empty-field state to satisfy react/set-state-in-effect lint without changing behavior
+  const [isAmountCleared, setIsAmountCleared] = useState(false)
+  const localAmount =
+    isAmountCleared && topupAmount === 0 ? '' : topupAmount.toString()
 
   const handleAmountChange = (value: string) => {
-    setLocalAmount(value)
+    setIsAmountCleared(value === '')
     const numValue = Number.parseInt(value) || 0
     if (numValue >= 0) {
       onTopupAmountChange(numValue)
@@ -273,8 +276,8 @@ export function RechargeFormCard({
                                 t={t}
                                 i18nKey='Pay {{amount}} <savings>• Save {{saved}}</savings>'
                                 values={{
-                                  amount: formatCurrency(actualPrice),
-                                  saved: formatCurrency(savedAmount),
+                                  amount: formatPayable(actualPrice),
+                                  saved: formatPayable(savedAmount),
                                 }}
                                 components={{
                                   savings: <span className='text-green-600' />,
@@ -282,7 +285,7 @@ export function RechargeFormCard({
                               />
                             ) : (
                               t('Pay {{amount}}', {
-                                amount: formatCurrency(actualPrice),
+                                amount: formatPayable(actualPrice),
                               })
                             )}
                           </div>
@@ -300,7 +303,8 @@ export function RechargeFormCard({
                 >
                   {t('Custom Amount')}
                 </Label>
-                <div className='grid grid-cols-[minmax(0,1fr)_minmax(110px,0.55fr)] gap-2 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center'>
+                {/* FORK-MOUNT: agent — stack on narrow mobile so "Amount to pay:" never truncates */}
+                <div className='grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center'>
                   <Input
                     id='topup-amount'
                     type='number'
@@ -310,15 +314,15 @@ export function RechargeFormCard({
                     placeholder={t('Minimum {{amount}}', { amount: minTopup })}
                     className='h-9 text-base sm:h-10 sm:text-lg'
                   />
-                  <div className='bg-muted/30 flex min-h-9 items-center justify-between gap-2 rounded-md border px-3 lg:min-w-52'>
-                    <span className='text-muted-foreground truncate text-xs'>
+                  <div className='bg-muted/30 flex min-h-9 items-center justify-between gap-2 rounded-md border px-3 sm:min-w-52'>
+                    <span className='text-muted-foreground shrink-0 text-xs'>
                       {t('Amount to pay:')}
                     </span>
                     {calculating ? (
                       <Skeleton className='h-5 w-16' />
                     ) : (
-                      <span className='text-sm font-semibold'>
-                        {formatCurrency(paymentAmount)}
+                      <span className='text-sm font-semibold tabular-nums'>
+                        {formatPayable(paymentAmount)}
                       </span>
                     )}
                   </div>

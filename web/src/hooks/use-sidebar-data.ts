@@ -33,6 +33,7 @@ import {
   ServerCog,
   Settings,
   ShieldCheck,
+  Store, // FORK-MOUNT: agent
   Ticket,
   User,
   Users,
@@ -42,6 +43,7 @@ import {
 import { useTranslation } from 'react-i18next'
 
 import type { SidebarBadges, SidebarData } from '@/components/layout/types'
+import { useAgentSelfApplyEnabled } from '@/features/agent/hooks/use-agent-self-apply-enabled' // FORK-MOUNT: agent
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store' // FORK-MOUNT: agent
 
@@ -55,6 +57,7 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
   const { t } = useTranslation()
   // FORK-MOUNT: agent
   const isAgent = useAuthStore((s) => Boolean(s.auth.user?.agent_info?.is_agent))
+  const canSelfApplyAgent = useAgentSelfApplyEnabled()
 
   return {
     navGroups: [
@@ -143,6 +146,17 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             url: '/security',
             icon: ShieldCheck,
           },
+          // FORK-MOUNT: agent
+          ...(canSelfApplyAgent
+            ? [
+                {
+                  title: t('Become an Agent'),
+                  url: '/profile',
+                  hash: 'apply-agent',
+                  icon: Store,
+                },
+              ]
+            : []),
         ],
       },
       {

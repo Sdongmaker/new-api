@@ -16,6 +16,10 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { Bookmark } from 'lucide-react'
+import { useTranslation } from 'react-i18next'
+
+import { useStatus } from '@/hooks/use-status'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
 /**
@@ -47,5 +51,42 @@ export function AgentAuthBrandingBanner() {
         </p>
       )}
     </div>
+  )
+}
+
+/**
+ * Gentle one-line bookmark reminder on agent subdomains so customers don't
+ * accidentally navigate to the primary platform site on future visits.
+ */
+export function AgentSubdomainBookmarkTip() {
+  const { t } = useTranslation()
+  const agentSite = useSystemConfigStore((s) => s.config.agentSite)
+  const { status } = useStatus()
+
+  if (!agentSite) {
+    return null
+  }
+
+  const siteUrl =
+    (status?.server_address as string | undefined)?.trim().replace(/\/+$/, '') ||
+    (typeof window !== 'undefined' ? window.location.origin : '')
+
+  if (!siteUrl) {
+    return null
+  }
+
+  return (
+    <p
+      data-slot='agent-subdomain-bookmark-tip'
+      className='text-muted-foreground flex items-center justify-center gap-1.5 text-center text-xs sm:justify-start sm:text-left'
+    >
+      <Bookmark className='size-3.5 shrink-0' aria-hidden='true' />
+      <span>
+        {t('Tip: Bookmark {{url}} for quick access next time.', {
+          url: siteUrl,
+          interpolation: { escapeValue: false },
+        })}
+      </span>
+    </p>
   )
 }
