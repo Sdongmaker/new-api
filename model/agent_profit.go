@@ -149,7 +149,7 @@ func ListAgentProfitRecords(agentID int64, filter AgentProfitFilter, startIdx, n
 		tx = tx.Where("status = ?", filter.Status)
 	}
 	if filter.SubUserID > 0 {
-		tx = tx.Where("sub_user_id = ?", filter.SubUserID)
+		tx = tx.Where("is_leaf_hop = 1 AND sub_user_id = ?", filter.SubUserID)
 	}
 	if filter.ModelName != "" {
 		tx = tx.Where("model_name = ?", filter.ModelName)
@@ -333,11 +333,16 @@ func RecalculateAgentProfitRecordTx(taskID string, actualQuota int64, now int64,
 					ledgerType = AgentLedgerTypeProfitReversal
 					amount = -profitDelta
 				}
+				ledgerSubUserID := rec.SubUserID
+				if rec.IsLeafHop == 0 {
+					// P1-2: override hop adjustments attribute via RelatedAgentID without leaking grandchild SubUserID.
+					ledgerSubUserID = 0
+				}
 				ledger := AgentLedger{
 					IdempotencyKey:   fmt.Sprintf("profit_recalc:%d:%d:%s", rec.ID, now, common.GetRandomString(6)),
 					AgentID:          rec.AgentID,
 					RelatedAgentID:   rec.ChildAgentID,
-					SubUserID:        rec.SubUserID,
+					SubUserID:        ledgerSubUserID,
 					Type:             ledgerType,
 					Amount:           amount,
 					AgentQuotaBefore: before,
@@ -477,11 +482,16 @@ func RefundAgentProfitRecordTx(taskID string, reason string, now int64) (AgentPr
 				}
 				agentUser.Quota = int(after)
 
+				ledgerSubUserID := rec.SubUserID
+				if rec.IsLeafHop == 0 {
+					// P1-2: override hop reversals attribute via RelatedAgentID without leaking grandchild SubUserID.
+					ledgerSubUserID = 0
+				}
 				ledger := AgentLedger{
 					IdempotencyKey:   fmt.Sprintf("profit_rev:%d", rec.ID),
 					AgentID:          rec.AgentID,
 					RelatedAgentID:   rec.ChildAgentID,
-					SubUserID:        rec.SubUserID,
+					SubUserID:        ledgerSubUserID,
 					Type:             AgentLedgerTypeProfitReversal,
 					Amount:           rec.ProfitQuota,
 					AgentQuotaBefore: before,

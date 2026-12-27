@@ -31,6 +31,9 @@ type adminCreateAgentRequest struct {
 	DefaultSubUserGroup     string   `json:"default_sub_user_group"`
 	AllowSelfRegister       *int     `json:"allow_self_register"`
 	AllowSubOnlineTopUp     *bool    `json:"allow_sub_online_topup"`
+	AllowSelfOnlineTopUp    *bool    `json:"allow_self_online_topup"`
+	AllowCreateSubAgent     *int     `json:"allow_create_sub_agent"`
+	MaxSubAgents            *int     `json:"max_sub_agents"`
 	EnforceAPIHostIsolation *int     `json:"enforce_api_host_isolation"`
 	RegisterWelcomeQuota    int64    `json:"register_welcome_quota"`
 	MaxSubUsers             int      `json:"max_sub_users"`
@@ -52,6 +55,9 @@ type adminUpdateAgentRequest struct {
 	DefaultTemplateID       *int64    `json:"default_template_id"`
 	AllowSelfRegister       *int      `json:"allow_self_register"`
 	AllowSubOnlineTopUp     *bool     `json:"allow_sub_online_topup"`
+	AllowSelfOnlineTopUp    *bool     `json:"allow_self_online_topup"`
+	AllowCreateSubAgent     *int      `json:"allow_create_sub_agent"`
+	MaxSubAgents            *int      `json:"max_sub_agents"`
 	EnforceAPIHostIsolation *int      `json:"enforce_api_host_isolation"`
 	RegisterWelcomeQuota    *int64    `json:"register_welcome_quota"`
 	MaxSubUsers             *int      `json:"max_sub_users"`
@@ -68,18 +74,25 @@ type adminFundAgentRequest struct {
 
 type adminAgentSummary struct {
 	*model.Agent
-	AllowSubOnlineTopUp bool   `json:"allow_sub_online_topup"`
-	Username            string `json:"username"`
-	WalletQuota         int64  `json:"wallet_quota"`
-	SubUserCount        int64  `json:"sub_user_count"`
-	PendingProfitQuota  int64  `json:"pending_profit_quota"`
-	SettledProfitQuota  int64  `json:"settled_profit_quota"`
-	SubdomainURL        string `json:"subdomain_url"`
+	AllowSubOnlineTopUp  bool                                 `json:"allow_sub_online_topup"`
+	AllowSelfOnlineTopUp bool                                 `json:"allow_self_online_topup"`
+	EffectiveStatus      int                                  `json:"effective_status"`
+	ParentCode           string                               `json:"parent_code,omitempty"`
+	ParentName           string                               `json:"parent_name,omitempty"`
+	DirectSubAgentCount  int64                                `json:"direct_sub_agent_count"`
+	Username             string                               `json:"username"`
+	WalletQuota          int64                                `json:"wallet_quota"`
+	SubUserCount         int64                                `json:"sub_user_count"`
+	PendingProfitQuota   int64                                `json:"pending_profit_quota"`
+	SettledProfitQuota   int64                                `json:"settled_profit_quota"`
+	SubdomainURL         string                               `json:"subdomain_url"`
+	InversionWarnings    []service.AgentPriceInversionWarning `json:"inversion_warnings,omitempty"`
 }
 
 type agentAuditSnapshot struct {
 	*model.Agent
-	AllowSubOnlineTopUp bool `json:"allow_sub_online_topup"`
+	AllowSubOnlineTopUp  bool `json:"allow_sub_online_topup"`
+	AllowSelfOnlineTopUp bool `json:"allow_self_online_topup"`
 }
 
 func buildAgentAuditSnapshot(agent *model.Agent) *agentAuditSnapshot {
@@ -87,62 +100,61 @@ func buildAgentAuditSnapshot(agent *model.Agent) *agentAuditSnapshot {
 		return nil
 	}
 	return &agentAuditSnapshot{
-		Agent:               agent,
-		AllowSubOnlineTopUp: agent.AllowsSubOnlineTopUp(),
+		Agent:                agent,
+		AllowSubOnlineTopUp:  agent.AllowsSubOnlineTopUp(),
+		AllowSelfOnlineTopUp: agent.AllowsSelfOnlineTopUp(),
+	}
+}
+
+func buildAdminAgentSummaryFromStat(agent *model.Agent, st model.AgentBatchStat) adminAgentSummary {
+	effStatus := st.EffectiveStatus
+	if effStatus == 0 {
+		effStatus = agent.Status
+	}
+	return adminAgentSummary{
+		Agent:                agent,
+		AllowSubOnlineTopUp:  agent.AllowsSubOnlineTopUp(),
+		AllowSelfOnlineTopUp: agent.AllowsSelfOnlineTopUp(),
+		EffectiveStatus:      effStatus,
+		ParentCode:           st.ParentCode,
+		ParentName:           st.ParentName,
+		DirectSubAgentCount:  st.DirectSubAgentCount,
+		Username:             st.Username,
+		WalletQuota:          st.WalletQuota,
+		SubUserCount:         st.SubUserCount,
+		PendingProfitQuota:   st.PendingProfitQuota,
+		SettledProfitQuota:   st.SettledProfitQuota,
+		SubdomainURL:         "https://" + agent.SubdomainPrefix + "." + agent_setting.RootDomain(),
 	}
 }
 
 func buildAdminAgentSummary(agent *model.Agent) adminAgentSummary {
-	summary := adminAgentSummary{
-		Agent:               agent,
-		AllowSubOnlineTopUp: agent.AllowsSubOnlineTopUp(),
-		SubdomainURL:        "https://" + agent.SubdomainPrefix + "." + agent_setting.RootDomain(),
-	}
-	if user, err := model.GetUserById(agent.UserID, false); err == nil && user != nil {
-		summary.Username = user.Username
-		summary.WalletQuota = int64(user.Quota)
-	}
-	if cnt, err := model.CountAgentSubUsers(agent.ID); err == nil {
-		summary.SubUserCount = cnt
-	}
-	var pendingSum, settledSum int64
-	_ = model.DB.Model(&model.AgentProfitRecord{}).
-		Where("agent_id = ? AND status = ?", agent.ID, model.AgentProfitStatusPending).
-		Select("COALESCE(SUM(profit_quota), 0)").Scan(&pendingSum).Error
-	_ = model.DB.Model(&model.AgentProfitRecord{}).
-		Where("agent_id = ? AND status = ?", agent.ID, model.AgentProfitStatusSettled).
-		Select("COALESCE(SUM(profit_quota), 0)").Scan(&settledSum).Error
-	summary.PendingProfitQuota = pendingSum
-	summary.SettledProfitQuota = settledSum
-	return summary
+	stats := model.BatchGetAgentStats([]*model.Agent{agent})
+	return buildAdminAgentSummaryFromStat(agent, stats[agent.ID])
 }
 
 func AdminListAgents(c *gin.Context) {
 	pageInfo := common.GetPageQuery(c)
 	status, _ := strconv.Atoi(c.Query("status"))
+	level, _ := strconv.Atoi(c.Query("level"))
+	parentAgentID, _ := strconv.ParseInt(c.Query("parent_agent_id"), 10, 64)
+	rootAgentID, _ := strconv.ParseInt(c.Query("root_agent_id"), 10, 64)
 	agents, total, err := model.ListAgents(model.AgentListFilter{
-		Status:  status,
-		Keyword: c.Query("keyword"),
+		Status:        status,
+		Keyword:       c.Query("keyword"),
+		Level:         level,
+		ParentAgentID: parentAgentID,
+		RootAgentID:   rootAgentID,
 	}, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	// P2-3: batch aggregate stats instead of per-agent N+1 queries.
+	// P2-3 + 3-level: batch aggregate stats and hierarchy metadata (zero N+1).
 	stats := model.BatchGetAgentStats(agents)
 	items := make([]adminAgentSummary, 0, len(agents))
 	for _, a := range agents {
-		st := stats[a.ID]
-		items = append(items, adminAgentSummary{
-			Agent:               a,
-			AllowSubOnlineTopUp: a.AllowsSubOnlineTopUp(),
-			Username:            st.Username,
-			WalletQuota:         st.WalletQuota,
-			SubUserCount:        st.SubUserCount,
-			PendingProfitQuota:  st.PendingProfitQuota,
-			SettledProfitQuota:  st.SettledProfitQuota,
-			SubdomainURL:        "https://" + a.SubdomainPrefix + "." + agent_setting.RootDomain(),
-		})
+		items = append(items, buildAdminAgentSummaryFromStat(a, stats[a.ID]))
 	}
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(items)
@@ -238,6 +250,9 @@ func AdminCreateAgent(c *gin.Context) {
 		DefaultSubUserGroup:           req.DefaultSubUserGroup,
 		AllowSelfRegister:             allowSelfReg,
 		AllowSubOnlineTopUp:           req.AllowSubOnlineTopUp,
+		AllowSelfOnlineTopUp:          req.AllowSelfOnlineTopUp,
+		AllowCreateSubAgent:           req.AllowCreateSubAgent,
+		MaxSubAgents:                  req.MaxSubAgents,
 		EnforceAPIHostIsolation:       enforceIsolation,
 		RegisterWelcomeQuota:          req.RegisterWelcomeQuota,
 		MaxSubUsers:                   req.MaxSubUsers,
@@ -331,7 +346,7 @@ func AdminUpdateAgent(c *gin.Context) {
 		def := model.DefaultAgentPortalConfig()
 		portalConfigPtr = &def
 	}
-	before, after, err := model.UpdateAgentTx(agentID, model.UpdateAgentParams{
+	before, after, _, err := model.UpdateAgentTxWithAffected(agentID, model.UpdateAgentParams{
 		Name:                    req.Name,
 		Status:                  req.Status,
 		SubdomainPrefix:         req.SubdomainPrefix,
@@ -347,6 +362,9 @@ func AdminUpdateAgent(c *gin.Context) {
 		DefaultTemplateID:       req.DefaultTemplateID,
 		AllowSelfRegister:       req.AllowSelfRegister,
 		AllowSubOnlineTopUp:     req.AllowSubOnlineTopUp,
+		AllowSelfOnlineTopUp:    req.AllowSelfOnlineTopUp,
+		AllowCreateSubAgent:     req.AllowCreateSubAgent,
+		MaxSubAgents:            req.MaxSubAgents,
 		EnforceAPIHostIsolation: req.EnforceAPIHostIsolation,
 		RegisterWelcomeQuota:    req.RegisterWelcomeQuota,
 		MaxSubUsers:             req.MaxSubUsers,
@@ -357,6 +375,7 @@ func AdminUpdateAgent(c *gin.Context) {
 		return
 	}
 	_ = service.InvalidateAgentDomainCache(c.Request.Context())
+	_ = service.InvalidateAgentPricingCache(c.Request.Context())
 	model.RecordAgentAuditLog(c, model.RecordAgentAuditParams{
 		AgentID:       agentID,
 		ActorUserID:   c.GetInt("id"),
@@ -368,7 +387,11 @@ func AdminUpdateAgent(c *gin.Context) {
 		Before:        buildAgentAuditSnapshot(before),
 		After:         buildAgentAuditSnapshot(after),
 	})
-	common.ApiSuccess(c, buildAdminAgentSummary(after))
+	summary := buildAdminAgentSummary(after)
+	if ratioPtr != nil {
+		summary.InversionWarnings, _ = service.DetectDownstreamInversions(after.ID, nil, nil)
+	}
+	common.ApiSuccess(c, summary)
 }
 
 func AdminFundAgent(c *gin.Context) {
@@ -519,6 +542,28 @@ func writeAgentModelError(c *gin.Context, err error) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Historical usage does not meet the minimum requirement for agent application"))
 	case errors.Is(err, model.ErrAgentApplicationEmailRequired):
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Please bind an email address to your account before applying"))
+	case errors.Is(err, model.ErrAgentMaxLevelExceeded):
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Agent maximum hierarchy level exceeded"))
+	case errors.Is(err, model.ErrAgentSubAgentCreationDisabled):
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Agent is not permitted to create sub-agents"))
+	case errors.Is(err, model.ErrAgentSubAgentLimitExceeded):
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Agent sub-agent limit exceeded"))
+	case errors.Is(err, model.ErrAgentNotDirectParent):
+		common.ApiErrorStatus(c, http.StatusNotFound, common.NewMessage("Agent resource not found"))
+	case errors.Is(err, model.ErrAgentWhitelistExceedsParent):
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Child agent allowed models and groups must be within the parent agent whitelist"))
+	case errors.Is(err, model.ErrAgentWholesaleBelowParent):
+		c.JSON(http.StatusBadRequest, gin.H{
+			"success": false,
+			"code":    "AGENT_PRICE_INVERSION",
+			"message": "Child wholesale ratio cannot be lower than parent wholesale ratio",
+		})
+	case errors.Is(err, model.ErrAgentPrefixRootOnly):
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Only root administrator can modify an agent's subdomain prefix"))
+	case errors.Is(err, model.ErrAgentPlatformFundL1Only):
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Platform funding is only allowed for level-1 agents"))
+	case errors.Is(err, model.ErrAgentMaxSubAgentsExceedsParent):
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Child max sub-agents must be between 1 and your allowed sub-agent limit (max 100)"))
 	default:
 		common.ApiError(c, err)
 	}

@@ -124,6 +124,9 @@ func PlatformFundAgentTx(agentID int64, action string, amount int64, idempotency
 			}
 			return err
 		}
+		if agent.EffectiveLevel() != 1 || agent.ParentAgentID != 0 {
+			return ErrAgentPlatformFundL1Only
+		}
 		agentUserID = agent.UserID
 
 		// Check idempotency AFTER holding the agent row lock.
@@ -635,6 +638,29 @@ func CreateChildAgentTx(params CreateChildAgentParams) (*Agent, *User, *AgentLed
 				return err
 			}
 
+			// P0-2: enforce bounded max_sub_agents granted by parent (1 <= child <= min(parent.MaxSubAgents, MaxParentAssignedSubAgents)).
+			effectiveAllowSub := params.AllowCreateSubAgent
+			effectiveMaxSub := params.MaxSubAgents
+			if parent.EffectiveLevel()+1 < AgentMaxLevel {
+				parentCap := min(parent.MaxSubAgents, MaxParentAssignedSubAgents)
+				if effectiveMaxSub != nil && *effectiveMaxSub < 0 {
+					return newAgentValidationError("Max sub-agents cannot be negative")
+				}
+				if effectiveAllowSub != nil && *effectiveAllowSub != 0 {
+					if parentCap < 1 {
+						return ErrAgentMaxSubAgentsExceedsParent
+					}
+					if effectiveMaxSub == nil || *effectiveMaxSub == 0 {
+						cappedDefault := min(DefaultMaxSubAgents, parentCap)
+						effectiveMaxSub = &cappedDefault
+					} else if *effectiveMaxSub > parentCap {
+						return ErrAgentMaxSubAgentsExceedsParent
+					}
+				} else if effectiveMaxSub != nil && *effectiveMaxSub > parentCap {
+					return ErrAgentMaxSubAgentsExceedsParent
+				}
+			}
+
 			childParams := CreateAgentParams{
 				Name:                    name,
 				SubdomainPrefix:         prefix,
@@ -643,8 +669,8 @@ func CreateChildAgentTx(params CreateChildAgentParams) (*Agent, *User, *AgentLed
 				FooterHTML:              params.FooterHTML,
 				ContactInfo:             params.ContactInfo,
 				ParentAgent:             parent,
-				AllowCreateSubAgent:     params.AllowCreateSubAgent,
-				MaxSubAgents:            params.MaxSubAgents,
+				AllowCreateSubAgent:     effectiveAllowSub,
+				MaxSubAgents:            effectiveMaxSub,
 				DefaultWholesaleRatio:   ratio,
 				AllowedModels:           normModels,
 				AllowedGroups:           normGroups,
@@ -1010,7 +1036,9 @@ type AgentLedgerFilter struct {
 
 type AgentLedgerRow struct {
 	AgentLedger
-	SubUsername string `json:"sub_username,omitempty"`
+	SubUsername      string `json:"sub_username,omitempty"`
+	RelatedAgentName string `json:"related_agent_name,omitempty"`
+	RelatedAgentCode string `json:"related_agent_code,omitempty"`
 }
 
 func ListAgentLedgers(agentID int64, filter AgentLedgerFilter, startIdx, num int) ([]*AgentLedgerRow, int64, error) {
@@ -1019,7 +1047,9 @@ func ListAgentLedgers(agentID int64, filter AgentLedgerFilter, startIdx, num int
 		tx = tx.Where("type = ?", filter.Type)
 	}
 	if filter.SubUserID > 0 {
-		tx = tx.Where("sub_user_id = ?", filter.SubUserID)
+		// P1-2: restrict sub_user_id filtering to direct sub-user rows only,
+		// preventing ?sub_user_id= oracle probes against parent/child override rows.
+		tx = tx.Where("related_agent_id = 0 AND sub_user_id = ?", filter.SubUserID)
 	}
 	if filter.StartTimestamp > 0 {
 		tx = tx.Where("created_at >= ?", filter.StartTimestamp)
@@ -1036,9 +1066,16 @@ func ListAgentLedgers(agentID int64, filter AgentLedgerFilter, startIdx, num int
 		return nil, 0, err
 	}
 	subIDSet := make(map[int]struct{}, len(ledgers))
+	relatedAgentIDSet := make(map[int64]struct{}, len(ledgers))
 	for _, l := range ledgers {
-		if l != nil && l.SubUserID > 0 {
+		if l == nil {
+			continue
+		}
+		if l.SubUserID > 0 && l.RelatedAgentID == 0 {
 			subIDSet[l.SubUserID] = struct{}{}
+		}
+		if l.RelatedAgentID > 0 {
+			relatedAgentIDSet[l.RelatedAgentID] = struct{}{}
 		}
 	}
 	usernameMap := make(map[int]string, len(subIDSet))
@@ -1054,14 +1091,48 @@ func ListAgentLedgers(agentID int64, filter AgentLedgerFilter, startIdx, num int
 			}
 		}
 	}
+	relatedAgentMap := make(map[int64]struct {
+		Name string
+		Code string
+	}, len(relatedAgentIDSet))
+	if len(relatedAgentIDSet) > 0 && DB != nil {
+		relatedIDs := make([]int64, 0, len(relatedAgentIDSet))
+		for id := range relatedAgentIDSet {
+			relatedIDs = append(relatedIDs, id)
+		}
+		var relAgents []struct {
+			ID   int64
+			Name string
+			Code string
+		}
+		if err := DB.Model(&Agent{}).Select("id, name, code").Where("id IN ?", relatedIDs).Scan(&relAgents).Error; err == nil {
+			for _, a := range relAgents {
+				relatedAgentMap[a.ID] = struct {
+					Name string
+					Code string
+				}{Name: a.Name, Code: a.Code}
+			}
+		}
+	}
 	rows := make([]*AgentLedgerRow, 0, len(ledgers))
 	for _, l := range ledgers {
 		if l == nil {
 			continue
 		}
+		ledgerCopy := *l
+		subUsername := ""
+		if ledgerCopy.RelatedAgentID > 0 {
+			// P1-2: never expose indirect grandchild customer ID/username on child-attributed rows.
+			ledgerCopy.SubUserID = 0
+		} else {
+			subUsername = usernameMap[ledgerCopy.SubUserID]
+		}
+		rel := relatedAgentMap[ledgerCopy.RelatedAgentID]
 		rows = append(rows, &AgentLedgerRow{
-			AgentLedger: *l,
-			SubUsername: usernameMap[l.SubUserID],
+			AgentLedger:      ledgerCopy,
+			SubUsername:      subUsername,
+			RelatedAgentName: rel.Name,
+			RelatedAgentCode: rel.Code,
 		})
 	}
 	return rows, total, nil
