@@ -30,6 +30,7 @@ type adminCreateAgentRequest struct {
 	AllowedGroups           []string `json:"allowed_groups"`
 	DefaultSubUserGroup     string   `json:"default_sub_user_group"`
 	AllowSelfRegister       *int     `json:"allow_self_register"`
+	AllowSubOnlineTopUp     *bool    `json:"allow_sub_online_topup"`
 	EnforceAPIHostIsolation *int     `json:"enforce_api_host_isolation"`
 	RegisterWelcomeQuota    int64    `json:"register_welcome_quota"`
 	MaxSubUsers             int      `json:"max_sub_users"`
@@ -50,6 +51,7 @@ type adminUpdateAgentRequest struct {
 	DefaultSubUserGroup     *string   `json:"default_sub_user_group"`
 	DefaultTemplateID       *int64    `json:"default_template_id"`
 	AllowSelfRegister       *int      `json:"allow_self_register"`
+	AllowSubOnlineTopUp     *bool     `json:"allow_sub_online_topup"`
 	EnforceAPIHostIsolation *int      `json:"enforce_api_host_isolation"`
 	RegisterWelcomeQuota    *int64    `json:"register_welcome_quota"`
 	MaxSubUsers             *int      `json:"max_sub_users"`
@@ -66,18 +68,35 @@ type adminFundAgentRequest struct {
 
 type adminAgentSummary struct {
 	*model.Agent
-	Username           string `json:"username"`
-	WalletQuota        int64  `json:"wallet_quota"`
-	SubUserCount       int64  `json:"sub_user_count"`
-	PendingProfitQuota int64  `json:"pending_profit_quota"`
-	SettledProfitQuota int64  `json:"settled_profit_quota"`
-	SubdomainURL       string `json:"subdomain_url"`
+	AllowSubOnlineTopUp bool   `json:"allow_sub_online_topup"`
+	Username            string `json:"username"`
+	WalletQuota         int64  `json:"wallet_quota"`
+	SubUserCount        int64  `json:"sub_user_count"`
+	PendingProfitQuota  int64  `json:"pending_profit_quota"`
+	SettledProfitQuota  int64  `json:"settled_profit_quota"`
+	SubdomainURL        string `json:"subdomain_url"`
+}
+
+type agentAuditSnapshot struct {
+	*model.Agent
+	AllowSubOnlineTopUp bool `json:"allow_sub_online_topup"`
+}
+
+func buildAgentAuditSnapshot(agent *model.Agent) *agentAuditSnapshot {
+	if agent == nil {
+		return nil
+	}
+	return &agentAuditSnapshot{
+		Agent:               agent,
+		AllowSubOnlineTopUp: agent.AllowsSubOnlineTopUp(),
+	}
 }
 
 func buildAdminAgentSummary(agent *model.Agent) adminAgentSummary {
 	summary := adminAgentSummary{
-		Agent:        agent,
-		SubdomainURL: "https://" + agent.SubdomainPrefix + "." + agent_setting.RootDomain(),
+		Agent:               agent,
+		AllowSubOnlineTopUp: agent.AllowsSubOnlineTopUp(),
+		SubdomainURL:        "https://" + agent.SubdomainPrefix + "." + agent_setting.RootDomain(),
 	}
 	if user, err := model.GetUserById(agent.UserID, false); err == nil && user != nil {
 		summary.Username = user.Username
@@ -115,13 +134,14 @@ func AdminListAgents(c *gin.Context) {
 	for _, a := range agents {
 		st := stats[a.ID]
 		items = append(items, adminAgentSummary{
-			Agent:              a,
-			Username:           st.Username,
-			WalletQuota:        st.WalletQuota,
-			SubUserCount:       st.SubUserCount,
-			PendingProfitQuota: st.PendingProfitQuota,
-			SettledProfitQuota: st.SettledProfitQuota,
-			SubdomainURL:       "https://" + a.SubdomainPrefix + "." + agent_setting.RootDomain(),
+			Agent:               a,
+			AllowSubOnlineTopUp: a.AllowsSubOnlineTopUp(),
+			Username:            st.Username,
+			WalletQuota:         st.WalletQuota,
+			SubUserCount:        st.SubUserCount,
+			PendingProfitQuota:  st.PendingProfitQuota,
+			SettledProfitQuota:  st.SettledProfitQuota,
+			SubdomainURL:        "https://" + a.SubdomainPrefix + "." + agent_setting.RootDomain(),
 		})
 	}
 	pageInfo.SetTotal(int(total))
@@ -208,6 +228,7 @@ func AdminCreateAgent(c *gin.Context) {
 		AllowedGroups:           req.AllowedGroups,
 		DefaultSubUserGroup:     req.DefaultSubUserGroup,
 		AllowSelfRegister:       allowSelfReg,
+		AllowSubOnlineTopUp:     req.AllowSubOnlineTopUp,
 		EnforceAPIHostIsolation: enforceIsolation,
 		RegisterWelcomeQuota:    req.RegisterWelcomeQuota,
 		MaxSubUsers:             req.MaxSubUsers,
@@ -228,7 +249,7 @@ func AdminCreateAgent(c *gin.Context) {
 		Action:        "agent.create",
 		TargetType:    "agent",
 		TargetID:      strconv.FormatInt(agent.ID, 10),
-		After:         agent,
+		After:         buildAgentAuditSnapshot(agent),
 	})
 	summary := buildAdminAgentSummary(agent)
 	if user != nil {
@@ -310,6 +331,7 @@ func AdminUpdateAgent(c *gin.Context) {
 		DefaultSubUserGroup:     req.DefaultSubUserGroup,
 		DefaultTemplateID:       req.DefaultTemplateID,
 		AllowSelfRegister:       req.AllowSelfRegister,
+		AllowSubOnlineTopUp:     req.AllowSubOnlineTopUp,
 		EnforceAPIHostIsolation: req.EnforceAPIHostIsolation,
 		RegisterWelcomeQuota:    req.RegisterWelcomeQuota,
 		MaxSubUsers:             req.MaxSubUsers,
@@ -328,8 +350,8 @@ func AdminUpdateAgent(c *gin.Context) {
 		Action:        "agent.update",
 		TargetType:    "agent",
 		TargetID:      strconv.FormatInt(agentID, 10),
-		Before:        before,
-		After:         after,
+		Before:        buildAgentAuditSnapshot(before),
+		After:         buildAgentAuditSnapshot(after),
 	})
 	common.ApiSuccess(c, buildAdminAgentSummary(after))
 }
@@ -456,6 +478,8 @@ func writeAgentModelError(c *gin.Context, err error) {
 		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("Idempotency key conflict"))
 	case errors.Is(err, model.ErrAgentInsufficientBalance):
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Insufficient wallet balance"))
+	case errors.Is(err, model.ErrAgentRecallExceedsTransferred):
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Recall amount exceeds net quota transferred by agent"))
 	case errors.Is(err, model.ErrAgentSubUserLimitExceeded):
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Agent sub-user limit exceeded"))
 	case errors.Is(err, model.ErrAgentPricingTemplateInUse):

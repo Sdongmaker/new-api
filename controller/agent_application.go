@@ -315,7 +315,7 @@ func AdminApproveAgentApplication(c *gin.Context) {
 		Before:        res.BeforeApplication,
 		After: gin.H{
 			"application": res.AfterApplication,
-			"agent":       res.Agent,
+			"agent":       buildAgentAuditSnapshot(res.Agent),
 			"fund_ledger": res.FundLedger,
 		},
 	})

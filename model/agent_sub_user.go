@@ -101,19 +101,28 @@ type AgentSubUserListFilter struct {
 
 type AgentSubUserRow struct {
 	AgentSubUser
-	Username     string `json:"username"`
-	DisplayName  string `json:"display_name"`
-	Email        string `json:"email"`
-	UserStatus   int    `json:"user_status"`
-	Group        string `json:"group"`
-	Quota        int64  `json:"quota"`
-	UsedQuota    int64  `json:"used_quota"`
-	RequestCount int    `json:"request_count"`
+	Username           string `json:"username"`
+	DisplayName        string `json:"display_name"`
+	Email              string `json:"email"`
+	UserStatus         int    `json:"user_status"`
+	Group              string `json:"group"`
+	Quota              int64  `json:"quota"`
+	UsedQuota          int64  `json:"used_quota"`
+	RequestCount       int    `json:"request_count"`
+	MaxRecallableQuota int64  `json:"max_recallable_quota" gorm:"-"`
 }
 
 func ListAgentSubUsers(agentID int64, filter AgentSubUserListFilter, startIdx, num int) ([]*AgentSubUserRow, int64, error) {
+	groupCol := commonGroupCol
+	if groupCol == "" {
+		if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
+			groupCol = `"group"`
+		} else {
+			groupCol = "`group`"
+		}
+	}
 	tx := DB.Table("agent_sub_users").
-		Select("agent_sub_users.*, users.username, users.display_name, users.email, users.status AS user_status, users."+commonGroupCol+" AS "+commonGroupCol+", users.quota, users.used_quota, users.request_count").
+		Select("agent_sub_users.*, users.username, users.display_name, users.email, users.status AS user_status, users."+groupCol+" AS "+groupCol+", users.quota, users.used_quota, users.request_count").
 		Joins("JOIN users ON users.id = agent_sub_users.user_id AND users.deleted_at IS NULL").
 		Where("agent_sub_users.agent_id = ?", agentID)
 	if filter.Status > 0 {
@@ -133,6 +142,33 @@ func ListAgentSubUsers(agentID int64, filter AgentSubUserListFilter, startIdx, n
 	var rows []*AgentSubUserRow
 	if err := tx.Order("agent_sub_users.id desc").Limit(num).Offset(startIdx).Scan(&rows).Error; err != nil {
 		return nil, 0, err
+	}
+	if len(rows) > 0 {
+		subUserIDs := make([]int, 0, len(rows))
+		for _, row := range rows {
+			subUserIDs = append(subUserIDs, row.UserID)
+		}
+		var transferRows []struct {
+			SubUserID      int
+			NetTransferred int64
+		}
+		if err := DB.Model(&AgentLedger{}).
+			Where("agent_id = ? AND sub_user_id IN ?", agentID, subUserIDs).
+			Select(
+				"sub_user_id, COALESCE(SUM(CASE WHEN type IN (?, ?) THEN amount ELSE 0 END), 0) - COALESCE(SUM(CASE WHEN type = ? THEN amount ELSE 0 END), 0) AS net_transferred",
+				AgentLedgerTypeTransferToSub, AgentLedgerTypeRegisterBonus, AgentLedgerTypeRecallFromSub,
+			).
+			Group("sub_user_id").
+			Scan(&transferRows).Error; err != nil {
+			return nil, 0, err
+		}
+		netBySub := make(map[int]int64, len(transferRows))
+		for _, tr := range transferRows {
+			netBySub[tr.SubUserID] = tr.NetTransferred
+		}
+		for _, row := range rows {
+			row.MaxRecallableQuota = max(int64(0), min(row.Quota, max(int64(0), netBySub[row.UserID])))
+		}
 	}
 	return rows, total, nil
 }

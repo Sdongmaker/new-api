@@ -53,6 +53,7 @@ func setupAgentPhase3Fixture(t *testing.T) *agentPhase3Fixture {
 	model.DB = db
 	model.LOG_DB = db
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	model.InitAgentDialectCols()
 	common.RedisEnabled = false
 	common.BatchUpdateEnabled = false
 	common.LogConsumeEnabled = true
@@ -617,4 +618,208 @@ func TestAgentP0P1ProfitEngineRegressions(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, rep.Balanced, "reconciliation diff=%d", rep.Diff)
 	assert.Equal(t, int64(0), rep.Diff)
+}
+
+func TestAgentOnlineTopUpConservationAndAntiCashoutRecall(t *testing.T) {
+	f := setupAgentPhase3Fixture(t)
+	require.NoError(t, f.db.AutoMigrate(&model.TopUp{}))
+
+	// Create a fresh sub-user with 0 initial transfer so we can test pure online top-up recall cap cleanly.
+	pureSub, _, _, err := model.CreateAgentSubUserTx(model.CreateAgentSubUserParams{
+		AgentID:           f.agent.ID,
+		Username:          "pure_online_sub",
+		Password:          "StrongPass123!",
+		PricingTemplateID: f.template.ID,
+	})
+	require.NoError(t, err)
+
+	// 1. Agent self online top-up via Epay (+$10 = 5,000,000 quota) + duplicate replay idempotency
+	require.NoError(t, f.db.Create(&model.TopUp{
+		UserId:          f.agentUser.Id,
+		Amount:          10,
+		Money:           10,
+		TradeNo:         "EPAY-AGENT-SELF-1",
+		PaymentMethod:   "alipay",
+		PaymentProvider: model.PaymentProviderEpay,
+		Status:          common.TopUpStatusPending,
+	}).Error)
+	alreadyDone, err := model.RechargeEpay("EPAY-AGENT-SELF-1", "alipay", "127.0.0.1")
+	require.NoError(t, err)
+	assert.False(t, alreadyDone)
+	alreadyDone, err = model.RechargeEpay("EPAY-AGENT-SELF-1", "alipay", "127.0.0.1")
+	require.NoError(t, err)
+	assert.True(t, alreadyDone, "duplicate callback must be idempotent")
+
+	// Verify agent_online_fund ledger entry exists exactly once
+	var agentOnlineLedgers []model.AgentLedger
+	require.NoError(t, f.db.Where("idempotency_key = ?", "agent_topup:EPAY-AGENT-SELF-1").Find(&agentOnlineLedgers).Error)
+	require.Len(t, agentOnlineLedgers, 1)
+	assert.Equal(t, model.AgentLedgerTypeAgentOnlineFund, agentOnlineLedgers[0].Type)
+	assert.Equal(t, int64(5_000_000), agentOnlineLedgers[0].Amount)
+
+	// 2. Sub-user online top-up across Stripe, Waffo, Waffo Pancake, and Creem
+	require.NoError(t, f.db.Create(&model.TopUp{
+		UserId:          pureSub.Id,
+		Amount:          10,
+		Money:           10,
+		TradeNo:         "stripe_sub_order_1",
+		PaymentMethod:   model.PaymentMethodStripe,
+		PaymentProvider: model.PaymentProviderStripe,
+		Status:          common.TopUpStatusPending,
+	}).Error)
+	require.NoError(t, model.Recharge("stripe_sub_order_1", "cus_test_1", "127.0.0.1"))
+
+	require.NoError(t, f.db.Create(&model.TopUp{
+		UserId:          pureSub.Id,
+		Amount:          2,
+		Money:           2,
+		TradeNo:         "WAFFO-SUB-1",
+		PaymentMethod:   model.PaymentMethodWaffo,
+		PaymentProvider: model.PaymentProviderWaffo,
+		Status:          common.TopUpStatusPending,
+	}).Error)
+	require.NoError(t, model.RechargeWaffo("WAFFO-SUB-1", "127.0.0.1"))
+	require.NoError(t, model.RechargeWaffo("WAFFO-SUB-1", "127.0.0.1")) // idempotent replay
+
+	require.NoError(t, f.db.Create(&model.TopUp{
+		UserId:          pureSub.Id,
+		Amount:          2,
+		Money:           2,
+		TradeNo:         "WAFFO_PANCAKE-SUB-1",
+		PaymentMethod:   model.PaymentMethodWaffoPancake,
+		PaymentProvider: model.PaymentProviderWaffoPancake,
+		Status:          common.TopUpStatusPending,
+	}).Error)
+	require.NoError(t, model.RechargeWaffoPancake("WAFFO_PANCAKE-SUB-1"))
+
+	require.NoError(t, f.db.Create(&model.TopUp{
+		UserId:          pureSub.Id,
+		Amount:          500_000, // Creem stores quota directly
+		Money:           1,
+		TradeNo:         "ref_creem_sub_1",
+		PaymentMethod:   model.PaymentMethodCreem,
+		PaymentProvider: model.PaymentProviderCreem,
+		Status:          common.TopUpStatusPending,
+	}).Error)
+	require.NoError(t, model.RechargeCreem("ref_creem_sub_1", "sub@example.com", "Pure Sub", "127.0.0.1"))
+
+	// Total pureSub online top-up = 5,000,000 + 1,000,000 + 1,000,000 + 500,000 = 7,500,000
+	var pureSubUser model.User
+	require.NoError(t, f.db.Where("id = ?", pureSub.Id).First(&pureSubUser).Error)
+	assert.Equal(t, 7_500_000, pureSubUser.Quota)
+
+	// 3. Anti-cashout P0: pure online top-up sub-user has maxRecallable == 0 -> ANY recall rejected!
+	rows, _, err := model.ListAgentSubUsers(f.agent.ID, model.AgentSubUserListFilter{Keyword: "pure_online_sub"}, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, int64(0), rows[0].MaxRecallableQuota)
+
+	_, _, err = TransferAgentSubUserQuota(f.agent.ID, pureSub.Id, "recall", 1, "anti-cashout-pure-1", f.agentUser.Id, "try")
+	assert.ErrorIs(t, err, model.ErrAgentRecallExceedsTransferred)
+
+	// 4. Mixed transfer (+5,000,000) + online top-up (7,500,000) -> balance 12,500,000, maxRecallable = 5,000,000
+	_, _, err = TransferAgentSubUserQuota(f.agent.ID, pureSub.Id, "transfer", 5_000_000, "mixed-xfer-0001", f.agentUser.Id, "credit")
+	require.NoError(t, err)
+	rows, _, err = model.ListAgentSubUsers(f.agent.ID, model.AgentSubUserListFilter{Keyword: "pure_online_sub"}, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, int64(5_000_000), rows[0].MaxRecallableQuota)
+
+	// Recalling 5,000,001 exceeds net transferred (5,000,000) -> rejected!
+	_, _, err = TransferAgentSubUserQuota(f.agent.ID, pureSub.Id, "recall", 5_000_001, "mixed-recall-over", f.agentUser.Id, "over")
+	assert.ErrorIs(t, err, model.ErrAgentRecallExceedsTransferred)
+
+	// Concurrent recall race: 10 goroutines each try to recall 1,000,000 (total 10M > maxRecallable 5M)
+	var wg sync.WaitGroup
+	var okMu sync.Mutex
+	var succeeded int64
+	for i := range 10 {
+		wg.Go(func() {
+			_, _, rErr := TransferAgentSubUserQuota(f.agent.ID, pureSub.Id, "recall", 1_000_000, fmt.Sprintf("conc-recall-%04d", i), f.agentUser.Id, "race")
+			if rErr == nil {
+				okMu.Lock()
+				succeeded++
+				okMu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	assert.Equal(t, int64(5), succeeded, "at most 5M (net transferred) may be recalled concurrently")
+	require.NoError(t, f.db.Where("id = ?", pureSub.Id).First(&pureSubUser).Error)
+	assert.Equal(t, 7_500_000, pureSubUser.Quota, "sub-user online top-up balance must remain 100% untouched")
+
+	// 5. Partial spend scenario: transfer 5M (bal 12.5M), consume 10M (bal 2.5M) -> maxRecallable = min(2.5M, 5M) = 2.5M
+	_, _, err = TransferAgentSubUserQuota(f.agent.ID, pureSub.Id, "transfer", 5_000_000, "partial-xfer-0001", f.agentUser.Id, "credit2")
+	require.NoError(t, err)
+	cConsume, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cConsume.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	cConsume.Set(common.RequestIdKey, "req-online-consume-1")
+	require.NoError(t, model.DecreaseUserQuota(pureSub.Id, 10_000_000, true))
+	model.UpdateUserUsedQuotaAndRequestCount(pureSub.Id, 10_000_000)
+	model.RecordConsumeLog(cConsume, pureSub.Id, model.RecordConsumeLogParams{ModelName: "gpt-4o", Quota: 10_000_000, Group: "default"})
+
+	rows, _, err = model.ListAgentSubUsers(f.agent.ID, model.AgentSubUserListFilter{Keyword: "pure_online_sub"}, 0, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2_500_000), rows[0].MaxRecallableQuota)
+	_, _, err = TransferAgentSubUserQuota(f.agent.ID, pureSub.Id, "recall", 2_500_001, "partial-recall-over", f.agentUser.Id, "over bal")
+	assert.ErrorIs(t, err, model.ErrAgentInsufficientBalance)
+	_, _, err = TransferAgentSubUserQuota(f.agent.ID, pureSub.Id, "recall", 2_500_000, "partial-recall-exact", f.agentUser.Id, "exact")
+	require.NoError(t, err)
+
+	// Settle profit from pureSub's 10M consumption (wholesale 0.8x = 8M, profit = 2M) -> agent wallet +2M
+	settleRes, err := SettleDueAgentProfits(f.agent.ID, 100)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2_000_000), settleRes.SettledProfit)
+
+	// 6. In-flight order guarantee: disable allow_sub_online_topup AND suspend agent AFTER pending order created
+	require.NoError(t, f.db.Create(&model.TopUp{
+		UserId:          pureSub.Id,
+		Amount:          4,
+		Money:           4,
+		TradeNo:         "EPAY-INFLIGHT-1",
+		PaymentMethod:   "alipay",
+		PaymentProvider: model.PaymentProviderEpay,
+		Status:          common.TopUpStatusPending,
+	}).Error)
+	allowFalse := false
+	suspended := model.AgentStatusSuspended
+	_, _, err = model.UpdateAgentTx(f.agent.ID, model.UpdateAgentParams{
+		AllowSubOnlineTopUp: &allowFalse,
+		Status:              &suspended,
+	})
+	require.NoError(t, err)
+
+	alreadyDone, err = model.RechargeEpay("EPAY-INFLIGHT-1", "alipay", "127.0.0.1")
+	require.NoError(t, err, "in-flight webhook MUST settle even if switch disabled and agent suspended")
+	assert.False(t, alreadyDone)
+
+	// 7. Admin manual completion for agent self order (+$6 = 3,000,000)
+	require.NoError(t, f.db.Create(&model.TopUp{
+		UserId:          f.agentUser.Id,
+		Amount:          6,
+		Money:           6,
+		TradeNo:         "MANUAL-AGENT-1",
+		PaymentMethod:   "alipay",
+		PaymentProvider: model.PaymentProviderEpay,
+		Status:          common.TopUpStatusPending,
+	}).Error)
+	require.NoError(t, model.ManualCompleteTopUp("MANUAL-AGENT-1", "127.0.0.1"))
+
+	// 8. Full 10-event identity reconciliation check: Diff MUST be strictly 0!
+	rep, err := ReconcileAgent(f.agent.ID)
+	require.NoError(t, err)
+	assert.Equal(t, int64(10_000_000), rep.PlatformNetFunded)
+	assert.Equal(t, int64(8_000_000), rep.AgentOnlineFunded, "5M Epay + 3M Manual")
+	assert.Equal(t, int64(9_500_000), rep.SubUsersOnlineTopUp, "5M Stripe + 1M Waffo + 1M Pancake + 0.5M Creem + 2M Inflight Epay")
+	assert.Equal(t, int64(27_500_000), rep.LHSTotal)
+	assert.Equal(t, rep.LHSTotal, rep.RHSTotal)
+	assert.Equal(t, int64(0), rep.Diff)
+	assert.True(t, rep.Balanced)
+
+	overview, err := GetAgentOverview(f.agent.ID)
+	require.NoError(t, err)
+	require.NotNil(t, overview.Reconcile)
+	assert.Equal(t, rep.AgentOnlineFunded, overview.Reconcile.AgentOnlineFunded)
+	assert.Equal(t, rep.SubUsersOnlineTopUp, overview.Reconcile.SubUsersOnlineTopUp)
+	assert.Equal(t, int64(0), overview.Reconcile.Diff)
 }

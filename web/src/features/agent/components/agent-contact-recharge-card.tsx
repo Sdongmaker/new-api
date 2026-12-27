@@ -54,7 +54,7 @@ export function AgentContactRechargeCard(props: AgentContactRechargeCardProps) {
           </CardTitle>
           <CardDescription>
             {t(
-              'Agent accounts are funded directly by platform administrators. Self-service top-up, redemption codes, subscriptions, and affiliate rewards are disabled to keep reconciliation balanced.'
+              'Online self-funding is unavailable while your agent account is inactive or suspended. Platform administrators can still manage wallet funding for your account.'
             )}
           </CardDescription>
         </CardHeader>

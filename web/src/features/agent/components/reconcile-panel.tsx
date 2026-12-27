@@ -54,14 +54,40 @@ export function ReconcilePanel(props: ReconcilePanelProps) {
   const report = props.report
   const isBalanced = report.balanced && report.diff === 0
 
-  const rows = useMemo<ReconcileRow[]>(
-    () => [
+  const rows = useMemo<ReconcileRow[]>(() => {
+    const agentOnlineFunded = report.agent_online_funded ?? 0
+    const subUsersOnlineTopUp = report.sub_users_online_topup ?? 0
+    const lhsTotal =
+      report.lhs_total ??
+      report.platform_net_funded + agentOnlineFunded + subUsersOnlineTopUp
+    return [
       {
-        id: 'lhs',
-        side: 'LHS',
+        id: 'lhs1',
+        side: 'LHS-1',
         label: t('Platform Net Funded'),
         description: t('Initial balance + platform funds - platform deductions'),
         quota: report.platform_net_funded,
+      },
+      {
+        id: 'lhs2',
+        side: 'LHS-2',
+        label: t('Agent Online Self-Funding'),
+        description: t('Direct online top-ups into the agent wallet'),
+        quota: agentOnlineFunded,
+      },
+      {
+        id: 'lhs3',
+        side: 'LHS-3',
+        label: t('Customers Online Top-Up'),
+        description: t('Direct online top-ups by customers on the agent portal'),
+        quota: subUsersOnlineTopUp,
+      },
+      {
+        id: 'lhs_total',
+        side: 'LHS',
+        label: t('LHS Sum (LHS-1 to LHS-3)'),
+        description: t('Total funds injected into this agent domain'),
+        quota: lhsTotal,
         emphasize: true,
       },
       {
@@ -103,7 +129,7 @@ export function ReconcilePanel(props: ReconcilePanelProps) {
         id: 'rhs_total',
         side: 'RHS',
         label: t('RHS Sum (RHS-1 to RHS-5)'),
-        description: t('Should strictly equal Platform Net Funded'),
+        description: t('Should strictly equal LHS Sum'),
         quota: report.rhs_total,
         emphasize: true,
       },
@@ -115,9 +141,8 @@ export function ReconcilePanel(props: ReconcilePanelProps) {
         quota: report.diff,
         emphasize: true,
       },
-    ],
-    [report, t]
-  )
+    ]
+  }, [report, t])
 
   const columns = useMemo<StaticDataTableColumn<ReconcileRow>[]>(
     () => [
@@ -206,7 +231,7 @@ export function ReconcilePanel(props: ReconcilePanelProps) {
           </div>
           <p className='text-muted-foreground text-xs'>
             {t(
-              'Platform Net Funded = Agent Wallet + Customers Wallet + Agent Self Consumed + Customers Wholesale Consumed + Pending Profit'
+              'LHS Total (Platform Funded + Online Top-Ups) = Agent Wallet + Customers Wallet + Agent Self Consumed + Customers Wholesale Consumed + Pending Profit'
             )}
           </p>
         </div>

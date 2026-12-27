@@ -33,6 +33,7 @@ export interface SelfAgentInfo {
   agent_subdomain_prefix?: string
   agent_subdomain_url?: string
   enforce_api_host_isolation?: boolean
+  allow_sub_online_topup?: boolean
 }
 
 export type AgentPortalColorMode = 'system' | 'light' | 'dark'
@@ -125,6 +126,7 @@ export interface AgentSiteInfo {
   footer_html: string
   contact_info: string
   allow_self_register: boolean
+  allow_sub_online_topup?: boolean
   enforce_api_host_isolation: boolean
   portal_config?: AgentPublicPortalConfig
 }
@@ -154,6 +156,7 @@ export interface AgentRecord {
   default_sub_user_group: string
   default_template_id: number
   allow_self_register: number
+  allow_sub_online_topup?: boolean
   enforce_api_host_isolation: number
   register_welcome_quota: number
   max_sub_users: number
@@ -189,6 +192,7 @@ export interface AdminCreateAgentPayload {
   allowed_groups?: string[]
   default_sub_user_group?: string
   allow_self_register?: number
+  allow_sub_online_topup?: boolean
   enforce_api_host_isolation?: number
   register_welcome_quota?: number
   max_sub_users?: number
@@ -210,6 +214,7 @@ export interface AdminUpdateAgentPayload {
   default_sub_user_group?: string
   default_template_id?: number
   allow_self_register?: number
+  allow_sub_online_topup?: boolean
   enforce_api_host_isolation?: number
   register_welcome_quota?: number
   max_sub_users?: number
@@ -298,6 +303,9 @@ export interface AgentReconcileReport {
   agent_id: number
   agent_user_id: number
   platform_net_funded: number
+  agent_online_funded: number
+  sub_users_online_topup: number
+  lhs_total: number
   agent_wallet_quota: number
   sub_users_wallet_quota: number
   agent_self_net_consumed: number
@@ -388,6 +396,7 @@ export interface AgentSubUserRow extends AgentSubUser {
   quota: number
   used_quota: number
   request_count: number
+  max_recallable_quota?: number
 }
 
 export interface AgentCreateSubUserPayload {
@@ -539,6 +548,7 @@ export interface AgentSiteConfig {
   footer_html: string
   contact_info: string
   allow_self_register: number
+  allow_sub_online_topup?: boolean
   default_template_id: number
   register_welcome_quota: number
   enforce_api_host_isolation: number

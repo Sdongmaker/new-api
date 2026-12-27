@@ -103,6 +103,7 @@ func applyAgentPortalStatusOverrides(c *gin.Context, data gin.H, snap *AgentDoma
 		"footer_html":                safeFooter,
 		"contact_info":               snap.ContactInfo,
 		"allow_self_register":        snap.AllowSelfRegister,
+		"allow_sub_online_topup":     snap.AllowSubOnlineTopUp,
 		"enforce_api_host_isolation": snap.EnforceAPIHostIsolation,
 		"portal_config":              buildPublicPortalConfig(portal),
 	}

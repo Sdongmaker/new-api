@@ -6,18 +6,21 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting/agent_setting"
 	"gorm.io/gorm"
 )
 
 const (
-	AgentLedgerTypeInitBalance    = "agent_init_balance"
-	AgentLedgerTypePlatformFund   = "platform_fund"
-	AgentLedgerTypePlatformDeduct = "platform_deduct"
-	AgentLedgerTypeTransferToSub  = "transfer_to_sub"
-	AgentLedgerTypeRecallFromSub  = "recall_from_sub"
-	AgentLedgerTypeRegisterBonus  = "register_bonus"
-	AgentLedgerTypeProfitSettle   = "profit_settle"
-	AgentLedgerTypeProfitReversal = "profit_reversal"
+	AgentLedgerTypeInitBalance     = "agent_init_balance"
+	AgentLedgerTypePlatformFund    = "platform_fund"
+	AgentLedgerTypePlatformDeduct  = "platform_deduct"
+	AgentLedgerTypeTransferToSub   = "transfer_to_sub"
+	AgentLedgerTypeRecallFromSub   = "recall_from_sub"
+	AgentLedgerTypeRegisterBonus   = "register_bonus"
+	AgentLedgerTypeProfitSettle    = "profit_settle"
+	AgentLedgerTypeProfitReversal  = "profit_reversal"
+	AgentLedgerTypeSubOnlineTopUp  = "sub_online_topup"
+	AgentLedgerTypeAgentOnlineFund = "agent_online_fund"
 )
 
 // errAgentLedgerCreateFailed wraps an agent_ledger insert failure so the
@@ -290,7 +293,22 @@ func TransferAgentSubUserQuotaTx(agentID int64, subUserID int, action string, am
 			agentDelta = -amount
 			subDelta = amount
 		} else {
-			if subBefore < amount {
+			var netTransferred int64
+			if err := tx.Model(&AgentLedger{}).
+				Where("agent_id = ? AND sub_user_id = ?", agentID, subUserID).
+				Select(
+					"COALESCE(SUM(CASE WHEN type IN (?, ?) THEN amount ELSE 0 END), 0) - COALESCE(SUM(CASE WHEN type = ? THEN amount ELSE 0 END), 0)",
+					AgentLedgerTypeTransferToSub, AgentLedgerTypeRegisterBonus, AgentLedgerTypeRecallFromSub,
+				).
+				Scan(&netTransferred).Error; err != nil {
+				return err
+			}
+			positiveTransferred := max(int64(0), netTransferred)
+			maxRecallable := min(subBefore, positiveTransferred)
+			if amount > maxRecallable {
+				if amount > positiveTransferred {
+					return ErrAgentRecallExceedsTransferred
+				}
 				return ErrAgentInsufficientBalance
 			}
 			if agentBefore > int64(common.MaxWalletQuota)-amount {
@@ -381,4 +399,97 @@ func ListAgentLedgers(agentID int64, filter AgentLedgerFilter, startIdx, num int
 		return nil, 0, err
 	}
 	return rows, total, nil
+}
+
+// RecordAgentOnlineTopUpInTx atomically appends an immutable agent_ledger record
+// inside a top-up settlement transaction when userID is an agent sub-user or an
+// agent owner. It uses plain non-locking snapshot reads on agent_sub_users and
+// agents so no lock-order cycle can form with agents -> users(id ASC).
+// In-flight callbacks are NEVER rejected even if the agent/sub-user was paused
+// or sub-user online top-up was disabled after checkout.
+func RecordAgentOnlineTopUpInTx(tx *gorm.DB, userID int, creditedQuota int, provider, tradeNo, operatorRole string) error {
+	if !agent_setting.IsEnabled() || creditedQuota <= 0 || userID <= 0 || tx == nil {
+		return nil
+	}
+
+	now := common.GetTimestamp()
+	cleanProvider := strings.TrimSpace(provider)
+	if cleanProvider == "" {
+		cleanProvider = "online"
+	}
+	refID := strings.TrimSpace(tradeNo)
+	if len(refID) > 128 {
+		refID = refID[:128]
+	}
+
+	buildIdemKey := func(prefix, raw string) string {
+		key := prefix + raw
+		if len(key) <= 128 {
+			return key
+		}
+		return fmt.Sprintf("%s%x", prefix, common.Sha256Raw([]byte(raw))[:16])
+	}
+
+	// 1. Check whether userID is an agent sub-user (non-locking read).
+	var sub AgentSubUser
+	if err := tx.Where("user_id = ?", userID).First(&sub).Error; err == nil {
+		var u User
+		if err := tx.Select("quota").Where("id = ?", userID).First(&u).Error; err != nil {
+			return err
+		}
+		after := int64(u.Quota)
+		before := after - int64(creditedQuota)
+		ledger := AgentLedger{
+			IdempotencyKey:   buildIdemKey("sub_topup:", tradeNo),
+			AgentID:          sub.AgentID,
+			SubUserID:        userID,
+			Type:             AgentLedgerTypeSubOnlineTopUp,
+			Amount:           int64(creditedQuota),
+			AgentQuotaBefore: 0,
+			AgentQuotaAfter:  0,
+			SubQuotaBefore:   before,
+			SubQuotaAfter:    after,
+			OperatorUserID:   0,
+			OperatorRole:     defaultOperatorRole(operatorRole),
+			RefID:            refID,
+			Remark:           fmt.Sprintf("Sub-user online top-up (%s)", cleanProvider),
+			CreatedAt:        now,
+		}
+		return tx.Create(&ledger).Error
+	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
+
+	// 2. Else check whether userID is an agent owner (non-locking read).
+	var agent Agent
+	if err := tx.Where("user_id = ?", userID).First(&agent).Error; err == nil {
+		var u User
+		if err := tx.Select("quota").Where("id = ?", userID).First(&u).Error; err != nil {
+			return err
+		}
+		after := int64(u.Quota)
+		before := after - int64(creditedQuota)
+		ledger := AgentLedger{
+			IdempotencyKey:   buildIdemKey("agent_topup:", tradeNo),
+			AgentID:          agent.ID,
+			SubUserID:        0,
+			Type:             AgentLedgerTypeAgentOnlineFund,
+			Amount:           int64(creditedQuota),
+			AgentQuotaBefore: before,
+			AgentQuotaAfter:  after,
+			SubQuotaBefore:   0,
+			SubQuotaAfter:    0,
+			OperatorUserID:   0,
+			OperatorRole:     defaultOperatorRole(operatorRole),
+			RefID:            refID,
+			Remark:           fmt.Sprintf("Agent online self top-up (%s)", cleanProvider),
+			CreatedAt:        now,
+		}
+		return tx.Create(&ledger).Error
+	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return err
+	}
+
+	// 3. Regular direct platform user.
+	return nil
 }

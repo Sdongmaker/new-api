@@ -197,11 +197,18 @@ export function AdminAgentsPage() {
         cell: (row) => {
           const meta = AGENT_STATUS_META[row.status]
           return (
-            <StatusBadge
-              variant={meta?.variant ?? 'neutral'}
-              label={t(meta?.labelKey ?? 'Unknown')}
-              copyable={false}
-            />
+            <div className='flex flex-col items-start gap-1'>
+              <StatusBadge
+                variant={meta?.variant ?? 'neutral'}
+                label={t(meta?.labelKey ?? 'Unknown')}
+                copyable={false}
+              />
+              {row.allow_sub_online_topup === false && (
+                <Badge variant='secondary' className='text-[10px] font-normal'>
+                  {t('Online Top-Up Off')}
+                </Badge>
+              )}
+            </div>
           )
         },
       },

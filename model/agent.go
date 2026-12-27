@@ -38,6 +38,7 @@ var (
 	ErrAgentInactive                        = errors.New("agent is not active")
 	ErrAgentIdempotencyConflict             = errors.New("idempotency key conflict")
 	ErrAgentInsufficientBalance             = errors.New("insufficient wallet balance")
+	ErrAgentRecallExceedsTransferred        = errors.New("recall amount exceeds net quota transferred by agent")
 	ErrAgentSubUserLimitExceeded            = errors.New("agent sub-user limit exceeded")
 	ErrAgentSubUserNotFound                 = errors.New("agent sub-user not found")
 	ErrAgentPricingTemplateNotFound         = errors.New("agent pricing template not found")
@@ -203,6 +204,7 @@ type Agent struct {
 	DefaultSubUserGroup     string           `json:"default_sub_user_group" gorm:"type:varchar(64);not null;default:'default'"`
 	DefaultTemplateID       int64            `json:"default_template_id" gorm:"not null;default:0"`
 	AllowSelfRegister       int              `json:"allow_self_register" gorm:"not null;default:1"`
+	DisableSubOnlineTopUp   int              `json:"-" gorm:"column:disable_sub_online_topup;type:int;not null;default:0"`
 	EnforceAPIHostIsolation int              `json:"enforce_api_host_isolation" gorm:"not null;default:0"`
 	RegisterWelcomeQuota    int64            `json:"register_welcome_quota" gorm:"type:bigint;not null;default:0"`
 	MaxSubUsers             int              `json:"max_sub_users" gorm:"not null;default:500"`
@@ -217,6 +219,10 @@ func (Agent) TableName() string {
 	return "agents"
 }
 
+func (a *Agent) AllowsSubOnlineTopUp() bool {
+	return a != nil && a.DisableSubOnlineTopUp == 0
+}
+
 func migrateAgentTables() error {
 	return DB.AutoMigrate(
 		&Agent{},
@@ -228,6 +234,12 @@ func migrateAgentTables() error {
 		&AgentAuditLog{},
 		&AgentApplication{},
 	)
+}
+
+// InitAgentDialectCols synchronizes dialect-specific column identifiers
+// (commonGroupCol, commonKeyCol) when tests bind model.DB directly without InitDB.
+func InitAgentDialectCols() {
+	initCol()
 }
 
 func NormalizeStringList(items []string) StringListJSON {
@@ -430,6 +442,7 @@ type CreateAgentParams struct {
 	AllowedGroups           []string
 	DefaultSubUserGroup     string
 	AllowSelfRegister       int
+	AllowSubOnlineTopUp     *bool
 	EnforceAPIHostIsolation int
 	RegisterWelcomeQuota    int64
 	MaxSubUsers             int
@@ -538,6 +551,10 @@ func checkExistingUserAgentEligibilityTx(tx *gorm.DB, targetUser *User, now int6
 func createAgentEntityForUserTx(tx *gorm.DB, targetUser *User, params CreateAgentParams, prefix string, ratio decimal.Decimal, name string, brandName string, defaultGroup string, now int64) (*Agent, error) {
 	initialWallet := int64(targetUser.Quota)
 	initialUsed := int64(targetUser.UsedQuota)
+	disableSubOnlineTopUp := 0
+	if params.AllowSubOnlineTopUp != nil && !*params.AllowSubOnlineTopUp {
+		disableSubOnlineTopUp = 1
+	}
 
 	createdAgent := Agent{
 		UserID:                  targetUser.Id,
@@ -555,6 +572,7 @@ func createAgentEntityForUserTx(tx *gorm.DB, targetUser *User, params CreateAgen
 		AllowedGroups:           NormalizeStringList(params.AllowedGroups),
 		DefaultSubUserGroup:     defaultGroup,
 		AllowSelfRegister:       boolInt(params.AllowSelfRegister != 0),
+		DisableSubOnlineTopUp:   disableSubOnlineTopUp,
 		EnforceAPIHostIsolation: boolInt(params.EnforceAPIHostIsolation != 0),
 		RegisterWelcomeQuota:    params.RegisterWelcomeQuota,
 		MaxSubUsers:             params.MaxSubUsers,
@@ -755,6 +773,7 @@ type UpdateAgentParams struct {
 	DefaultSubUserGroup     *string
 	DefaultTemplateID       *int64
 	AllowSelfRegister       *int
+	AllowSubOnlineTopUp     *bool
 	EnforceAPIHostIsolation *int
 	RegisterWelcomeQuota    *int64
 	MaxSubUsers             *int
@@ -881,6 +900,11 @@ func UpdateAgentTx(agentID int64, params UpdateAgentParams) (*Agent, *Agent, err
 			v := boolInt(*params.AllowSelfRegister != 0)
 			after.AllowSelfRegister = v
 			updates["allow_self_register"] = v
+		}
+		if params.AllowSubOnlineTopUp != nil {
+			disabled := boolInt(!*params.AllowSubOnlineTopUp)
+			after.DisableSubOnlineTopUp = disabled
+			updates["disable_sub_online_topup"] = disabled
 		}
 		if params.EnforceAPIHostIsolation != nil {
 			v := boolInt(*params.EnforceAPIHostIsolation != 0)

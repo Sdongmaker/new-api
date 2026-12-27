@@ -404,6 +404,7 @@ func AgentGetSiteConfig(c *gin.Context) {
 		"footer_html":                agent.FooterHTML,
 		"contact_info":               agent.ContactInfo,
 		"allow_self_register":        agent.AllowSelfRegister,
+		"allow_sub_online_topup":     agent.AllowsSubOnlineTopUp(),
 		"default_template_id":        agent.DefaultTemplateID,
 		"register_welcome_quota":     agent.RegisterWelcomeQuota,
 		"enforce_api_host_isolation": agent.EnforceAPIHostIsolation,
@@ -490,8 +491,8 @@ func AgentUpdateSiteConfig(c *gin.Context) {
 		Action:        "domain.update",
 		TargetType:    "domain",
 		TargetID:      strconv.FormatInt(agent.ID, 10),
-		Before:        before,
-		After:         after,
+		Before:        buildAgentAuditSnapshot(before),
+		After:         buildAgentAuditSnapshot(after),
 	})
 	subdomainURL := "https://" + after.SubdomainPrefix + "." + agent_setting.RootDomain()
 	common.ApiSuccess(c, gin.H{
@@ -504,6 +505,7 @@ func AgentUpdateSiteConfig(c *gin.Context) {
 		"footer_html":                after.FooterHTML,
 		"contact_info":               after.ContactInfo,
 		"allow_self_register":        after.AllowSelfRegister,
+		"allow_sub_online_topup":     after.AllowsSubOnlineTopUp(),
 		"default_template_id":        after.DefaultTemplateID,
 		"register_welcome_quota":     after.RegisterWelcomeQuota,
 		"enforce_api_host_isolation": after.EnforceAPIHostIsolation,

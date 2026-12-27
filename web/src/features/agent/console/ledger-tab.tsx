@@ -150,7 +150,9 @@ export function AgentLedgerTab() {
         header: t('Agent Before -> After'),
         cellClassName: 'text-xs tabular-nums whitespace-nowrap',
         cell: (row) =>
-          `${formatQuotaWithCurrency(row.agent_quota_before, { locale })} -> ${formatQuotaWithCurrency(row.agent_quota_after, { locale })}`,
+          row.type === 'sub_online_topup'
+            ? '-'
+            : `${formatQuotaWithCurrency(row.agent_quota_before, { locale })} -> ${formatQuotaWithCurrency(row.agent_quota_after, { locale })}`,
       },
       {
         id: 'sub_balance',

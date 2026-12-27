@@ -116,6 +116,16 @@ export const LEDGER_TYPE_META: Record<
     variant: 'danger',
     sign: '-',
   },
+  sub_online_topup: {
+    labelKey: 'Customer Online Top-Up',
+    variant: 'success',
+    sign: '+',
+  },
+  agent_online_fund: {
+    labelKey: 'Agent Online Self-Funding',
+    variant: 'success',
+    sign: '+',
+  },
 }
 
 export const AGENT_CONSOLE_TABS = [

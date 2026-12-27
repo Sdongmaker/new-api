@@ -17,6 +17,7 @@ import (
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -472,5 +473,209 @@ func (l *alterCountingLogger) Trace(_ context.Context, _ time.Time, fc func() (s
 	sql, _ := fc()
 	if strings.Contains(strings.ToUpper(sql), "ALTER TABLE") {
 		l.alters.Add(1)
+	}
+}
+
+func TestAgentDisableSubOnlineTopUpLegacyUpgradeAndIdempotency(t *testing.T) {
+	runUpgradeSuite := func(t *testing.T, db *gorm.DB, dbType common.DatabaseType, alterCount *atomic.Int32) {
+		t.Helper()
+		oldDB := DB
+		oldRedis := common.RedisEnabled
+		oldMainType := common.MainDatabaseType()
+		oldCfg := agent_setting.GetConfig()
+		DB = db
+		common.RedisEnabled = false
+		common.SetMainDatabaseType(dbType)
+		initCol()
+		agent_setting.SetConfig(agent_setting.Config{Enabled: true, RootDomain: "28.al", PrimaryDomain: "new.28.al"})
+		t.Cleanup(func() {
+			DB = oldDB
+			common.RedisEnabled = oldRedis
+			common.SetMainDatabaseType(oldMainType)
+			initCol()
+			agent_setting.SetConfig(oldCfg)
+		})
+
+		require.NoError(t, db.AutoMigrate(&User{}, &UserSession{}, &SystemTask{}))
+		// Ensure clean legacy starting state when sharing a test database across subtests.
+		_ = db.Migrator().DropTable(
+			&AgentAuditLog{},
+			&AgentProfitRecord{},
+			&AgentLedger{},
+			&AgentPriceRule{},
+			&AgentPricingTemplate{},
+			&AgentSubUser{},
+			&Agent{},
+		)
+		// 1. Simulate legacy agents table WITHOUT disable_sub_online_topup column.
+		type LegacyAgent struct {
+			ID                      int64          `gorm:"primaryKey"`
+			UserID                  int            `gorm:"not null;uniqueIndex:uk_agents_user_id"`
+			Code                    string         `gorm:"type:varchar(32);not null;uniqueIndex:uk_agents_code"`
+			Name                    string         `gorm:"type:varchar(64);not null"`
+			Status                  int            `gorm:"not null;default:1;index:idx_agents_status"`
+			SubdomainPrefix         string         `gorm:"type:varchar(32);not null;uniqueIndex:uk_agents_subdomain_prefix"`
+			BrandName               string         `gorm:"type:varchar(64);not null;default:''"`
+			LogoURL                 string         `gorm:"type:varchar(512);not null;default:''"`
+			FooterHTML              string         `gorm:"type:text"`
+			ContactInfo             string         `gorm:"type:varchar(255);not null;default:''"`
+			DefaultWholesaleRatio   DecimalString  `gorm:"type:decimal(18,6);not null;default:1.000000"`
+			AllowedModels           StringListJSON `gorm:"type:text"`
+			AllowedGroups           StringListJSON `gorm:"type:text"`
+			DefaultSubUserGroup     string         `gorm:"type:varchar(64);not null;default:'default'"`
+			DefaultTemplateID       int64          `gorm:"not null;default:0"`
+			AllowSelfRegister       int            `gorm:"not null;default:1"`
+			EnforceAPIHostIsolation int            `gorm:"not null;default:0"`
+			RegisterWelcomeQuota    int64          `gorm:"type:bigint;not null;default:0"`
+			MaxSubUsers             int            `gorm:"not null;default:500"`
+			InitialWalletQuota      int64          `gorm:"type:bigint;not null;default:0"`
+			InitialUsedQuota        int64          `gorm:"type:bigint;not null;default:0"`
+			Remark                  string         `gorm:"type:varchar(255);not null;default:''"`
+			CreatedAt               int64          `gorm:"type:bigint;not null;index"`
+			UpdatedAt               int64          `gorm:"type:bigint;not null"`
+		}
+		require.NoError(t, db.Table("agents").AutoMigrate(&LegacyAgent{}))
+		legacyRow := LegacyAgent{
+			UserID: 9001, Code: "AG-LEGACY1", Name: "Legacy Agent", Status: AgentStatusActive,
+			SubdomainPrefix: "legacyag", DefaultWholesaleRatio: "1.000000", DefaultSubUserGroup: "default",
+			AllowSelfRegister: 1, MaxSubUsers: 500, CreatedAt: 1700000000, UpdatedAt: 1700000000,
+		}
+		require.NoError(t, db.Table("agents").Create(&legacyRow).Error)
+		assert.False(t, db.Migrator().HasColumn("agents", "disable_sub_online_topup"))
+
+		// 2. Pass 1 migration upgrades legacy schema cleanly; existing row defaults to 0 (allow = true).
+		require.NoError(t, migrateAgentTables())
+		assert.True(t, db.Migrator().HasColumn("agents", "disable_sub_online_topup"))
+
+		upgraded, err := GetAgentByID(legacyRow.ID)
+		require.NoError(t, err)
+		assert.Equal(t, 0, upgraded.DisableSubOnlineTopUp)
+		assert.True(t, upgraded.AllowsSubOnlineTopUp())
+
+		// 3. Create new agent with explicit allow_sub_online_topup=false -> persists 1.
+		allowFalse := false
+		disabledAgent, _, err := CreateAgentTx(CreateAgentParams{
+			Username: "ag_off_user", Password: "StrongPass123!", Name: "Off Agent", SubdomainPrefix: "offagent",
+			AllowSubOnlineTopUp: &allowFalse,
+		})
+		require.NoError(t, err)
+		reloadedOff, err := GetAgentByID(disabledAgent.ID)
+		require.NoError(t, err)
+		assert.Equal(t, 1, reloadedOff.DisableSubOnlineTopUp)
+		assert.False(t, reloadedOff.AllowsSubOnlineTopUp())
+
+		// 4. Toggle false -> true -> false via UpdateAgentTx persists cleanly both ways.
+		allowTrue := true
+		_, _, err = UpdateAgentTx(disabledAgent.ID, UpdateAgentParams{AllowSubOnlineTopUp: &allowTrue})
+		require.NoError(t, err)
+		reloadedOn, err := GetAgentByID(disabledAgent.ID)
+		require.NoError(t, err)
+		assert.Equal(t, 0, reloadedOn.DisableSubOnlineTopUp)
+		assert.True(t, reloadedOn.AllowsSubOnlineTopUp())
+
+		_, _, err = UpdateAgentTx(disabledAgent.ID, UpdateAgentParams{AllowSubOnlineTopUp: &allowFalse})
+		require.NoError(t, err)
+		reloadedOff2, err := GetAgentByID(disabledAgent.ID)
+		require.NoError(t, err)
+		assert.Equal(t, 1, reloadedOff2.DisableSubOnlineTopUp)
+
+		// 5. Verify non-zero SUM(CASE WHEN ...) scanning in ListAgentSubUsers AND
+		// TransferAgentSubUserQuotaTx("recall") on this dialect (including PG PreferSimpleProtocol).
+		require.NoError(t, db.AutoMigrate(&TopUp{}))
+		_, _, err = PlatformFundAgentTx(disabledAgent.ID, "fund", 10_000_000, "db-compat-fund-0001", 1, "root", "seed")
+		require.NoError(t, err)
+		subUser, _, _, err := CreateAgentSubUserTx(CreateAgentSubUserParams{
+			AgentID:              disabledAgent.ID,
+			Username:             "pg_compat_sub",
+			Password:             "StrongPass123!",
+			InitialTransferQuota: 1_000_000,
+			TransferLedgerType:   AgentLedgerTypeRegisterBonus,
+			IdempotencyKey:       "db-compat-bonus-0001",
+			OperatorUserID:       disabledAgent.UserID,
+			OperatorRole:         "agent",
+		})
+		require.NoError(t, err)
+		_, _, err = TransferAgentSubUserQuotaTx(disabledAgent.ID, subUser.Id, "transfer", 3_000_000, "db-compat-xfer-0001", disabledAgent.UserID, "xfer")
+		require.NoError(t, err)
+		_, _, err = TransferAgentSubUserQuotaTx(disabledAgent.ID, subUser.Id, "recall", 500_000, "db-compat-rc1-0001", disabledAgent.UserID, "rc1")
+		require.NoError(t, err)
+		// Net transferred = 1M bonus + 3M transfer - 0.5M recall = 3.5M.
+		// Add 2M sub-user online top-up -> balance 5.5M, max_recallable_quota stays 3.5M.
+		require.NoError(t, db.Create(&TopUp{
+			UserId:          subUser.Id,
+			Amount:          4,
+			Money:           4,
+			TradeNo:         "DB-COMPAT-ONLINE-1",
+			PaymentMethod:   "alipay",
+			PaymentProvider: PaymentProviderEpay,
+			Status:          common.TopUpStatusPending,
+		}).Error)
+		_, err = RechargeEpay("DB-COMPAT-ONLINE-1", "alipay", "127.0.0.1")
+		require.NoError(t, err)
+
+		rows, total, err := ListAgentSubUsers(disabledAgent.ID, AgentSubUserListFilter{}, 0, 10)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), total)
+		require.Len(t, rows, 1)
+		assert.Equal(t, subUser.Id, rows[0].UserID)
+		assert.Equal(t, int64(5_500_000), rows[0].Quota)
+		assert.Equal(t, int64(3_500_000), rows[0].MaxRecallableQuota)
+
+		// Recall exceeding net transferred (3.5M) must fail with ErrAgentRecallExceedsTransferred.
+		_, _, err = TransferAgentSubUserQuotaTx(disabledAgent.ID, subUser.Id, "recall", 3_500_001, "db-compat-over-0001", disabledAgent.UserID, "over")
+		assert.ErrorIs(t, err, ErrAgentRecallExceedsTransferred)
+
+		// Recall within net transferred succeeds and reduces max_recallable_quota accordingly.
+		_, _, err = TransferAgentSubUserQuotaTx(disabledAgent.ID, subUser.Id, "recall", 1_000_000, "db-compat-rc2-0001", disabledAgent.UserID, "rc2")
+		require.NoError(t, err)
+		rows, _, err = ListAgentSubUsers(disabledAgent.ID, AgentSubUserListFilter{}, 0, 10)
+		require.NoError(t, err)
+		require.Len(t, rows, 1)
+		assert.Equal(t, int64(4_500_000), rows[0].Quota)
+		assert.Equal(t, int64(2_500_000), rows[0].MaxRecallableQuota)
+
+		// 6. Pass 2 AutoMigrate MUST be 100% idempotent (0 ALTER TABLE statements).
+		alterCount.Store(0)
+		require.NoError(t, migrateAgentTables())
+		assert.Equal(t, int32(0), alterCount.Load(), "Pass 2 AutoMigrate must issue 0 ALTER TABLE statements")
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		var alters atomic.Int32
+		dsn := fmt.Sprintf("file:%s_sqlite?mode=memory&cache=shared", t.Name())
+		db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: &alterCountingLogger{alters: &alters}})
+		require.NoError(t, err)
+		sqlDB, err := db.DB()
+		require.NoError(t, err)
+		sqlDB.SetMaxOpenConns(1)
+		t.Cleanup(func() { _ = sqlDB.Close() })
+		runUpgradeSuite(t, db, common.DatabaseTypeSQLite, &alters)
+	})
+
+	if pgDSN := strings.TrimSpace(os.Getenv("TEST_POSTGRES_DSN")); pgDSN != "" {
+		t.Run("postgres_simple_protocol", func(t *testing.T) {
+			var alters atomic.Int32
+			db, err := gorm.Open(postgres.New(postgres.Config{
+				DSN:                  pgDSN,
+				PreferSimpleProtocol: true,
+			}), &gorm.Config{Logger: &alterCountingLogger{alters: &alters}})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = sqlDB.Close() })
+			runUpgradeSuite(t, db, common.DatabaseTypePostgreSQL, &alters)
+		})
+	}
+
+	if mysqlDSN := strings.TrimSpace(os.Getenv("TEST_MYSQL_DSN")); mysqlDSN != "" {
+		t.Run("mysql", func(t *testing.T) {
+			var alters atomic.Int32
+			db, err := gorm.Open(mysql.Open(mysqlDSN), &gorm.Config{Logger: &alterCountingLogger{alters: &alters}})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = sqlDB.Close() })
+			runUpgradeSuite(t, db, common.DatabaseTypeMySQL, &alters)
+		})
 	}
 }

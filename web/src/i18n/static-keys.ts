@@ -968,4 +968,11 @@ export const STATIC_I18N_KEYS = [
   'Default sub-user group must be included in allowed groups',
   // FORK-MOUNT: agent portal branding
   'OpenAI-compatible API endpoint',
+  // FORK-MOUNT: agent online top-up backend messages and ledger labels
+  'Recall amount exceeds net quota transferred by agent',
+  'Online top-up is not available for inactive agent accounts.',
+  'Online top-up is not allowed on this domain.',
+  'Online top-up is not enabled for this account. Please contact your agent.',
+  'Customer Online Top-Up',
+  'Agent Online Self-Funding',
 ] as const
