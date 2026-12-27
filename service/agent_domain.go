@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -14,6 +15,12 @@ import (
 	"github.com/QuantumNous/new-api/setting/agent_setting"
 	"github.com/gin-gonic/gin"
 )
+
+func init() {
+	model.OnAgentsChanged = func() {
+		_ = InvalidateAgentDomainCache(context.Background())
+	}
+}
 
 type AgentDomainKind int
 
@@ -27,26 +34,44 @@ const (
 const agentDomainContextKey = "agent_domain_ctx"
 
 type AgentDomainSnapshot struct {
-	AgentID                 int64                   `json:"agent_id"`
-	AgentUserID             int                     `json:"agent_user_id"`
-	Code                    string                  `json:"code"`
-	Name                    string                  `json:"name"`
-	Status                  int                     `json:"status"`
-	Prefix                  string                  `json:"prefix"`
-	BrandName               string                  `json:"brand_name"`
-	LogoURL                 string                  `json:"logo_url"`
-	FooterHTML              string                  `json:"footer_html"`
-	ContactInfo             string                  `json:"contact_info"`
-	PortalConfig            model.AgentPortalConfig `json:"portal_config"`
-	DefaultWholesaleRatio   string                  `json:"default_wholesale_ratio"`
-	AllowedModels           []string                `json:"allowed_models"`
-	AllowedGroups           []string                `json:"allowed_groups"`
-	DefaultSubUserGroup     string                  `json:"default_sub_user_group"`
-	DefaultTemplateID       int64                   `json:"default_template_id"`
-	AllowSelfRegister       bool                    `json:"allow_self_register"`
-	AllowSubOnlineTopUp     bool                    `json:"allow_sub_online_topup"`
-	EnforceAPIHostIsolation bool                    `json:"enforce_api_host_isolation"`
-	RegisterWelcomeQuota    int64                   `json:"register_welcome_quota"`
+	AgentID                          int64                   `json:"agent_id"`
+	AgentUserID                      int                     `json:"agent_user_id"`
+	Code                             string                  `json:"code"`
+	Name                             string                  `json:"name"`
+	Status                           int                     `json:"status"`
+	Level                            int                     `json:"level"`
+	ParentAgentID                    int64                   `json:"parent_agent_id"`
+	RootAgentID                      int64                   `json:"root_agent_id"`
+	ParentPrefix                     string                  `json:"parent_prefix"`
+	EffectiveStatus                  int                     `json:"effective_status"`
+	Prefix                           string                  `json:"prefix"`
+	BrandName                        string                  `json:"brand_name"`
+	LogoURL                          string                  `json:"logo_url"`
+	FooterHTML                       string                  `json:"footer_html"`
+	ContactInfo                      string                  `json:"contact_info"`
+	PortalConfig                     model.AgentPortalConfig `json:"portal_config"`
+	DefaultWholesaleRatio            string                  `json:"default_wholesale_ratio"`
+	AllowedModels                    []string                `json:"allowed_models"`
+	AllowedGroups                    []string                `json:"allowed_groups"`
+	EffectiveAllowedModels           []string                `json:"effective_allowed_models"`
+	EffectiveAllowedModelsRestricted bool                    `json:"effective_allowed_models_restricted"`
+	EffectiveAllowedGroups           []string                `json:"effective_allowed_groups"`
+	EffectiveAllowedGroupsRestricted bool                    `json:"effective_allowed_groups_restricted"`
+	DefaultSubUserGroup              string                  `json:"default_sub_user_group"`
+	DefaultTemplateID                int64                   `json:"default_template_id"`
+	AllowSelfRegister                bool                    `json:"allow_self_register"`
+	AllowSubOnlineTopUp              bool                    `json:"allow_sub_online_topup"`
+	EffectiveAllowSubOnlineTopUp     bool                    `json:"effective_allow_sub_online_topup"`
+	EffectiveAllowSelfOnlineTopUp    bool                    `json:"effective_allow_self_online_topup"`
+	EnforceAPIHostIsolation          bool                    `json:"enforce_api_host_isolation"`
+	EffectiveEnforceAPIHostIsolation bool                    `json:"effective_enforce_api_host_isolation"`
+	RegisterWelcomeQuota             int64                   `json:"register_welcome_quota"`
+}
+
+// ResolveEffectiveAgentStatus computes the strictest status across an ancestor
+// chain: Disabled(3) > Suspended(2) > Active(1).
+func ResolveEffectiveAgentStatus(chain []*model.Agent) int {
+	return model.ResolveEffectiveAgentStatus(chain)
 }
 
 type AgentDomainContext struct {
@@ -163,12 +188,12 @@ func ResolveAgentHost(rawHost string) *AgentDomainContext {
 	}
 
 	snap, found := lookupAgentDomainSnapshot(prefix)
-	if !found || snap == nil || snap.Status != model.AgentStatusActive {
+	if !found || snap == nil || snap.EffectiveStatus != model.AgentStatusActive {
 		status := 0
 		var agentID int64
 		var agentUserID int
 		if snap != nil {
-			status = snap.Status
+			status = snap.EffectiveStatus
 			agentID = snap.AgentID
 			agentUserID = snap.AgentUserID
 		}
@@ -189,7 +214,7 @@ func ResolveAgentHost(rawHost string) *AgentDomainContext {
 		Prefix:      prefix,
 		AgentID:     snap.AgentID,
 		AgentUserID: snap.AgentUserID,
-		Status:      snap.Status,
+		Status:      snap.EffectiveStatus,
 		Snapshot:    snap,
 	}
 }
@@ -219,9 +244,13 @@ func lookupAgentDomainSnapshot(prefix string) (*AgentDomainSnapshot, bool) {
 		return nil, false
 	}
 
-	snap := agentToDomainSnapshot(agent)
+	chain, err := model.GetAgentAncestorChain(model.DB, agent.ID)
+	if err != nil || len(chain) == 0 {
+		chain = []*model.Agent{agent}
+	}
+	snap := agentToDomainSnapshot(agent, chain)
 	ttl := agentDomainPositiveTTL
-	if agent.Status != model.AgentStatusActive {
+	if snap.EffectiveStatus != model.AgentStatusActive {
 		ttl = agentDomainNegativeTTL
 	}
 	agentDomainCacheMu.Lock()
@@ -234,35 +263,68 @@ func lookupAgentDomainSnapshot(prefix string) (*AgentDomainSnapshot, bool) {
 	return snap, true
 }
 
-func agentToDomainSnapshot(agent *model.Agent) *AgentDomainSnapshot {
+func agentToDomainSnapshot(agent *model.Agent, chain []*model.Agent) *AgentDomainSnapshot {
 	if agent == nil {
 		return nil
 	}
-	allowedModels := make([]string, len(agent.AllowedModels))
-	copy(allowedModels, agent.AllowedModels)
-	allowedGroups := make([]string, len(agent.AllowedGroups))
-	copy(allowedGroups, agent.AllowedGroups)
+	if len(chain) == 0 {
+		chain = []*model.Agent{agent}
+	}
+	effectiveStatus := ResolveEffectiveAgentStatus(chain)
+	effModels, effModelsRestricted, effGroups, effGroupsRestricted := model.ResolveEffectiveAgentWhitelist(chain)
+
+	parentPrefix := ""
+	effAllowSubOnlineTopUp := true
+	effEnforceAPIHostIsolation := false
+	for _, a := range chain {
+		if a == nil {
+			continue
+		}
+		if agent.ParentAgentID > 0 && a.ID == agent.ParentAgentID {
+			parentPrefix = a.SubdomainPrefix
+		}
+		if !a.AllowsSubOnlineTopUp() {
+			effAllowSubOnlineTopUp = false
+		}
+		if a.EnforceAPIHostIsolation != 0 {
+			effEnforceAPIHostIsolation = true
+		}
+	}
+	effAllowSelfOnlineTopUp := agent.AllowsSelfOnlineTopUp() && effectiveStatus == model.AgentStatusActive
+
 	return &AgentDomainSnapshot{
-		AgentID:                 agent.ID,
-		AgentUserID:             agent.UserID,
-		Code:                    agent.Code,
-		Name:                    agent.Name,
-		Status:                  agent.Status,
-		Prefix:                  agent.SubdomainPrefix,
-		BrandName:               agent.BrandName,
-		LogoURL:                 agent.LogoURL,
-		FooterHTML:              agent.FooterHTML,
-		ContactInfo:             agent.ContactInfo,
-		PortalConfig:            model.AgentPortalConfig(agent.PortalConfig).WithDefaults(),
-		DefaultWholesaleRatio:   string(agent.DefaultWholesaleRatio),
-		AllowedModels:           allowedModels,
-		AllowedGroups:           allowedGroups,
-		DefaultSubUserGroup:     agent.DefaultSubUserGroup,
-		DefaultTemplateID:       agent.DefaultTemplateID,
-		AllowSelfRegister:       agent.AllowSelfRegister != 0,
-		AllowSubOnlineTopUp:     agent.AllowsSubOnlineTopUp(),
-		EnforceAPIHostIsolation: agent.EnforceAPIHostIsolation != 0,
-		RegisterWelcomeQuota:    agent.RegisterWelcomeQuota,
+		AgentID:                          agent.ID,
+		AgentUserID:                      agent.UserID,
+		Code:                             agent.Code,
+		Name:                             agent.Name,
+		Status:                           agent.Status,
+		Level:                            agent.EffectiveLevel(),
+		ParentAgentID:                    agent.ParentAgentID,
+		RootAgentID:                      agent.EffectiveRootAgentID(),
+		ParentPrefix:                     parentPrefix,
+		EffectiveStatus:                  effectiveStatus,
+		Prefix:                           agent.SubdomainPrefix,
+		BrandName:                        agent.BrandName,
+		LogoURL:                          agent.LogoURL,
+		FooterHTML:                       agent.FooterHTML,
+		ContactInfo:                      agent.ContactInfo,
+		PortalConfig:                     model.AgentPortalConfig(agent.PortalConfig).WithDefaults(),
+		DefaultWholesaleRatio:            string(agent.DefaultWholesaleRatio),
+		AllowedModels:                    slices.Clone(effModels),
+		AllowedGroups:                    slices.Clone(effGroups),
+		EffectiveAllowedModels:           slices.Clone(effModels),
+		EffectiveAllowedModelsRestricted: effModelsRestricted,
+		EffectiveAllowedGroups:           slices.Clone(effGroups),
+		EffectiveAllowedGroupsRestricted: effGroupsRestricted,
+		DefaultSubUserGroup:              agent.DefaultSubUserGroup,
+		DefaultTemplateID:                agent.DefaultTemplateID,
+		AllowSelfRegister:                agent.AllowSelfRegister != 0,
+		AllowSubOnlineTopUp:              effAllowSubOnlineTopUp,
+		EffectiveAllowSubOnlineTopUp:     effAllowSubOnlineTopUp,
+		EffectiveAllowSelfOnlineTopUp:    effAllowSelfOnlineTopUp,
+		EnforceAPIHostIsolation:          effEnforceAPIHostIsolation,
+		EffectiveEnforceAPIHostIsolation: effEnforceAPIHostIsolation,
+		RegisterWelcomeQuota:             agent.RegisterWelcomeQuota,
 	}
 }
 

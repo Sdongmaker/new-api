@@ -7,35 +7,83 @@ import (
 	"github.com/QuantumNous/new-api/model"
 )
 
-// AgentReconcileReport captures the exact identity equation from strong-consistent
-// main DB tables:
+// AgentReconcileReport captures the exact local conservation identity for any
+// agent A in {L1, L2, L3} from strong-consistent main DB tables:
 //
-//	LHS (PlatformNetFunded + AgentOnlineFunded + SubUsersOnlineTopUp) ==
-//	    RHS1 (AgentWallet) + RHS2 (SubUsersWallet) +
-//	    RHS3 (AgentSelfConsumed) + RHS4 (SubUsersWholesaleConsumed) +
-//	    RHS5 (PendingProfit)
+//	LHS-1 (PlatformNetFunded or ParentNetFunded + InitBalance) +
+//	LHS-2 (AgentOnlineFunded) +
+//	LHS-3 (SubUsersOnlineTopUp) +
+//	LHS-4 (OverrideSettledProfit)
+//	  ===
+//	RHS-1 (AgentWalletQuota) +
+//	RHS-2 (SubUsersWalletQuota) +
+//	RHS-3 (NetTransferredToSubAgents) +
+//	RHS-4 (AgentSelfNetConsumed) +
+//	RHS-5 (SubUsersWholesaleConsumed, is_leaf_hop = 1) +
+//	RHS-6 (PendingProfitQuota, is_leaf_hop = 1)
 type AgentReconcileReport struct {
 	AgentID                   int64 `json:"agent_id"`
 	AgentUserID               int   `json:"agent_user_id"`
-	PlatformNetFunded         int64 `json:"platform_net_funded"`          // LHS-1
-	AgentOnlineFunded         int64 `json:"agent_online_funded"`          // LHS-2
-	SubUsersOnlineTopUp       int64 `json:"sub_users_online_topup"`       // LHS-3
-	LHSTotal                  int64 `json:"lhs_total"`                    // LHS = LHS-1 + LHS-2 + LHS-3
-	AgentWalletQuota          int64 `json:"agent_wallet_quota"`           // RHS-1
-	SubUsersWalletQuota       int64 `json:"sub_users_wallet_quota"`       // RHS-2
-	AgentSelfNetConsumed      int64 `json:"agent_self_net_consumed"`      // RHS-3
-	SubUsersWholesaleConsumed int64 `json:"sub_users_wholesale_consumed"` // RHS-4
-	PendingProfitQuota        int64 `json:"pending_profit_quota"`         // RHS-5
+	Level                     int   `json:"level"`
+	PlatformNetFunded         int64 `json:"platform_net_funded"`           // LHS-1 (L1 platform net funded + init balance)
+	ParentNetFunded           int64 `json:"parent_net_funded"`             // LHS-1 (L2/L3 parent net funded)
+	AgentOnlineFunded         int64 `json:"agent_online_funded"`           // LHS-2
+	SubUsersOnlineTopUp       int64 `json:"sub_users_online_topup"`        // LHS-3
+	OverrideSettledProfit     int64 `json:"override_settled_profit"`       // LHS-4 (is_leaf_hop = 0, settled)
+	LHSTotal                  int64 `json:"lhs_total"`                     // LHS = LHS-1 + LHS-2 + LHS-3 + LHS-4
+	AgentWalletQuota          int64 `json:"agent_wallet_quota"`            // RHS-1
+	SubUsersWalletQuota       int64 `json:"sub_users_wallet_quota"`        // RHS-2
+	NetTransferredToSubAgents int64 `json:"net_transferred_to_sub_agents"` // RHS-3 (transfer_to_sub_agent - recall_from_sub_agent)
+	AgentSelfNetConsumed      int64 `json:"agent_self_net_consumed"`       // RHS-4
+	SubUsersWholesaleConsumed int64 `json:"sub_users_wholesale_consumed"`  // RHS-5 (is_leaf_hop = 1, pending+settled)
+	PendingProfitQuota        int64 `json:"pending_profit_quota"`          // RHS-6 (is_leaf_hop = 1, pending)
 	RHSTotal                  int64 `json:"rhs_total"`
 	Diff                      int64 `json:"diff"`
 	Balanced                  bool  `json:"balanced"`
 
-	// Informational breakdown metrics
-	SettledProfitQuota     int64 `json:"settled_profit_quota"`
+	// Informational breakdown metrics (outside LHS/RHS conservation terms)
+	PendingOverrideProfit  int64 `json:"pending_override_profit"` // is_leaf_hop = 0, pending
+	SettledProfitQuota     int64 `json:"settled_profit_quota"`    // total settled profit (direct + override)
 	ReversedProfitQuota    int64 `json:"reversed_profit_quota"`
 	SubUsersRetailConsumed int64 `json:"sub_users_retail_consumed"`
 	BatchUpdateWarning     bool  `json:"batch_update_warning"`
 	ComputedAt             int64 `json:"computed_at"`
+}
+
+// AgentTreeReconcileReport captures the whole-tree conservation identity for an
+// L1 root agent tree T = {A | A.RootAgentID == rootAgentID}:
+//
+//	Tree LHS-1 (PlatformNetFunded + SUM(InitBalance)) +
+//	Tree LHS-2 (SUM(AgentOnlineFunded)) +
+//	Tree LHS-3 (SUM(SubUsersOnlineTopUp))
+//	  ===
+//	Tree RHS-1 (SUM(AgentsWallet)) +
+//	Tree RHS-2 (SUM(SubUsersWallet)) +
+//	Tree RHS-3 (L1 SelfNetConsumed) +
+//	Tree RHS-4 (L1 All Downstream WholesaleConsumed) +
+//	Tree RHS-5 (SUM(All Tree PendingProfit))
+type AgentTreeReconcileReport struct {
+	RootAgentID                     int64 `json:"root_agent_id"`
+	RootAgentUserID                 int   `json:"root_agent_user_id"`
+	AgentCount                      int   `json:"agent_count"`
+	TreePlatformNetFunded           int64 `json:"tree_platform_net_funded"`           // Tree LHS-1
+	TreeAgentOnlineFunded           int64 `json:"tree_agent_online_funded"`           // Tree LHS-2
+	TreeSubUsersOnlineTopUp         int64 `json:"tree_sub_users_online_topup"`        // Tree LHS-3
+	LHSTotal                        int64 `json:"lhs_total"`                          // Tree LHS
+	TreeAgentsWalletQuota           int64 `json:"tree_agents_wallet_quota"`           // Tree RHS-1
+	TreeSubUsersWalletQuota         int64 `json:"tree_sub_users_wallet_quota"`        // Tree RHS-2
+	RootAgentSelfNetConsumed        int64 `json:"root_agent_self_net_consumed"`       // Tree RHS-3
+	TreeDownstreamWholesaleConsumed int64 `json:"tree_downstream_wholesale_consumed"` // Tree RHS-4
+	TreePendingProfitQuota          int64 `json:"tree_pending_profit_quota"`          // Tree RHS-5
+	RHSTotal                        int64 `json:"rhs_total"`
+	Diff                            int64 `json:"diff"`
+	Balanced                        bool  `json:"balanced"`
+
+	// Informational breakdown metrics
+	TreeSettledProfitQuota  int64 `json:"tree_settled_profit_quota"`
+	TreeReversedProfitQuota int64 `json:"tree_reversed_profit_quota"`
+	BatchUpdateWarning      bool  `json:"batch_update_warning"`
+	ComputedAt              int64 `json:"computed_at"`
 }
 
 func ReconcileAgent(agentID int64) (*AgentReconcileReport, error) {
@@ -50,40 +98,45 @@ func ReconcileAgent(agentID int64) (*AgentReconcileReport, error) {
 		return nil, err
 	}
 
-	var fundedSum int64
+	var ledgerSums []struct {
+		Type   string
+		Amount int64
+	}
 	if err := model.DB.Model(&model.AgentLedger{}).
-		Where("agent_id = ? AND type IN ?", agentID, []string{model.AgentLedgerTypeInitBalance, model.AgentLedgerTypePlatformFund}).
-		Select("COALESCE(SUM(amount), 0)").
-		Scan(&fundedSum).Error; err != nil {
+		Where("agent_id = ?", agentID).
+		Select("type, COALESCE(SUM(amount), 0) AS amount").
+		Group("type").
+		Scan(&ledgerSums).Error; err != nil {
+		return nil, err
+	}
+	byType := make(map[string]int64, len(ledgerSums))
+	for _, row := range ledgerSums {
+		byType[row.Type] = row.Amount
+	}
+
+	platformNetFunded := byType[model.AgentLedgerTypeInitBalance] + byType[model.AgentLedgerTypePlatformFund] - byType[model.AgentLedgerTypePlatformDeduct]
+	parentNetFunded := byType[model.AgentLedgerTypeParentFund] - byType[model.AgentLedgerTypeParentRecall]
+	agentOnlineFunded := byType[model.AgentLedgerTypeAgentOnlineFund]
+	subUsersOnlineTopUp := byType[model.AgentLedgerTypeSubOnlineTopUp]
+	netTransferredToSubAgents := byType[model.AgentLedgerTypeTransferToSubAgent] - byType[model.AgentLedgerTypeRecallFromSubAgent]
+
+	var overrideSettledProfit int64
+	if err := model.DB.Model(&model.AgentProfitRecord{}).
+		Where("agent_id = ? AND is_leaf_hop = 0 AND status = ?", agentID, model.AgentProfitStatusSettled).
+		Select("COALESCE(SUM(profit_quota), 0)").
+		Scan(&overrideSettledProfit).Error; err != nil {
 		return nil, err
 	}
 
-	var deductedSum int64
-	if err := model.DB.Model(&model.AgentLedger{}).
-		Where("agent_id = ? AND type = ?", agentID, model.AgentLedgerTypePlatformDeduct).
-		Select("COALESCE(SUM(amount), 0)").
-		Scan(&deductedSum).Error; err != nil {
-		return nil, err
-	}
-	platformNetFunded := fundedSum - deductedSum
-
-	var agentOnlineFunded int64
-	if err := model.DB.Model(&model.AgentLedger{}).
-		Where("agent_id = ? AND type = ?", agentID, model.AgentLedgerTypeAgentOnlineFund).
-		Select("COALESCE(SUM(amount), 0)").
-		Scan(&agentOnlineFunded).Error; err != nil {
+	var pendingOverrideProfit int64
+	if err := model.DB.Model(&model.AgentProfitRecord{}).
+		Where("agent_id = ? AND is_leaf_hop = 0 AND status = ?", agentID, model.AgentProfitStatusPending).
+		Select("COALESCE(SUM(profit_quota), 0)").
+		Scan(&pendingOverrideProfit).Error; err != nil {
 		return nil, err
 	}
 
-	var subUsersOnlineTopUp int64
-	if err := model.DB.Model(&model.AgentLedger{}).
-		Where("agent_id = ? AND type = ?", agentID, model.AgentLedgerTypeSubOnlineTopUp).
-		Select("COALESCE(SUM(amount), 0)").
-		Scan(&subUsersOnlineTopUp).Error; err != nil {
-		return nil, err
-	}
-
-	lhsTotal := platformNetFunded + agentOnlineFunded + subUsersOnlineTopUp
+	lhsTotal := platformNetFunded + parentNetFunded + agentOnlineFunded + subUsersOnlineTopUp + overrideSettledProfit
 
 	rhs1 := int64(agentUser.Quota)
 
@@ -96,27 +149,28 @@ func ReconcileAgent(agentID int64) (*AgentReconcileReport, error) {
 		return nil, err
 	}
 
-	rhs3 := int64(agentUser.UsedQuota) - agent.InitialUsedQuota
+	rhs3 := netTransferredToSubAgents
+	rhs4 := int64(agentUser.UsedQuota) - agent.InitialUsedQuota
 
 	type profitAgg struct {
 		RetailSum    int64
 		WholesaleSum int64
 		ProfitSum    int64
 	}
-	var activeAgg profitAgg
+	var leafActiveAgg profitAgg
 	if err := model.DB.Model(&model.AgentProfitRecord{}).
-		Where("agent_id = ? AND status IN ?", agentID, []string{model.AgentProfitStatusPending, model.AgentProfitStatusSettled}).
+		Where("agent_id = ? AND is_leaf_hop = 1 AND status IN ?", agentID, []string{model.AgentProfitStatusPending, model.AgentProfitStatusSettled}).
 		Select("COALESCE(SUM(retail_quota), 0) AS retail_sum, COALESCE(SUM(wholesale_quota), 0) AS wholesale_sum, COALESCE(SUM(profit_quota), 0) AS profit_sum").
-		Scan(&activeAgg).Error; err != nil {
+		Scan(&leafActiveAgg).Error; err != nil {
 		return nil, err
 	}
-	rhs4 := activeAgg.WholesaleSum
+	rhs5 := leafActiveAgg.WholesaleSum
 
-	var rhs5 int64
+	var rhs6 int64
 	if err := model.DB.Model(&model.AgentProfitRecord{}).
-		Where("agent_id = ? AND status = ?", agentID, model.AgentProfitStatusPending).
+		Where("agent_id = ? AND is_leaf_hop = 1 AND status = ?", agentID, model.AgentProfitStatusPending).
 		Select("COALESCE(SUM(profit_quota), 0)").
-		Scan(&rhs5).Error; err != nil {
+		Scan(&rhs6).Error; err != nil {
 		return nil, err
 	}
 
@@ -136,29 +190,168 @@ func ReconcileAgent(agentID int64) (*AgentReconcileReport, error) {
 		return nil, err
 	}
 
-	rhsTotal := rhs1 + rhs2 + rhs3 + rhs4 + rhs5
+	rhsTotal := rhs1 + rhs2 + rhs3 + rhs4 + rhs5 + rhs6
 	diff := lhsTotal - rhsTotal
 
 	return &AgentReconcileReport{
 		AgentID:                   agent.ID,
 		AgentUserID:               agent.UserID,
+		Level:                     agent.EffectiveLevel(),
 		PlatformNetFunded:         platformNetFunded,
+		ParentNetFunded:           parentNetFunded,
 		AgentOnlineFunded:         agentOnlineFunded,
 		SubUsersOnlineTopUp:       subUsersOnlineTopUp,
+		OverrideSettledProfit:     overrideSettledProfit,
 		LHSTotal:                  lhsTotal,
 		AgentWalletQuota:          rhs1,
 		SubUsersWalletQuota:       rhs2,
-		AgentSelfNetConsumed:      rhs3,
-		SubUsersWholesaleConsumed: rhs4,
-		PendingProfitQuota:        rhs5,
+		NetTransferredToSubAgents: rhs3,
+		AgentSelfNetConsumed:      rhs4,
+		SubUsersWholesaleConsumed: rhs5,
+		PendingProfitQuota:        rhs6,
 		RHSTotal:                  rhsTotal,
 		Diff:                      diff,
 		Balanced:                  diff == 0,
+		PendingOverrideProfit:     pendingOverrideProfit,
 		SettledProfitQuota:        settledProfit,
 		ReversedProfitQuota:       reversedProfit,
-		SubUsersRetailConsumed:    activeAgg.RetailSum,
+		SubUsersRetailConsumed:    leafActiveAgg.RetailSum,
 		BatchUpdateWarning:        common.BatchUpdateEnabled,
 		ComputedAt:                common.GetTimestamp(),
+	}, nil
+}
+
+// ReconcileAgentTree computes the whole-tree conservation equation across all
+// agents in rootAgentID's L1 tree (WHERE root_agent_id = rootAgentID).
+func ReconcileAgentTree(rootAgentID int64) (*AgentTreeReconcileReport, error) {
+	rootAgent, err := model.GetAgentByID(rootAgentID)
+	if err != nil {
+		return nil, err
+	}
+	if rootAgent.EffectiveLevel() != 1 || rootAgent.ParentAgentID != 0 {
+		return nil, &model.AgentValidationError{Message: "Tree reconciliation requires a level-1 root agent"}
+	}
+
+	treeAgents, err := model.ListAgentTree(model.DB, rootAgent.ID)
+	if err != nil {
+		return nil, err
+	}
+	if len(treeAgents) == 0 {
+		treeAgents = []*model.Agent{rootAgent}
+	}
+
+	treeAgentIDs := make([]int64, 0, len(treeAgents))
+	treeUserIDs := make([]int, 0, len(treeAgents))
+	for _, a := range treeAgents {
+		if a == nil {
+			continue
+		}
+		treeAgentIDs = append(treeAgentIDs, a.ID)
+		treeUserIDs = append(treeUserIDs, a.UserID)
+	}
+
+	var rootUser model.User
+	if err := model.DB.Unscoped().Where("id = ?", rootAgent.UserID).First(&rootUser).Error; err != nil {
+		return nil, err
+	}
+
+	var ledgerSums []struct {
+		Type   string
+		Amount int64
+	}
+	if err := model.DB.Model(&model.AgentLedger{}).
+		Where("agent_id IN ?", treeAgentIDs).
+		Select("type, COALESCE(SUM(amount), 0) AS amount").
+		Group("type").
+		Scan(&ledgerSums).Error; err != nil {
+		return nil, err
+	}
+	byType := make(map[string]int64, len(ledgerSums))
+	for _, row := range ledgerSums {
+		byType[row.Type] = row.Amount
+	}
+
+	treeLHS1 := byType[model.AgentLedgerTypeInitBalance] + byType[model.AgentLedgerTypePlatformFund] - byType[model.AgentLedgerTypePlatformDeduct]
+	treeLHS2 := byType[model.AgentLedgerTypeAgentOnlineFund]
+	treeLHS3 := byType[model.AgentLedgerTypeSubOnlineTopUp]
+	lhsTotal := treeLHS1 + treeLHS2 + treeLHS3
+
+	var treeRHS1 int64
+	if err := model.DB.Unscoped().Model(&model.User{}).
+		Where("id IN ?", treeUserIDs).
+		Select("COALESCE(SUM(quota), 0)").
+		Scan(&treeRHS1).Error; err != nil {
+		return nil, err
+	}
+
+	var treeRHS2 int64
+	if err := model.DB.Table("users").
+		Joins("JOIN agent_sub_users ON agent_sub_users.user_id = users.id").
+		Where("agent_sub_users.agent_id IN ?", treeAgentIDs).
+		Select("COALESCE(SUM(users.quota), 0)").
+		Scan(&treeRHS2).Error; err != nil {
+		return nil, err
+	}
+
+	treeRHS3 := int64(rootUser.UsedQuota) - rootAgent.InitialUsedQuota
+
+	// Every downstream consumption inside the tree (L1 sub-user, L2 self, L2 sub-user,
+	// L3 self, L3 sub-user) has exactly one hop record on rootAgent.ID whose
+	// wholesale_quota equals platform wholesale cost Q_1.
+	var treeRHS4 int64
+	if err := model.DB.Model(&model.AgentProfitRecord{}).
+		Where("agent_id = ? AND status IN ?", rootAgent.ID, []string{model.AgentProfitStatusPending, model.AgentProfitStatusSettled}).
+		Select("COALESCE(SUM(wholesale_quota), 0)").
+		Scan(&treeRHS4).Error; err != nil {
+		return nil, err
+	}
+
+	var profitByStatus []struct {
+		Status    string
+		ProfitSum int64
+	}
+	if err := model.DB.Model(&model.AgentProfitRecord{}).
+		Where("agent_id IN ?", treeAgentIDs).
+		Select("status, COALESCE(SUM(profit_quota), 0) AS profit_sum").
+		Group("status").
+		Scan(&profitByStatus).Error; err != nil {
+		return nil, err
+	}
+	var treeRHS5, treeSettled, treeReversed int64
+	for _, row := range profitByStatus {
+		switch row.Status {
+		case model.AgentProfitStatusPending:
+			treeRHS5 = row.ProfitSum
+		case model.AgentProfitStatusSettled:
+			treeSettled = row.ProfitSum
+		case model.AgentProfitStatusReversed:
+			treeReversed = row.ProfitSum
+		}
+	}
+
+	rhsTotal := treeRHS1 + treeRHS2 + treeRHS3 + treeRHS4 + treeRHS5
+	diff := lhsTotal - rhsTotal
+
+	return &AgentTreeReconcileReport{
+		RootAgentID:                     rootAgent.ID,
+		RootAgentUserID:                 rootAgent.UserID,
+		AgentCount:                      len(treeAgents),
+		TreePlatformNetFunded:           treeLHS1,
+		TreeAgentOnlineFunded:           treeLHS2,
+		TreeSubUsersOnlineTopUp:         treeLHS3,
+		LHSTotal:                        lhsTotal,
+		TreeAgentsWalletQuota:           treeRHS1,
+		TreeSubUsersWalletQuota:         treeRHS2,
+		RootAgentSelfNetConsumed:        treeRHS3,
+		TreeDownstreamWholesaleConsumed: treeRHS4,
+		TreePendingProfitQuota:          treeRHS5,
+		RHSTotal:                        rhsTotal,
+		Diff:                            diff,
+		Balanced:                        diff == 0,
+		TreeSettledProfitQuota:          treeSettled,
+		TreeReversedProfitQuota:         treeReversed,
+		BatchUpdateWarning:              common.BatchUpdateEnabled,
+		ComputedAt:                      common.GetTimestamp(),
 	}, nil
 }
 
@@ -214,7 +407,7 @@ func GetAgentOverview(agentID int64) (*AgentOverviewStats, error) {
 		TodayProfitQuota:    todayAgg.ProfitSum,
 		MonthRetailQuota:    monthAgg.RetailSum,
 		MonthProfitQuota:    monthAgg.ProfitSum,
-		PendingProfitQuota:  reconcile.PendingProfitQuota,
+		PendingProfitQuota:  reconcile.PendingProfitQuota + reconcile.PendingOverrideProfit,
 		SettledProfitQuota:  reconcile.SettledProfitQuota,
 		Reconcile:           reconcile,
 	}, nil
