@@ -55,7 +55,14 @@ export function CommandMenu() {
   )
 
   return (
-    <CommandDialog modal open={open} onOpenChange={setOpen}>
+    <CommandDialog
+      modal
+      open={open}
+      onOpenChange={setOpen}
+      // FORK-MOUNT: agent
+      title={t('Command Palette')}
+      description={t('Search for a command to run...')}
+    >
       <Command>
         <CommandInput placeholder={t('Type a command or search...')} />
         <CommandList>
@@ -70,7 +77,13 @@ export function CommandMenu() {
                         key={`${navItem.title}-${navItem.url}`}
                         value={navItem.title}
                         onSelect={() => {
-                          runCommand(() => navigate({ to: navItem.url }))
+                          runCommand(() =>
+                            navigate({
+                              to: navItem.url,
+                              // FORK-MOUNT: agent
+                              ...(navItem.hash ? { hash: navItem.hash } : {}),
+                            })
+                          )
                         }}
                       >
                         <div className='flex size-4 items-center justify-center'>
@@ -99,7 +112,8 @@ export function CommandMenu() {
               </CommandGroup>
             ))}
             <CommandSeparator />
-            <CommandGroup heading='Theme'>
+            {/* FORK-MOUNT: agent */}
+            <CommandGroup heading={t('Theme')}>
               <CommandItem onSelect={() => runCommand(() => setTheme('light'))}>
                 <Sun /> <span>{t('Light')}</span>
               </CommandItem>

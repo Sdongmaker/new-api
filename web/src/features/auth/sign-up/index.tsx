@@ -19,7 +19,11 @@ For commercial licensing, please contact support@quantumnous.com
 import { Link } from '@tanstack/react-router'
 import { useTranslation } from 'react-i18next'
 
-import { AgentAuthBrandingBanner } from '@/features/agent/components/agent-auth-branding-banner' // FORK-MOUNT: agent
+import {
+  AgentAuthBrandingBanner,
+  AgentSubdomainBookmarkTip,
+} from '@/features/agent/components/agent-auth-branding-banner' // FORK-MOUNT: agent
+import { AgentSignUpClosedCard } from '@/features/agent/components/agent-sign-up-closed-card' // FORK-MOUNT: agent
 import { useStatus } from '@/hooks/use-status'
 
 import { AuthLayout } from '../auth-layout'
@@ -29,6 +33,14 @@ import { SignUpForm } from './components/sign-up-form'
 export function SignUp() {
   const { t } = useTranslation()
   const { status } = useStatus()
+  // FORK-MOUNT: agent
+  const agentSite = status?.agent_site ?? status?.data?.agent_site
+  const agentSelfRegisterClosed = Boolean(
+    agentSite &&
+      (status?.register_enabled === false ||
+        status?.data?.register_enabled === false ||
+        !agentSite.allow_self_register)
+  )
 
   return (
     <AuthLayout>
@@ -51,7 +63,15 @@ export function SignUp() {
           </p>
         </div>
 
-        <SignUpForm />
+        {/* FORK-MOUNT: agent */}
+        {agentSelfRegisterClosed && agentSite ? (
+          <AgentSignUpClosedCard agentSite={agentSite} />
+        ) : (
+          <SignUpForm />
+        )}
+
+        {/* FORK-MOUNT: agent */}
+        <AgentSubdomainBookmarkTip />
 
         <TermsFooter
           variant='sign-up'

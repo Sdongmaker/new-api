@@ -48,6 +48,77 @@ export function generateIdempotencyKey(prefix = 'ag'): string {
   return `${cleanPrefix}-${Date.now().toString(36)}-${randomPart}`
 }
 
+export function normalizeSubdomainPrefixInput(
+  raw: string,
+  rootDomain?: string
+): { value: string; stripped: boolean } {
+  let value = raw.trim().toLowerCase()
+  let stripped = false
+
+  if (value.startsWith('https://') || value.startsWith('http://')) {
+    stripped = true
+    value = value.replace(/^https?:\/\//, '')
+    const slashIdx = value.indexOf('/')
+    if (slashIdx !== -1) {
+      value = value.slice(0, slashIdx)
+    }
+    const colonIdx = value.indexOf(':')
+    if (colonIdx !== -1) {
+      value = value.slice(0, colonIdx)
+    }
+  } else if (value.includes('/')) {
+    const cleanRoot = rootDomain?.trim().toLowerCase().replace(/^\.+/, '')
+    if (cleanRoot && value.includes(`.${cleanRoot}`)) {
+      stripped = true
+      value = value.slice(0, value.indexOf('/'))
+    }
+  }
+
+  const cleanRoot = rootDomain?.trim().toLowerCase().replace(/^\.+/, '')
+  if (cleanRoot) {
+    const suffix = `.${cleanRoot}`
+    if (value.endsWith(suffix)) {
+      stripped = true
+      value = value.slice(0, -suffix.length)
+    }
+  }
+
+  return { value, stripped }
+}
+
+export function resolveWalletPayableCurrencySymbol(args: {
+  paymentMethodType?: string
+  enableOnlineTopup?: boolean
+  enableStripeTopup?: boolean
+  quotaDisplayType?: string
+  customCurrencySymbol?: string
+}): string {
+  const methodType = args.paymentMethodType?.trim().toLowerCase()
+  if (methodType === 'stripe') {
+    return '$'
+  }
+  if (
+    methodType &&
+    methodType !== 'waffo' &&
+    methodType !== 'waffo_pancake'
+  ) {
+    return '¥'
+  }
+  if (args.enableOnlineTopup) {
+    return '¥'
+  }
+  if (args.enableStripeTopup) {
+    return '$'
+  }
+  if (args.quotaDisplayType === 'CNY') {
+    return '¥'
+  }
+  if (args.quotaDisplayType === 'CUSTOM' && args.customCurrencySymbol?.trim()) {
+    return args.customCurrencySymbol.trim()
+  }
+  return '$'
+}
+
 export function validateSubdomainPrefix(
   raw: string,
   reservedPrefixes: readonly string[] = []

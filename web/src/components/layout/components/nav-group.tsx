@@ -130,6 +130,7 @@ function SidebarMenuLink({ item, href }: { item: NavLink; href: string }) {
         render={
           <Link
             to={item.url}
+            hash={item.hash} // FORK-MOUNT: agent
             preload={isMobile ? false : undefined}
             onClick={() => setOpenMobile(false)}
           />

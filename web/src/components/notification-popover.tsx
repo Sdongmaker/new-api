@@ -199,7 +199,11 @@ function NoticeContent({
       <EmptyState
         icon={<Bell />}
         title={t('Loading...')}
-        description={t('Latest platform updates and notices')}
+        description={
+          isAgentSubdomain
+            ? t('Latest site notices and updates')
+            : t('Latest platform updates and notices')
+        }
       />
     )
   }
@@ -314,6 +318,11 @@ export function NotificationPopover({
   className,
 }: NotificationPopoverProps) {
   const { t } = useTranslation()
+  // FORK-MOUNT: agent
+  const isAgentSubdomain = useSystemConfigStore((s) =>
+    Boolean(s.config.agentSite)
+  )
+  const hideEmptyAgentTimeline = isAgentSubdomain && announcements.length === 0
   return (
     <Popover open={open} onOpenChange={onOpenChange}>
       <PopoverTrigger
@@ -343,39 +352,53 @@ export function NotificationPopover({
         className='w-[min(26rem,calc(100vw-1rem))] gap-3 p-3'
       >
         <PopoverHeader className='gap-1 px-1'>
-          <PopoverTitle>{t('System Announcements')}</PopoverTitle>
+          {/* FORK-MOUNT: agent */}
+          <PopoverTitle>
+            {isAgentSubdomain
+              ? t('Site Announcements')
+              : t('System Announcements')}
+          </PopoverTitle>
           <p className='text-muted-foreground text-xs'>
-            {t('Latest platform updates and notices')}
+            {isAgentSubdomain
+              ? t('Latest site notices and updates')
+              : t('Latest platform updates and notices')}
           </p>
         </PopoverHeader>
 
-        <Tabs
-          value={activeTab}
-          onValueChange={onTabChange as (value: string) => void}
-        >
-          <TabsList className='grid w-full grid-cols-2'>
-            <TabsTrigger value='notice' className='gap-1.5'>
-              <Bell className='size-3.5' />
-              {t('Notice')}
-            </TabsTrigger>
-            <TabsTrigger value='announcements' className='gap-1.5'>
-              <Megaphone className='size-3.5' />
-              {t('Timeline')}
-            </TabsTrigger>
-          </TabsList>
-
-          <TabsContent value='notice' className='mt-2'>
+        {/* FORK-MOUNT: agent */}
+        {hideEmptyAgentTimeline ? (
+          <div className='mt-1'>
             <NoticeContent notice={notice} loading={loading} t={t} />
-          </TabsContent>
+          </div>
+        ) : (
+          <Tabs
+            value={activeTab}
+            onValueChange={onTabChange as (value: string) => void}
+          >
+            <TabsList className='grid w-full grid-cols-2'>
+              <TabsTrigger value='notice' className='gap-1.5'>
+                <Bell className='size-3.5' />
+                {t('Notice')}
+              </TabsTrigger>
+              <TabsTrigger value='announcements' className='gap-1.5'>
+                <Megaphone className='size-3.5' />
+                {t('Timeline')}
+              </TabsTrigger>
+            </TabsList>
 
-          <TabsContent value='announcements' className='mt-2'>
-            <AnnouncementsContent
-              announcements={announcements}
-              loading={loading}
-              t={t}
-            />
-          </TabsContent>
-        </Tabs>
+            <TabsContent value='notice' className='mt-2'>
+              <NoticeContent notice={notice} loading={loading} t={t} />
+            </TabsContent>
+
+            <TabsContent value='announcements' className='mt-2'>
+              <AnnouncementsContent
+                announcements={announcements}
+                loading={loading}
+                t={t}
+              />
+            </TabsContent>
+          </Tabs>
+        )}
 
         <div className='flex justify-end'>
           <Button size='sm' onClick={() => onOpenChange(false)}>

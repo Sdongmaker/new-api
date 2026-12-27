@@ -27,6 +27,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { getUserAvatarFallback, getUserAvatarStyle } from '@/lib/avatar'
 import { formatCompactNumber, formatQuota } from '@/lib/format'
 import { getRoleLabel } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store' // FORK-MOUNT: agent
 
 import { getDisplayName } from '../lib'
 import type { UserProfile } from '../types'
@@ -42,6 +43,8 @@ interface ProfileHeaderProps {
 
 export function ProfileHeader({ profile, loading }: ProfileHeaderProps) {
   const { t } = useTranslation()
+  // FORK-MOUNT: agent
+  const isAgent = useAuthStore((s) => Boolean(s.auth.user?.agent_info?.is_agent))
 
   if (loading) {
     return (
@@ -137,6 +140,14 @@ export function ProfileHeader({ profile, loading }: ProfileHeaderProps) {
                 variant='neutral'
                 copyable={false}
               />
+              {/* FORK-MOUNT: agent */}
+              {isAgent && (
+                <StatusBadge
+                  label={t('Agent')}
+                  variant='success'
+                  copyable={false}
+                />
+              )}
               <StatusBadge
                 label={`${t('User ID')} ${profile.id}`}
                 variant='info'

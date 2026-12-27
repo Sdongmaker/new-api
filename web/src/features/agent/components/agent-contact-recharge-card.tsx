@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Link } from '@tanstack/react-router'
-import { Building2, Globe, Headphones, ShieldAlert } from 'lucide-react'
+import { Bookmark, Building2, Globe, Headphones, ShieldAlert } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { CopyButton } from '@/components/copy-button'
@@ -32,16 +32,21 @@ import {
 import { toIntlLocale } from '@/i18n/languages'
 import { formatQuotaWithCurrency } from '@/lib/currency'
 
-import { resolvePreferredAgentApiBaseUrl } from '../lib/helpers'
+import {
+  resolvePreferredAgentApiBaseUrl,
+  resolvePreferredAgentOrigin,
+} from '../lib/helpers'
 import type { SelfAgentInfo } from '../types'
 
 interface AgentContactRechargeCardProps {
   agentInfo: SelfAgentInfo
+  onlineTopUpEnabled?: boolean
 }
 
 export function AgentContactRechargeCard(props: AgentContactRechargeCardProps) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const subdomainOrigin = resolvePreferredAgentOrigin(props.agentInfo)
   const apiBaseUrl = resolvePreferredAgentApiBaseUrl(props.agentInfo)
 
   if (props.agentInfo.is_agent) {
@@ -101,13 +106,20 @@ export function AgentContactRechargeCard(props: AgentContactRechargeCardProps) {
       <CardHeader>
         <CardTitle className='flex items-center gap-2 text-base'>
           <Headphones className='size-4' aria-hidden='true' />
-          {t('Contact Agent to Top Up')}
+          {props.onlineTopUpEnabled
+            ? t('Offline Top-Up & Billing Support')
+            : t('Contact Agent to Top Up')}
         </CardTitle>
         <CardDescription>
-          {t(
-            'Your account is managed by {{brand}}. Please contact your agent to recharge quota.',
-            { brand: brandLabel }
-          )}
+          {props.onlineTopUpEnabled
+            ? t(
+                'Need offline top-up or billing support? Contact {{brand}} directly.',
+                { brand: brandLabel }
+              )
+            : t(
+                'Your account is managed by {{brand}}. Please contact your agent to recharge quota.',
+                { brand: brandLabel }
+              )}
         </CardDescription>
       </CardHeader>
       <CardContent className='space-y-4'>
@@ -151,6 +163,18 @@ export function AgentContactRechargeCard(props: AgentContactRechargeCardProps) {
               <span className='ml-1'>{t('Copy')}</span>
             </CopyButton>
           </div>
+        )}
+
+        {subdomainOrigin && (
+          <p className='text-muted-foreground flex items-center gap-1.5 text-xs'>
+            <Bookmark className='size-3.5 shrink-0' aria-hidden='true' />
+            <span>
+              {t('Tip: Bookmark {{url}} for quick access next time.', {
+                url: subdomainOrigin,
+                interpolation: { escapeValue: false },
+              })}
+            </span>
+          </p>
         )}
 
         {(dailyLimit > 0 || totalLimit > 0) && (

@@ -17,15 +17,17 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
 import {
   AlertCircle,
   CheckCircle2,
   Clock,
+  ExternalLink,
   RefreshCw,
   Store,
   Undo2,
 } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -52,7 +54,9 @@ import {
   AGENT_APPLICATION_STATUS,
   AGENT_APPLICATION_STATUS_META,
   AGENT_QUERY_KEYS,
+  AGENT_STATUS,
 } from '../constants'
+import { resolvePreferredAgentOrigin } from '../lib/helpers'
 import { ApplyAgentDialog } from './apply-agent-dialog'
 
 interface ApplyAgentCardProps {
@@ -78,10 +82,12 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
   const queryClient = useQueryClient()
   const user = useAuthStore((s) => s.auth.user)
   const agentSite = useSystemConfigStore((s) => s.config.agentSite)
+  const cardRef = useRef<HTMLDivElement>(null)
 
   const [applyOpen, setApplyOpen] = useState(false)
   const [withdrawTargetId, setWithdrawTargetId] = useState<number | null>(null)
 
+  const isExistingAgent = !agentSite && Boolean(user?.agent_info?.is_agent)
   const isEligibleCandidate =
     !agentSite &&
     user?.role === ROLE.USER &&
@@ -120,6 +126,116 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
       handleServerError(err, t('Failed to withdraw application'))
     },
   })
+
+  useEffect(() => {
+    if (
+      typeof window !== 'undefined' &&
+      window.location.hash === '#apply-agent'
+    ) {
+      cardRef.current?.scrollIntoView?.({
+        behavior: 'smooth',
+        block: 'start',
+      })
+    }
+  }, [isExistingAgent, eligibilityQuery.data?.enabled])
+
+  if (isExistingAgent && user?.agent_info) {
+    const agentInfo = user.agent_info
+    const subdomainUrl = resolvePreferredAgentOrigin(agentInfo)
+    const isSafeSiteLink = Boolean(
+      subdomainUrl &&
+        (subdomainUrl.startsWith('https://') ||
+          subdomainUrl.startsWith('http://'))
+    )
+    const isActive =
+      agentInfo.agent_status === undefined ||
+      agentInfo.agent_status === AGENT_STATUS.ACTIVE
+
+    return (
+      <div id='apply-agent' ref={cardRef} className='scroll-mt-6'>
+        <TitledCard
+          title={t('Active Agent Account')}
+          description={t(
+            'Your agent portal is active. Manage pricing, customers, and branding in the Agent Console.'
+          )}
+          icon={<Store className='h-4 w-4' />}
+          iconTone='success'
+          disableHoverEffect
+        >
+          <div className='space-y-4'>
+            <div className='flex flex-wrap items-center gap-2'>
+              {agentInfo.agent_brand_name && (
+                <span className='text-sm font-semibold'>
+                  {agentInfo.agent_brand_name}
+                </span>
+              )}
+              {agentInfo.agent_code && (
+                <StatusBadge
+                  variant='neutral'
+                  label={agentInfo.agent_code}
+                  copyText={agentInfo.agent_code}
+                />
+              )}
+              <StatusBadge
+                variant={isActive ? 'success' : 'warning'}
+                label={isActive ? t('Active') : t('Suspended')}
+                copyable={false}
+              />
+            </div>
+
+            {subdomainUrl && (
+              <div className='bg-muted/40 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2.5'>
+                <div className='min-w-0 flex-1 space-y-0.5'>
+                  <p className='text-muted-foreground text-xs'>
+                    {t('Dedicated Subdomain')}
+                  </p>
+                  <code className='block truncate font-mono text-xs sm:text-sm'>
+                    {subdomainUrl}
+                  </code>
+                </div>
+                <div className='flex shrink-0 items-center gap-1.5'>
+                  <CopyButton
+                    value={subdomainUrl}
+                    variant='outline'
+                    size='sm'
+                    tooltip={t('Copy domain')}
+                  />
+                  {isSafeSiteLink && (
+                    <Button
+                      variant='outline'
+                      size='sm'
+                      render={
+                        <a
+                          href={subdomainUrl}
+                          target='_blank'
+                          rel='noopener noreferrer'
+                        />
+                      }
+                    >
+                      <ExternalLink className='size-3.5' aria-hidden='true' />
+                      {t('Open Site')}
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div className='flex flex-wrap items-center justify-end gap-2'>
+              <Button
+                size='sm'
+                render={
+                  <Link to='/agent/$tab' params={{ tab: 'overview' }} />
+                }
+              >
+                <Store className='size-4' aria-hidden='true' />
+                {t('Open Agent Console')}
+              </Button>
+            </div>
+          </div>
+        </TitledCard>
+      </div>
+    )
+  }
 
   if (!isEligibleCandidate) {
     return null
@@ -160,7 +276,7 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
   }
 
   return (
-    <>
+    <div id='apply-agent' ref={cardRef} className='scroll-mt-6'>
       <TitledCard
         title={t('Become an Agent')}
         description={t(
@@ -391,6 +507,6 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
           }
         }}
       />
-    </>
+    </div>
   )
 }

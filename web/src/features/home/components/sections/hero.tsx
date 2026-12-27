@@ -121,13 +121,30 @@ export function Hero(props: HeroProps) {
         {/* Left Column: Title, description, action buttons and application support */}
         <div className='flex flex-col items-start text-left lg:col-span-6'>
           {/* Top Pill Badge */}
+          {/* FORK-MOUNT: agent */}
           <div
-            className='landing-animate-fade-up mb-5 inline-flex items-center gap-1.5 rounded-full border border-blue-500/20 bg-blue-500/5 px-3 py-1.5 text-[11px] font-medium text-blue-600 opacity-0 shadow-xs dark:border-blue-400/20 dark:bg-blue-400/5 dark:text-blue-400'
+            className={
+              agentSite
+                ? 'landing-animate-fade-up border-primary/20 bg-primary/5 text-primary mb-5 inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[11px] font-medium opacity-0 shadow-xs'
+                : 'landing-animate-fade-up mb-5 inline-flex items-center gap-1.5 rounded-full border border-blue-500/20 bg-blue-500/5 px-3 py-1.5 text-[11px] font-medium text-blue-600 opacity-0 shadow-xs dark:border-blue-400/20 dark:bg-blue-400/5 dark:text-blue-400'
+            }
             style={{ animationDelay: '0ms' }}
           >
             <span className='relative flex size-1.5'>
-              <span className='absolute inline-flex h-full w-full animate-ping rounded-full bg-blue-400 opacity-75' />
-              <span className='relative inline-flex size-1.5 rounded-full bg-blue-500 dark:bg-blue-400' />
+              <span
+                className={
+                  agentSite
+                    ? 'bg-primary/75 absolute inline-flex h-full w-full animate-ping rounded-full opacity-75'
+                    : 'absolute inline-flex h-full w-full animate-ping rounded-full bg-blue-400 opacity-75'
+                }
+              />
+              <span
+                className={
+                  agentSite
+                    ? 'bg-primary relative inline-flex size-1.5 rounded-full'
+                    : 'relative inline-flex size-1.5 rounded-full bg-blue-500 dark:bg-blue-400'
+                }
+              />
             </span>
             <span>
               {portalContent?.hero_badge?.trim() ||

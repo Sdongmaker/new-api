@@ -26,17 +26,27 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
-import { handleServerError } from '@/lib/handle-server-error'
+import { getServerErrorMessage } from '@/lib/server-error-message'
 
 import { submitAgentApplication } from '../api'
 import { AGENT_QUERY_KEYS } from '../constants'
-import { validateSubdomainPrefix } from '../lib/helpers'
+import {
+  normalizeSubdomainPrefixInput,
+  validateSubdomainPrefix,
+} from '../lib/helpers'
 
 interface ApplyAgentDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   rootDomain: string
   reservedPrefixes: readonly string[]
+}
+
+interface FieldErrors {
+  desiredName?: string
+  desiredPrefix?: string
+  contactInfo?: string
+  applyReason?: string
 }
 
 export function ApplyAgentDialog(props: ApplyAgentDialogProps) {
@@ -50,9 +60,11 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
 
   const [desiredName, setDesiredName] = useState('')
   const [desiredPrefix, setDesiredPrefix] = useState('')
+  const [prefixAutoStripped, setPrefixAutoStripped] = useState(false)
   const [contactInfo, setContactInfo] = useState('')
   const [applyReason, setApplyReason] = useState('')
-  const [formError, setFormError] = useState<string | null>(null)
+  const [fieldErrors, setFieldErrors] = useState<FieldErrors>({})
+  const [serverError, setServerError] = useState<string | null>(null)
 
   const prefixCheck = validateSubdomainPrefix(
     desiredPrefix,
@@ -60,36 +72,12 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
   )
 
   const submitMutation = useMutation({
-    mutationFn: async () => {
-      const cleanName = desiredName.trim()
-      if (!cleanName) {
-        throw new Error(t('Desired agent name is required'))
-      }
-      if (cleanName.length > 64) {
-        throw new Error(t('Brand name exceeds the maximum allowed length'))
-      }
-      if (!prefixCheck.valid) {
-        throw new Error(t(prefixCheck.errorKey ?? 'Invalid subdomain prefix'))
-      }
-      const cleanContact = contactInfo.trim()
-      if (!cleanContact) {
-        throw new Error(t('Contact info is required'))
-      }
-      if (cleanContact.length > 255) {
-        throw new Error(t('Contact info exceeds the maximum allowed length'))
-      }
-      if (applyReason.trim().length > 1000) {
-        throw new Error(
-          t('Application description exceeds the maximum allowed length')
-        )
-      }
-      return submitAgentApplication({
-        desired_name: cleanName,
-        desired_prefix: prefixCheck.normalized,
-        contact_info: cleanContact,
-        apply_reason: applyReason.trim(),
-      })
-    },
+    mutationFn: (payload: {
+      desired_name: string
+      desired_prefix: string
+      contact_info: string
+      apply_reason: string
+    }) => submitAgentApplication(payload),
     meta: { errorToast: false },
     onSuccess: () => {
       toast.success(t('Agent application submitted successfully'))
@@ -102,10 +90,73 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
       props.onOpenChange(false)
     },
     onError: (err) => {
-      setFormError(err instanceof Error ? err.message : null)
-      handleServerError(err, t('Failed to submit agent application'))
+      setServerError(
+        getServerErrorMessage(err, t('Failed to submit agent application'))
+      )
     },
   })
+
+  const handlePrefixChange = (raw: string) => {
+    const normalized = normalizeSubdomainPrefixInput(raw, props.rootDomain)
+    setDesiredPrefix(normalized.value)
+    setPrefixAutoStripped(normalized.stripped)
+    setFieldErrors((prev) =>
+      prev.desiredPrefix ? { ...prev, desiredPrefix: undefined } : prev
+    )
+    setServerError(null)
+  }
+
+  const handleSubmit = () => {
+    setServerError(null)
+    const nextErrors: FieldErrors = {}
+    const cleanName = desiredName.trim()
+    if (!cleanName) {
+      nextErrors.desiredName = t('Desired agent name is required')
+    } else if (cleanName.length > 64) {
+      nextErrors.desiredName = t('Brand name exceeds the maximum allowed length')
+    }
+
+    if (!prefixCheck.valid) {
+      nextErrors.desiredPrefix = t(
+        prefixCheck.errorKey ?? 'Invalid subdomain prefix'
+      )
+    }
+
+    const cleanContact = contactInfo.trim()
+    if (!cleanContact) {
+      nextErrors.contactInfo = t('Contact info is required')
+    } else if (cleanContact.length > 255) {
+      nextErrors.contactInfo = t(
+        'Contact info exceeds the maximum allowed length'
+      )
+    }
+
+    const cleanReason = applyReason.trim()
+    if (cleanReason.length > 1000) {
+      nextErrors.applyReason = t(
+        'Application description exceeds the maximum allowed length'
+      )
+    }
+
+    if (Object.values(nextErrors).some(Boolean)) {
+      setFieldErrors(nextErrors)
+      return
+    }
+
+    setFieldErrors({})
+    submitMutation.mutate({
+      desired_name: cleanName,
+      desired_prefix: prefixCheck.normalized,
+      contact_info: cleanContact,
+      apply_reason: cleanReason,
+    })
+  }
+
+  const prefixErrorText =
+    fieldErrors.desiredPrefix ??
+    (desiredPrefix.trim() && !prefixCheck.valid
+      ? t(prefixCheck.errorKey ?? 'Invalid subdomain prefix')
+      : undefined)
 
   return (
     <Dialog
@@ -129,10 +180,7 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
           </Button>
           <Button
             type='button'
-            onClick={() => {
-              setFormError(null)
-              submitMutation.mutate()
-            }}
+            onClick={handleSubmit}
             disabled={submitMutation.isPending}
           >
             {submitMutation.isPending
@@ -142,9 +190,12 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
         </>
       }
     >
-      {formError && (
-        <div className='bg-destructive/10 text-destructive border-destructive/30 rounded-md border px-3 py-2 text-sm'>
-          {formError}
+      {serverError && (
+        <div
+          role='alert'
+          className='bg-destructive/10 text-destructive border-destructive/30 rounded-md border px-3 py-2 text-sm'
+        >
+          {serverError}
         </div>
       )}
 
@@ -154,10 +205,20 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
           id='apply-agent-name'
           maxLength={64}
           disabled={submitMutation.isPending}
+          aria-invalid={Boolean(fieldErrors.desiredName)}
           value={desiredName}
-          onChange={(e) => setDesiredName(e.target.value)}
+          onChange={(e) => {
+            setDesiredName(e.target.value)
+            setFieldErrors((prev) =>
+              prev.desiredName ? { ...prev, desiredName: undefined } : prev
+            )
+            setServerError(null)
+          }}
           placeholder={t('e.g. Studio AI')}
         />
+        {fieldErrors.desiredName && (
+          <p className='text-destructive text-xs'>{fieldErrors.desiredName}</p>
+        )}
       </div>
 
       <div className='space-y-1.5'>
@@ -165,10 +226,11 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
         <div className='flex items-center gap-2'>
           <Input
             id='apply-agent-prefix'
-            maxLength={32}
+            maxLength={128}
             disabled={submitMutation.isPending}
+            aria-invalid={Boolean(prefixErrorText)}
             value={desiredPrefix}
-            onChange={(e) => setDesiredPrefix(e.target.value.toLowerCase())}
+            onChange={(e) => handlePrefixChange(e.target.value)}
             placeholder='studio'
           />
           {props.rootDomain && (
@@ -177,10 +239,13 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
             </span>
           )}
         </div>
-        {desiredPrefix.trim() && !prefixCheck.valid && (
-          <p className='text-destructive text-xs'>
-            {t(prefixCheck.errorKey ?? 'Invalid subdomain prefix')}
+        {prefixAutoStripped && (
+          <p className='text-muted-foreground text-xs'>
+            {t('Automatically extracted the subdomain prefix from your input.')}
           </p>
+        )}
+        {prefixErrorText && (
+          <p className='text-destructive text-xs'>{prefixErrorText}</p>
         )}
         <p className='text-muted-foreground text-xs'>
           {t('Preview URL')}:{' '}
@@ -199,10 +264,20 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
           id='apply-agent-contact'
           maxLength={255}
           disabled={submitMutation.isPending}
+          aria-invalid={Boolean(fieldErrors.contactInfo)}
           value={contactInfo}
-          onChange={(e) => setContactInfo(e.target.value)}
+          onChange={(e) => {
+            setContactInfo(e.target.value)
+            setFieldErrors((prev) =>
+              prev.contactInfo ? { ...prev, contactInfo: undefined } : prev
+            )
+            setServerError(null)
+          }}
           placeholder={t('WeChat, Telegram, email, or phone for review follow-up')}
         />
+        {fieldErrors.contactInfo && (
+          <p className='text-destructive text-xs'>{fieldErrors.contactInfo}</p>
+        )}
       </div>
 
       <div className='space-y-1.5'>
@@ -217,12 +292,22 @@ function ApplyAgentDialogContent(props: ApplyAgentDialogProps) {
           rows={4}
           maxLength={1000}
           disabled={submitMutation.isPending}
+          aria-invalid={Boolean(fieldErrors.applyReason)}
           value={applyReason}
-          onChange={(e) => setApplyReason(e.target.value)}
+          onChange={(e) => {
+            setApplyReason(e.target.value)
+            setFieldErrors((prev) =>
+              prev.applyReason ? { ...prev, applyReason: undefined } : prev
+            )
+            setServerError(null)
+          }}
           placeholder={t(
             'Briefly describe your expected customers, use cases, and target models (optional)'
           )}
         />
+        {fieldErrors.applyReason && (
+          <p className='text-destructive text-xs'>{fieldErrors.applyReason}</p>
+        )}
       </div>
     </Dialog>
   )

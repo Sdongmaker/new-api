@@ -164,7 +164,7 @@ export function AgentPortalHome(props: AgentPortalHomeProps) {
       <main className='relative overflow-hidden'>
         <section className='mx-auto max-w-6xl px-6 pt-20 pb-14 md:pt-28 md:pb-20'>
           <div className='grid gap-10 lg:grid-cols-12 lg:items-start'>
-            <div className='space-y-6 lg:col-span-6'>
+            <div className='min-w-0 max-w-full space-y-6 lg:col-span-6'>
               {heroBadge && (
                 <Badge
                   variant='secondary'
@@ -242,45 +242,49 @@ export function AgentPortalHome(props: AgentPortalHomeProps) {
               </div>
             </div>
 
-            <div className='lg:col-span-6'>
-              <Card className='shadow-sm'>
+            <div className='min-w-0 max-w-full lg:col-span-6'>
+              <Card className='min-w-0 max-w-full overflow-hidden shadow-sm'>
                 <CardHeader className='pb-3'>
-                  <div className='flex items-center justify-between gap-2'>
-                    <CardTitle className='flex items-center gap-2 text-base'>
+                  <div className='flex flex-wrap items-center justify-between gap-2'>
+                    <CardTitle className='flex min-w-0 items-center gap-2 text-base'>
                       {scenario === 'image' ? (
                         <ImageIcon
-                          className='text-primary size-4'
+                          className='text-primary size-4 shrink-0'
                           aria-hidden='true'
                         />
                       ) : (
                         <Terminal
-                          className='text-primary size-4'
+                          className='text-primary size-4 shrink-0'
                           aria-hidden='true'
                         />
                       )}
-                      {endpointLabel}
+                      <span className='break-words'>{endpointLabel}</span>
                     </CardTitle>
-                    <Badge variant='outline' className='font-mono text-[11px]'>
+                    <Badge
+                      variant='outline'
+                      className='shrink-0 font-mono text-[11px]'
+                    >
                       {scenario === 'image' ? t('Image API') : t('OpenAI API')}
                     </Badge>
                   </div>
                   <CardDescription>{endpointDescription}</CardDescription>
                 </CardHeader>
-                <CardContent className='space-y-4'>
-                  <div className='bg-muted/60 flex items-center justify-between gap-2 rounded-lg border px-3 py-2'>
-                    <code className='truncate font-mono text-xs sm:text-sm'>
+                <CardContent className='min-w-0 max-w-full space-y-4'>
+                  <div className='bg-muted/60 flex min-w-0 max-w-full items-center justify-between gap-2 rounded-lg border px-3 py-2'>
+                    <code className='min-w-0 flex-1 truncate font-mono text-xs sm:text-sm'>
                       {apiBaseUrl}
                     </code>
                     <CopyButton
                       value={apiBaseUrl}
                       variant='ghost'
                       size='sm'
+                      className='shrink-0'
                       tooltip={t('Copy API Base URL')}
                     />
                   </div>
 
-                  <div className='space-y-1.5'>
-                    <div className='flex items-center justify-between'>
+                  <div className='min-w-0 max-w-full space-y-1.5'>
+                    <div className='flex flex-wrap items-center justify-between gap-2'>
                       <span className='text-muted-foreground text-xs font-medium'>
                         {t('Quick Start Example')}
                       </span>
@@ -288,10 +292,11 @@ export function AgentPortalHome(props: AgentPortalHomeProps) {
                         value={snippet.curl}
                         variant='ghost'
                         size='sm'
+                        className='shrink-0'
                         tooltip={t('Copy')}
                       />
                     </div>
-                    <pre className='bg-muted/40 text-foreground overflow-x-auto rounded-lg border p-3 font-mono text-xs leading-relaxed'>
+                    <pre className='bg-muted/40 text-foreground max-w-full overflow-x-auto rounded-lg border p-3 font-mono text-xs leading-relaxed'>
                       <code>{snippet.curl}</code>
                     </pre>
                   </div>

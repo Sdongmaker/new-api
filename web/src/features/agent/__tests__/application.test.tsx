@@ -17,6 +17,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+  RouterProvider,
+} from '@tanstack/react-router'
 import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, test, vi } from 'vitest'
@@ -77,22 +83,44 @@ const samplePendingApp: AgentApplicationRow = {
 }
 
 describe('self-service agent application UI and root approval workflow', () => {
-  test('ApplyAgentCard is hidden for agents, sub-users, admins, and agent subdomains without calling eligibility API', () => {
+  test('ApplyAgentCard shows Active Agent Account for existing agents and is hidden for sub-users and agent subdomains without calling eligibility API', async () => {
     const eligSpy = vi.spyOn(agentApi, 'getAgentApplicationEligibility')
 
-    // Existing agent
+    // Existing agent on primary site sees post-approval Active Agent Account card (zero eligibility API calls)
     useAuthStore.getState().auth.setUser({
       id: 10,
       username: 'agent_owner',
       role: ROLE.USER,
-      agent_info: { is_agent: true, is_sub_user: false, agent_id: 1 },
+      agent_info: {
+        is_agent: true,
+        is_sub_user: false,
+        agent_id: 1,
+        agent_code: 'AG-10001',
+        agent_brand_name: 'Alice Studio',
+        subdomain_url: 'https://alice.28.al',
+      },
     })
-    const { container: c1 } = render(
+    const router = createRouter({
+      routeTree: createRootRoute({ component: ApplyAgentCard }),
+      history: createMemoryHistory({ initialEntries: ['/profile'] }),
+    })
+    await router.load()
+    render(
       <QueryClientProvider client={createTestQueryClient()}>
-        <ApplyAgentCard />
+        <RouterProvider router={router} />
       </QueryClientProvider>
     )
-    expect(c1.firstChild).toBeNull()
+    expect(await screen.findByText('Active Agent Account')).toBeVisible()
+    expect(screen.getByText('Alice Studio')).toBeVisible()
+    expect(screen.getByText('AG-10001')).toBeVisible()
+    expect(screen.getByText('https://alice.28.al')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Open Site' })).toHaveAttribute(
+      'href',
+      'https://alice.28.al'
+    )
+    expect(
+      screen.getByRole('button', { name: 'Open Agent Console' })
+    ).toHaveAttribute('href', '/agent/overview')
     cleanup()
 
     // Sub-user

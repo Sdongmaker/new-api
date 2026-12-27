@@ -48,9 +48,16 @@ import {
 } from '@/components/page-transition'
 import { Button } from '@/components/ui/button'
 import { IconBadge, type IconBadgeTone } from '@/components/ui/icon-badge'
+import {
+  buildOverviewCurlCommand,
+  buildSetupGuideBackdropCode,
+  resolveOverviewRequestGuide,
+} from '@/features/agent/lib/overview-guide' // FORK-MOUNT: agent
+import type { AgentPortalScenario } from '@/features/agent/types' // FORK-MOUNT: agent
 import { fetchTokenKey, getApiKeys } from '@/features/keys/api'
 import type { ApiKey } from '@/features/keys/types'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
+import { useIsSidebarModuleVisible } from '@/hooks/use-sidebar-config' // FORK-MOUNT: agent
 import { getUserModels } from '@/lib/api'
 import { handleServerError } from '@/lib/handle-server-error'
 import { MOTION_TRANSITION } from '@/lib/motion'
@@ -58,6 +65,7 @@ import { ROLE } from '@/lib/roles'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
+import { useSystemConfigStore } from '@/stores/system-config-store' // FORK-MOUNT: agent
 
 import {
   useApiInfo,
@@ -111,6 +119,7 @@ interface QuickAction {
 interface RequestExample {
   endpoint: string
   model: string
+  scenario?: AgentPortalScenario // FORK-MOUNT: agent
   keyName: string
   keyId?: number
   displayKey: string
@@ -145,21 +154,6 @@ function getCurrentOrigin(): string {
   return window.location.origin
 }
 
-function normalizeEndpoint(sourceUrl?: string): string {
-  const fallback = `${getCurrentOrigin()}/v1/chat/completions`
-  const trimmed = sourceUrl?.trim()
-  if (!trimmed) return fallback
-
-  const withoutTrailingSlash = trimmed.replace(/\/+$/, '')
-  if (withoutTrailingSlash.endsWith('/v1/chat/completions')) {
-    return withoutTrailingSlash
-  }
-  if (withoutTrailingSlash.endsWith('/v1')) {
-    return `${withoutTrailingSlash}/chat/completions`
-  }
-  return `${withoutTrailingSlash}/v1/chat/completions`
-}
-
 function getPreferredKey(keys: ApiKey[]): ApiKey | null {
   return keys.find((item) => item.status === 1) ?? keys[0] ?? null
 }
@@ -170,20 +164,7 @@ function formatDisplayKey(key?: string): string {
   return `${key.slice(0, 7)}...${key.slice(-4)}`
 }
 
-function buildCurlCommand(args: {
-  endpoint: string
-  apiKey: string
-  model: string
-}): string {
-  return [
-    `curl ${args.endpoint} \\`,
-    '  -H "Content-Type: application/json" \\',
-    `  -H "Authorization: Bearer ${args.apiKey}" \\`,
-    `  -d '{"model":"${args.model}","messages":[{"role":"user","content":"Say hello in one sentence."}]}'`,
-  ].join('\n')
-}
-
-function SetupGuideBackdrop(props: { compact?: boolean }) {
+function SetupGuideBackdrop(props: { compact?: boolean; codePattern?: string }) {
   return (
     <>
       <div
@@ -210,7 +191,7 @@ function SetupGuideBackdrop(props: { compact?: boolean }) {
               : 'top-1 text-[11px] leading-5'
           )}
         >
-          {SETUP_GUIDE_CODE_PATTERN}
+          {props.codePattern ?? SETUP_GUIDE_CODE_PATTERN}
         </pre>
       </div>
       <div
@@ -286,10 +267,12 @@ function RequestPreview(props: {
   const shouldReduceMotion = useReducedMotion()
   const [isCopying, setIsCopying] = useState(false)
   const { copyToClipboard } = useCopyToClipboard({ notify: false })
-  const previewCurl = buildCurlCommand({
+  // FORK-MOUNT: agent
+  const previewCurl = buildOverviewCurlCommand({
     endpoint: props.example.endpoint,
     apiKey: props.example.displayKey,
     model: props.example.model,
+    scenario: props.example.scenario,
   })
   const previewLines = previewCurl.split('\n')
   const handleCopyRequest = async () => {
@@ -304,10 +287,12 @@ function RequestPreview(props: {
         return
       }
 
-      const realCurl = buildCurlCommand({
+      // FORK-MOUNT: agent
+      const realCurl = buildOverviewCurlCommand({
         endpoint: props.example.endpoint,
         apiKey: `sk-${key}`,
         model: props.example.model,
+        scenario: props.example.scenario,
       })
       const copied = await copyToClipboard(realCurl)
       if (copied) {
@@ -465,6 +450,9 @@ export function OverviewDashboard() {
   const setupGuideId = useId()
   const setupGuideToggleRef = useRef<HTMLButtonElement>(null)
   const user = useAuthStore((state) => state.auth.user)
+  // FORK-MOUNT: agent
+  const agentSite = useSystemConfigStore((state) => state.config.agentSite)
+  const isPlaygroundVisible = useIsSidebarModuleVisible('/playground')
   const { items: apiInfoItems } = useApiInfo()
   const {
     apiInfo: showApiInfoPanel,
@@ -520,15 +508,20 @@ export function OverviewDashboard() {
         icon: CreditCard,
         completed: remainQuota > 0 || usedQuota > 0,
       },
-      {
-        title: t('Send a request'),
-        description: t('Verify routing with Playground or your client'),
-        to: '/playground',
-        icon: TerminalSquare,
-        completed: requestCount > 0,
-      },
+      // FORK-MOUNT: agent — omit playground onboarding step when playground module is disabled
+      ...(isPlaygroundVisible
+        ? [
+            {
+              title: t('Send a request'),
+              description: t('Verify routing with Playground or your client'),
+              to: '/playground' as DashboardActionPath,
+              icon: TerminalSquare,
+              completed: requestCount > 0,
+            },
+          ]
+        : []),
     ],
-    [preferredKey, remainQuota, requestCount, t, usedQuota]
+    [isPlaygroundVisible, preferredKey, remainQuota, requestCount, t, usedQuota]
   )
 
   const quickActions = useMemo<QuickAction[]>(
@@ -567,6 +560,41 @@ export function OverviewDashboard() {
     [isAdmin, quickActions]
   )
 
+  const requestExample = useMemo<RequestExample>(() => {
+    // FORK-MOUNT: agent
+    const guide = resolveOverviewRequestGuide({
+      agentSite,
+      apiInfoUrl: apiInfoItems[0]?.url,
+      availableModels: modelsQuery.data,
+      origin: getCurrentOrigin(),
+    })
+    const keyName = preferredKey?.name ?? t('No API key yet')
+    const ready = Boolean(preferredKey?.id && guide.model)
+
+    return {
+      endpoint: guide.endpoint,
+      model: guide.model,
+      scenario: guide.scenario,
+      keyName,
+      keyId: preferredKey?.id,
+      displayKey: preferredKey
+        ? formatDisplayKey(`sk-${preferredKey.key}`)
+        : 'sk-...',
+      ready,
+    }
+  }, [agentSite, apiInfoItems, modelsQuery.data, preferredKey, t])
+
+  // FORK-MOUNT: agent
+  const setupGuideBackdropCode = useMemo(
+    () =>
+      buildSetupGuideBackdropCode(
+        SETUP_GUIDE_CODE_PATTERN,
+        agentSite,
+        modelsQuery.data?.[0]
+      ),
+    [agentSite, modelsQuery.data]
+  )
+
   const heroSignals = useMemo<HeroSignal[]>(
     () => [
       {
@@ -583,31 +611,16 @@ export function OverviewDashboard() {
       },
       {
         label: t('Model selected'),
-        value: modelsQuery.data?.[0] ?? t('Loading'),
+        // FORK-MOUNT: agent
+        value: agentSite
+          ? requestExample.model
+          : (modelsQuery.data?.[0] ?? t('Loading')),
         icon: Timer,
         tone: 'chart-4',
       },
     ],
-    [apiInfoItems.length, modelsQuery.data, preferredKey, t]
+    [agentSite, apiInfoItems.length, modelsQuery.data, preferredKey, requestExample.model, t]
   )
-
-  const requestExample = useMemo<RequestExample>(() => {
-    const endpoint = normalizeEndpoint(apiInfoItems[0]?.url)
-    const model = modelsQuery.data?.[0] ?? 'gpt-4o-mini'
-    const keyName = preferredKey?.name ?? t('No API key yet')
-    const ready = Boolean(preferredKey?.id && model)
-
-    return {
-      endpoint,
-      model,
-      keyName,
-      keyId: preferredKey?.id,
-      displayKey: preferredKey
-        ? formatDisplayKey(`sk-${preferredKey.key}`)
-        : 'sk-...',
-      ready,
-    }
-  }, [apiInfoItems, modelsQuery.data, preferredKey, t])
 
   const completedStepCount = startSteps.filter((step) => step.completed).length
   const setupComplete = completedStepCount === startSteps.length
@@ -652,7 +665,7 @@ export function OverviewDashboard() {
               <CardStaggerContainer className='grid items-stretch gap-4 xl:grid-cols-[minmax(0,1fr)_22rem]'>
                 <CardStaggerItem className='bg-card h-full overflow-hidden rounded-2xl border shadow-xs'>
                   <div className='relative h-full overflow-hidden p-4 sm:p-5'>
-                    <SetupGuideBackdrop />
+                    <SetupGuideBackdrop codePattern={setupGuideBackdropCode} />
                     <div className='relative grid gap-5 lg:grid-cols-[minmax(0,1fr)_21rem]'>
                       <div className='flex min-w-0 flex-col gap-5'>
                         <div className='flex flex-wrap items-start justify-between gap-3'>
@@ -735,7 +748,10 @@ export function OverviewDashboard() {
             <CardStaggerContainer>
               <CardStaggerItem className='bg-card overflow-hidden rounded-2xl border shadow-xs'>
                 <div className='relative overflow-hidden px-4 py-3 sm:px-5'>
-                  <SetupGuideBackdrop compact />
+                  <SetupGuideBackdrop
+                    compact
+                    codePattern={setupGuideBackdropCode}
+                  />
                   <div className='relative flex flex-wrap items-center justify-between gap-3'>
                     <div className='flex min-w-0 items-center gap-3'>
                       <span className='bg-background/70 flex size-9 shrink-0 items-center justify-center rounded-xl border shadow-xs'>

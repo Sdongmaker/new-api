@@ -36,6 +36,7 @@ type BaseNavItem = {
   requiredRole?: number
   // FORK-MOUNT: agent
   requiresAgent?: boolean
+  hash?: string
 }
 
 /**
