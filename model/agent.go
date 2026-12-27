@@ -20,8 +20,19 @@ const (
 	AgentStatusSuspended = 2
 	AgentStatusDisabled  = 3
 
+	AgentMaxLevel       = 3
+	DefaultMaxSubAgents = 10
+
 	SyncTopicAgents       = "agents"
 	SyncTopicAgentPricing = "agent_pricing"
+)
+
+// OnAgentsChanged and OnAgentPricingChanged are optional in-process cache
+// invalidation hooks wired by service/ so local snapshots clear immediately
+// alongside cross-node BumpSyncTopic broadcasts.
+var (
+	OnAgentsChanged       func()
+	OnAgentPricingChanged func()
 )
 
 var (
@@ -44,6 +55,12 @@ var (
 	ErrAgentPricingTemplateNotFound         = errors.New("agent pricing template not found")
 	ErrAgentPricingTemplateInUse            = errors.New("agent pricing template is in use or default")
 	ErrAgentPricingVersionConflict          = errors.New("agent pricing template version conflict")
+	ErrAgentMaxLevelExceeded                = errors.New("agent maximum hierarchy level exceeded")
+	ErrAgentSubAgentCreationDisabled        = errors.New("agent is not permitted to create sub-agents")
+	ErrAgentSubAgentLimitExceeded           = errors.New("agent sub-agent limit exceeded")
+	ErrAgentNotDirectParent                 = errors.New("target agent is not a direct child of this agent")
+	ErrAgentWhitelistExceedsParent          = errors.New("child agent allowed models or groups must be a subset of parent whitelist")
+	ErrAgentWholesaleBelowParent            = errors.New("child wholesale ratio cannot be lower than parent wholesale ratio")
 )
 
 // AgentValidationError represents a client input validation failure from model
@@ -192,6 +209,12 @@ type Agent struct {
 	Code                    string           `json:"code" gorm:"type:varchar(32);not null;uniqueIndex:uk_agents_code"`
 	Name                    string           `json:"name" gorm:"type:varchar(64);not null"`
 	Status                  int              `json:"status" gorm:"not null;default:1;index:idx_agents_status"`
+	ParentAgentID           int64            `json:"parent_agent_id" gorm:"type:bigint;not null;default:0;index:idx_agents_parent"`
+	RootAgentID             int64            `json:"root_agent_id" gorm:"type:bigint;not null;default:0;index:idx_agents_root"`
+	Level                   int              `json:"level" gorm:"type:int;not null;default:1;index:idx_agents_level"`
+	AncestorPath            string           `json:"ancestor_path" gorm:"type:varchar(128);not null;default:'';index:idx_agents_ancestor_path"`
+	AllowCreateSubAgent     int              `json:"allow_create_sub_agent" gorm:"type:int;not null;default:0"`
+	MaxSubAgents            int              `json:"max_sub_agents" gorm:"type:int;not null;default:0"`
 	SubdomainPrefix         string           `json:"subdomain_prefix" gorm:"type:varchar(32);not null;uniqueIndex:uk_agents_subdomain_prefix"`
 	BrandName               string           `json:"brand_name" gorm:"type:varchar(64);not null;default:''"`
 	LogoURL                 string           `json:"logo_url" gorm:"type:varchar(512);not null;default:''"`
@@ -205,6 +228,7 @@ type Agent struct {
 	DefaultTemplateID       int64            `json:"default_template_id" gorm:"not null;default:0"`
 	AllowSelfRegister       int              `json:"allow_self_register" gorm:"not null;default:1"`
 	DisableSubOnlineTopUp   int              `json:"-" gorm:"column:disable_sub_online_topup;type:int;not null;default:0"`
+	DisableSelfOnlineTopUp  int              `json:"-" gorm:"column:disable_self_online_topup;type:int;not null;default:0"`
 	EnforceAPIHostIsolation int              `json:"enforce_api_host_isolation" gorm:"not null;default:0"`
 	RegisterWelcomeQuota    int64            `json:"register_welcome_quota" gorm:"type:bigint;not null;default:0"`
 	MaxSubUsers             int              `json:"max_sub_users" gorm:"not null;default:500"`
@@ -223,8 +247,42 @@ func (a *Agent) AllowsSubOnlineTopUp() bool {
 	return a != nil && a.DisableSubOnlineTopUp == 0
 }
 
+func (a *Agent) AllowsSelfOnlineTopUp() bool {
+	return a != nil && a.DisableSelfOnlineTopUp == 0
+}
+
+func (a *Agent) EffectiveLevel() int {
+	if a == nil || a.Level <= 0 {
+		return 1
+	}
+	return a.Level
+}
+
+func (a *Agent) EffectiveRootAgentID() int64 {
+	if a == nil {
+		return 0
+	}
+	if a.RootAgentID > 0 {
+		return a.RootAgentID
+	}
+	return a.ID
+}
+
+func (a *Agent) EffectiveAncestorPath() string {
+	if a == nil {
+		return ""
+	}
+	if a.AncestorPath != "" {
+		return a.AncestorPath
+	}
+	if a.ID > 0 {
+		return fmt.Sprintf("/%d/", a.ID)
+	}
+	return ""
+}
+
 func migrateAgentTables() error {
-	return DB.AutoMigrate(
+	if err := DB.AutoMigrate(
 		&Agent{},
 		&AgentSubUser{},
 		&AgentPricingTemplate{},
@@ -233,7 +291,75 @@ func migrateAgentTables() error {
 		&AgentProfitRecord{},
 		&AgentAuditLog{},
 		&AgentApplication{},
-	)
+	); err != nil {
+		return err
+	}
+
+	// Safely and idempotently drop legacy single-column unique index uk_apr_source_event_key
+	// (replaced by composite uniqueIndex uk_apr_event_agent(source_event_key, agent_id)).
+	// Gate HasConstraint/DropConstraint strictly to PostgreSQL: on MySQL 8.0+/8.4,
+	// UNIQUE KEYs appear in TABLE_CONSTRAINTS so DropConstraint issues ALTER TABLE ... DROP CONSTRAINT
+	// which crashes startup with ERROR 3940. MySQL (all versions) and SQLite go straight through DropIndex.
+	isPostgres := DB.Dialector != nil && DB.Dialector.Name() == "postgres"
+	if isPostgres && DB.Migrator().HasConstraint(&AgentProfitRecord{}, "uk_apr_source_event_key") {
+		if err := DB.Migrator().DropConstraint(&AgentProfitRecord{}, "uk_apr_source_event_key"); err != nil {
+			return fmt.Errorf("drop legacy uk_apr_source_event_key constraint: %w", err)
+		}
+	}
+	if DB.Migrator().HasIndex(&AgentProfitRecord{}, "uk_apr_source_event_key") {
+		if err := DB.Migrator().DropIndex(&AgentProfitRecord{}, "uk_apr_source_event_key"); err != nil {
+			return fmt.Errorf("drop legacy uk_apr_source_event_key index: %w", err)
+		}
+	}
+
+	// Pure-Go batched idempotent backfill for legacy L1 agents (zero dialect-specific CONCAT/||).
+	const backfillBatchSize = 200
+	for {
+		var legacyIDs []int64
+		if err := DB.Model(&Agent{}).
+			Where("root_agent_id = 0 OR ancestor_path = '' OR level <= 0").
+			Order("id asc").
+			Limit(backfillBatchSize).
+			Pluck("id", &legacyIDs).Error; err != nil {
+			return fmt.Errorf("scan legacy agents for hierarchy backfill: %w", err)
+		}
+		if len(legacyIDs) == 0 {
+			break
+		}
+		if err := DB.Transaction(func(tx *gorm.DB) error {
+			for _, id := range legacyIDs {
+				if err := tx.Model(&Agent{}).Where("id = ?", id).Updates(map[string]any{
+					"level":           1,
+					"parent_agent_id": 0,
+					"root_agent_id":   id,
+					"ancestor_path":   fmt.Sprintf("/%d/", id),
+				}).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return fmt.Errorf("backfill legacy agents hierarchy: %w", err)
+		}
+		if len(legacyIDs) < backfillBatchSize {
+			break
+		}
+	}
+
+	// Idempotent backfill for legacy agent_profit_records.source_agent_id (0 UPDATEs on Pass 2).
+	var legacyProfitCount int64
+	if err := DB.Model(&AgentProfitRecord{}).Where("source_agent_id = 0").Count(&legacyProfitCount).Error; err != nil {
+		return fmt.Errorf("count legacy agent_profit_records: %w", err)
+	}
+	if legacyProfitCount > 0 {
+		if err := DB.Model(&AgentProfitRecord{}).
+			Where("source_agent_id = 0").
+			Update("source_agent_id", gorm.Expr("agent_id")).Error; err != nil {
+			return fmt.Errorf("backfill agent_profit_records.source_agent_id: %w", err)
+		}
+	}
+
+	return nil
 }
 
 // InitAgentDialectCols synchronizes dialect-specific column identifiers
@@ -262,12 +388,64 @@ func NormalizeStringList(items []string) StringListJSON {
 	return StringListJSON(out)
 }
 
-func isSubsetOfStrings(parent, child []string) bool {
-	if len(parent) == 0 || len(child) == 0 {
+// IntersectAllowedPolicy intersects multiple whitelist layers monotonically.
+// Any non-empty layer sets restricted=true; an empty intersection with
+// restricted=true is strictly Fail-Close (deny all), never falling back to unrestricted.
+func IntersectAllowedPolicy(layers ...[]string) (allowed []string, restricted bool) {
+	var current map[string]struct{}
+	for _, layer := range layers {
+		if len(layer) == 0 {
+			continue
+		}
+		if !restricted {
+			restricted = true
+			current = make(map[string]struct{}, len(layer))
+			for _, item := range layer {
+				if v := strings.TrimSpace(item); v != "" {
+					current[v] = struct{}{}
+				}
+			}
+			continue
+		}
+		if len(current) == 0 {
+			continue
+		}
+		next := make(map[string]struct{}, min(len(current), len(layer)))
+		for _, item := range layer {
+			v := strings.TrimSpace(item)
+			if _, ok := current[v]; ok {
+				next[v] = struct{}{}
+			}
+		}
+		current = next
+	}
+	if !restricted {
+		return nil, false
+	}
+	if len(current) == 0 {
+		return nil, true
+	}
+	out := make([]string, 0, len(current))
+	for item := range current {
+		out = append(out, item)
+	}
+	slices.Sort(out)
+	return out, true
+}
+
+// IsSubsetOfPolicy checks whether child is allowed under a parent policy
+// (parentAllowed, parentRestricted). Empty child means "inherit parent policy".
+// When parentRestricted is true and parentAllowed is empty (Fail-Close), any
+// non-empty child is rejected.
+func IsSubsetOfPolicy(parentAllowed []string, parentRestricted bool, child []string) bool {
+	if !parentRestricted || len(child) == 0 {
 		return true
 	}
-	allowed := make(map[string]struct{}, len(parent))
-	for _, item := range parent {
+	if len(parentAllowed) == 0 {
+		return false
+	}
+	allowed := make(map[string]struct{}, len(parentAllowed))
+	for _, item := range parentAllowed {
 		allowed[item] = struct{}{}
 	}
 	for _, item := range child {
@@ -276,6 +454,217 @@ func isSubsetOfStrings(parent, child []string) bool {
 		}
 	}
 	return true
+}
+
+// ResolveEffectiveAgentStatus computes the strictest status along an ancestor
+// chain: Disabled(3) > Suspended(2) > Active(1).
+func ResolveEffectiveAgentStatus(chain []*Agent) int {
+	effective := AgentStatusActive
+	for _, a := range chain {
+		if a == nil {
+			continue
+		}
+		if a.Status == AgentStatusDisabled {
+			return AgentStatusDisabled
+		}
+		if a.Status == AgentStatusSuspended && effective < AgentStatusSuspended {
+			effective = AgentStatusSuspended
+		}
+	}
+	return effective
+}
+
+// ResolveEffectiveAgentWhitelist computes the monotonic intersection of
+// AllowedModels and AllowedGroups across an ancestor chain.
+func ResolveEffectiveAgentWhitelist(chain []*Agent) (models []string, modelsRestricted bool, groups []string, groupsRestricted bool) {
+	modelLayers := make([][]string, 0, len(chain))
+	groupLayers := make([][]string, 0, len(chain))
+	for _, a := range chain {
+		if a == nil {
+			continue
+		}
+		modelLayers = append(modelLayers, a.AllowedModels)
+		groupLayers = append(groupLayers, a.AllowedGroups)
+	}
+	models, modelsRestricted = IntersectAllowedPolicy(modelLayers...)
+	groups, groupsRestricted = IntersectAllowedPolicy(groupLayers...)
+	return models, modelsRestricted, groups, groupsRestricted
+}
+
+// ResolveEffectiveDefaultWholesaleRatio computes the monotonic default
+// wholesale ratio floor along an ancestor chain: max(W1, W2, ...).
+func ResolveEffectiveDefaultWholesaleRatio(chain []*Agent) decimal.Decimal {
+	floor := decimal.Zero
+	for _, a := range chain {
+		if a == nil {
+			continue
+		}
+		r, err := a.DefaultWholesaleRatio.Decimal()
+		if err != nil || r.LessThanOrEqual(decimal.Zero) {
+			r = decimal.NewFromInt(1)
+		}
+		if r.GreaterThan(floor) {
+			floor = r
+		}
+	}
+	if floor.LessThanOrEqual(decimal.Zero) {
+		return decimal.NewFromInt(1)
+	}
+	return floor
+}
+
+// ParseAncestorPathIDs extracts ordered agent IDs from a materialized path
+// such as "/10/25/42/".
+func ParseAncestorPathIDs(path string) []int64 {
+	trimmed := strings.Trim(strings.TrimSpace(path), "/")
+	if trimmed == "" {
+		return nil
+	}
+	var ids []int64
+	seen := make(map[int64]struct{}, AgentMaxLevel)
+	for seg := range strings.SplitSeq(trimmed, "/") {
+		id, err := strconv.ParseInt(strings.TrimSpace(seg), 10, 64)
+		if err != nil || id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// GetAgentAncestorChain returns the ordered ancestor chain [L1], [L1, L2], or
+// [L1, L2, L3] for agentID using materialized AncestorPath and a single IN query
+// (zero recursive CTEs; 100% SQLite, MySQL >= 5.7.8, and PostgreSQL >= 9.6 safe).
+func GetAgentAncestorChain(txOrDB *gorm.DB, agentID int64) ([]*Agent, error) {
+	if agentID <= 0 {
+		return nil, ErrAgentNotFound
+	}
+	db := txOrDB
+	if db == nil {
+		db = DB
+	}
+	if db == nil {
+		return nil, ErrAgentNotFound
+	}
+	var target Agent
+	if err := db.Where("id = ?", agentID).First(&target).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrAgentNotFound
+		}
+		return nil, err
+	}
+	ids := ParseAncestorPathIDs(target.AncestorPath)
+	if len(ids) == 0 || (len(ids) == 1 && ids[0] == target.ID) {
+		if target.ParentAgentID == 0 {
+			return []*Agent{&target}, nil
+		}
+		// Defensive fallback if AncestorPath was unpopulated on a non-root row.
+		ids = []int64{target.ID}
+		curParent := target.ParentAgentID
+		for range AgentMaxLevel - 1 {
+			if curParent <= 0 {
+				break
+			}
+			var parent Agent
+			if err := db.Where("id = ?", curParent).First(&parent).Error; err != nil {
+				return nil, err
+			}
+			ids = append(ids, parent.ID)
+			curParent = parent.ParentAgentID
+		}
+	} else if !slices.Contains(ids, target.ID) {
+		ids = append(ids, target.ID)
+	}
+
+	var rows []*Agent
+	if err := db.Where("id IN ?", ids).Order("level asc, id asc").Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, ErrAgentNotFound
+	}
+	return rows, nil
+}
+
+// ListDescendantAgents returns all descendant agents of agent (excluding agent
+// itself) ordered by level ASC, id ASC without recursive CTEs.
+func ListDescendantAgents(txOrDB *gorm.DB, agent *Agent) ([]*Agent, error) {
+	if agent == nil || agent.ID <= 0 {
+		return nil, nil
+	}
+	if agent.EffectiveLevel() >= AgentMaxLevel {
+		return nil, nil
+	}
+	db := txOrDB
+	if db == nil {
+		db = DB
+	}
+	if db == nil {
+		return nil, nil
+	}
+	var rows []*Agent
+	if agent.EffectiveLevel() == 1 {
+		if err := db.Where("root_agent_id = ? AND id <> ?", agent.ID, agent.ID).
+			Order("level asc, id asc").
+			Find(&rows).Error; err != nil {
+			return nil, err
+		}
+		return rows, nil
+	}
+	pathPrefix := agent.EffectiveAncestorPath() + "%"
+	if err := db.Where("ancestor_path LIKE ? AND id <> ?", pathPrefix, agent.ID).
+		Order("level asc, id asc").
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+// ListAgentTree returns all agents belonging to the L1 rootAgentID tree
+// (including L1 itself), ordered by level ASC, id ASC.
+func ListAgentTree(txOrDB *gorm.DB, rootAgentID int64) ([]*Agent, error) {
+	if rootAgentID <= 0 {
+		return nil, ErrAgentNotFound
+	}
+	db := txOrDB
+	if db == nil {
+		db = DB
+	}
+	if db == nil {
+		return nil, ErrAgentNotFound
+	}
+	var rows []*Agent
+	if err := db.Where("root_agent_id = ?", rootAgentID).
+		Order("level asc, id asc").
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+// ListDirectChildAgents returns direct child agents of parentAgentID ordered by id ASC.
+func ListDirectChildAgents(txOrDB *gorm.DB, parentAgentID int64) ([]*Agent, error) {
+	if parentAgentID <= 0 {
+		return nil, nil
+	}
+	db := txOrDB
+	if db == nil {
+		db = DB
+	}
+	if db == nil {
+		return nil, nil
+	}
+	var rows []*Agent
+	if err := db.Where("parent_agent_id = ?", parentAgentID).
+		Order("id asc").
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	return rows, nil
 }
 
 func GetAgentByID(id int64) (*Agent, error) {
@@ -437,6 +826,9 @@ type CreateAgentParams struct {
 	LogoURL                       string
 	FooterHTML                    string
 	ContactInfo                   string
+	ParentAgent                   *Agent
+	AllowCreateSubAgent           *int
+	MaxSubAgents                  *int
 	DefaultWholesaleRatio         decimal.Decimal
 	DefaultWholesaleRatioExplicit bool
 	AllowedModels                 []string
@@ -444,6 +836,7 @@ type CreateAgentParams struct {
 	DefaultSubUserGroup           string
 	AllowSelfRegister             int
 	AllowSubOnlineTopUp           *bool
+	AllowSelfOnlineTopUp          *bool
 	EnforceAPIHostIsolation       int
 	RegisterWelcomeQuota          int64
 	MaxSubUsers                   int
@@ -550,11 +943,45 @@ func checkExistingUserAgentEligibilityTx(tx *gorm.DB, targetUser *User, now int6
 // and its day-0 initial balance ledger inside an active transaction where
 // targetUser has already been locked and validated.
 func createAgentEntityForUserTx(tx *gorm.DB, targetUser *User, params CreateAgentParams, prefix string, ratio decimal.Decimal, name string, brandName string, defaultGroup string, now int64) (*Agent, error) {
+	level := 1
+	var parentAgentID int64
+	var rootAgentID int64
+	if params.ParentAgent != nil {
+		if params.ParentAgent.EffectiveLevel() >= AgentMaxLevel {
+			return nil, ErrAgentMaxLevelExceeded
+		}
+		level = params.ParentAgent.EffectiveLevel() + 1
+		parentAgentID = params.ParentAgent.ID
+		rootAgentID = params.ParentAgent.EffectiveRootAgentID()
+	}
+
+	if params.MaxSubAgents != nil && *params.MaxSubAgents < 0 {
+		return nil, newAgentValidationError("Max sub-agents cannot be negative")
+	}
+	allowCreateSubAgent := 0
+	maxSubAgents := 0
+	if level < AgentMaxLevel {
+		if params.AllowCreateSubAgent != nil && *params.AllowCreateSubAgent != 0 {
+			allowCreateSubAgent = 1
+			if params.MaxSubAgents != nil {
+				maxSubAgents = *params.MaxSubAgents
+			} else {
+				maxSubAgents = DefaultMaxSubAgents
+			}
+		} else if params.MaxSubAgents != nil && *params.MaxSubAgents > 0 {
+			maxSubAgents = *params.MaxSubAgents
+		}
+	}
+
 	initialWallet := int64(targetUser.Quota)
 	initialUsed := int64(targetUser.UsedQuota)
 	disableSubOnlineTopUp := 0
 	if params.AllowSubOnlineTopUp != nil && !*params.AllowSubOnlineTopUp {
 		disableSubOnlineTopUp = 1
+	}
+	disableSelfOnlineTopUp := 0
+	if params.AllowSelfOnlineTopUp != nil && !*params.AllowSelfOnlineTopUp {
+		disableSelfOnlineTopUp = 1
 	}
 
 	createdAgent := Agent{
@@ -562,6 +989,12 @@ func createAgentEntityForUserTx(tx *gorm.DB, targetUser *User, params CreateAgen
 		Code:                    "AG-" + strings.ToUpper(common.GetRandomString(8)),
 		Name:                    name,
 		Status:                  AgentStatusActive,
+		ParentAgentID:           parentAgentID,
+		RootAgentID:             rootAgentID,
+		Level:                   level,
+		AncestorPath:            "",
+		AllowCreateSubAgent:     allowCreateSubAgent,
+		MaxSubAgents:            maxSubAgents,
 		SubdomainPrefix:         prefix,
 		BrandName:               brandName,
 		LogoURL:                 strings.TrimSpace(params.LogoURL),
@@ -574,6 +1007,7 @@ func createAgentEntityForUserTx(tx *gorm.DB, targetUser *User, params CreateAgen
 		DefaultSubUserGroup:     defaultGroup,
 		AllowSelfRegister:       boolInt(params.AllowSelfRegister != 0),
 		DisableSubOnlineTopUp:   disableSubOnlineTopUp,
+		DisableSelfOnlineTopUp:  disableSelfOnlineTopUp,
 		EnforceAPIHostIsolation: boolInt(params.EnforceAPIHostIsolation != 0),
 		RegisterWelcomeQuota:    params.RegisterWelcomeQuota,
 		MaxSubUsers:             params.MaxSubUsers,
@@ -588,9 +1022,27 @@ func createAgentEntityForUserTx(tx *gorm.DB, targetUser *User, params CreateAgen
 	}
 
 	canonicalCode := "AG-" + strconv.FormatInt(10000+createdAgent.ID, 10)
-	if err := tx.Model(&Agent{}).Where("id = ?", createdAgent.ID).Update("code", canonicalCode).Error; err == nil {
-		createdAgent.Code = canonicalCode
+	var ancestorPath string
+	if params.ParentAgent == nil {
+		rootAgentID = createdAgent.ID
+		ancestorPath = fmt.Sprintf("/%d/", createdAgent.ID)
+	} else {
+		ancestorPath = fmt.Sprintf("%s%d/", params.ParentAgent.EffectiveAncestorPath(), createdAgent.ID)
 	}
+	if err := tx.Model(&Agent{}).Where("id = ?", createdAgent.ID).Updates(map[string]any{
+		"code":            canonicalCode,
+		"level":           level,
+		"parent_agent_id": parentAgentID,
+		"root_agent_id":   rootAgentID,
+		"ancestor_path":   ancestorPath,
+	}).Error; err != nil {
+		return nil, err
+	}
+	createdAgent.Code = canonicalCode
+	createdAgent.Level = level
+	createdAgent.ParentAgentID = parentAgentID
+	createdAgent.RootAgentID = rootAgentID
+	createdAgent.AncestorPath = ancestorPath
 
 	defaultTpl := AgentPricingTemplate{
 		AgentID:            createdAgent.ID,
@@ -759,7 +1211,7 @@ func CreateAgentTx(params CreateAgentParams) (*Agent, *User, error) {
 		initAgentUserSidebarConfig(&targetUser)
 		_ = updateUserCache(targetUser)
 	}
-	BumpSyncTopic(SyncTopicAgents)
+	notifyAgentsChanged(false)
 	return createdAgent, &targetUser, nil
 }
 
@@ -779,6 +1231,9 @@ type UpdateAgentParams struct {
 	DefaultTemplateID       *int64
 	AllowSelfRegister       *int
 	AllowSubOnlineTopUp     *bool
+	AllowSelfOnlineTopUp    *bool
+	AllowCreateSubAgent     *int
+	MaxSubAgents            *int
 	EnforceAPIHostIsolation *int
 	RegisterWelcomeQuota    *int64
 	MaxSubUsers             *int
@@ -786,6 +1241,15 @@ type UpdateAgentParams struct {
 }
 
 func UpdateAgentTx(agentID int64, params UpdateAgentParams) (*Agent, *Agent, error) {
+	before, after, _, err := UpdateAgentTxWithAffected(agentID, params)
+	return before, after, err
+}
+
+// UpdateAgentTxWithAffected updates an agent atomically and, when transitioning
+// to Disabled, cascades session revocation and token cache invalidation across
+// the entire descendant subtree (all descendant agents and all their sub-users),
+// returning the deduplicated list of affected user IDs.
+func UpdateAgentTxWithAffected(agentID int64, params UpdateAgentParams) (*Agent, *Agent, []int, error) {
 	var before Agent
 	var after Agent
 	now := common.GetTimestamp()
@@ -818,10 +1282,56 @@ func UpdateAgentTx(agentID int64, params UpdateAgentParams) (*Agent, *Agent, err
 			after.Status = st
 			updates["status"] = st
 			if st == AgentStatusDisabled && before.Status != AgentStatusDisabled {
+				seenUsers := map[int]struct{}{before.UserID: {}}
 				revokeUserIDs = append(revokeUserIDs, before.UserID)
+				affectedAgentIDs := []int64{before.ID}
+
+				descendants, descErr := ListDescendantAgents(tx, &before)
+				if descErr != nil {
+					return descErr
+				}
+				if len(descendants) > 0 {
+					descIDs := make([]int64, 0, len(descendants))
+					for _, d := range descendants {
+						if d == nil {
+							continue
+						}
+						if d.ID > before.ID {
+							descIDs = append(descIDs, d.ID)
+						} else if d.ID != before.ID {
+							affectedAgentIDs = append(affectedAgentIDs, d.ID)
+							if _, ok := seenUsers[d.UserID]; !ok {
+								seenUsers[d.UserID] = struct{}{}
+								revokeUserIDs = append(revokeUserIDs, d.UserID)
+							}
+						}
+					}
+					if len(descIDs) > 0 {
+						slices.Sort(descIDs)
+						var lockedDesc []Agent
+						if err := lockForUpdate(tx).Where("id IN ?", descIDs).Order("id asc").Find(&lockedDesc).Error; err != nil {
+							return err
+						}
+						for i := range lockedDesc {
+							d := lockedDesc[i]
+							affectedAgentIDs = append(affectedAgentIDs, d.ID)
+							if _, ok := seenUsers[d.UserID]; !ok {
+								seenUsers[d.UserID] = struct{}{}
+								revokeUserIDs = append(revokeUserIDs, d.UserID)
+							}
+						}
+					}
+				}
+
 				var subIDs []int
-				if err := tx.Model(&AgentSubUser{}).Where("agent_id = ?", agentID).Pluck("user_id", &subIDs).Error; err == nil {
-					revokeUserIDs = append(revokeUserIDs, subIDs...)
+				if err := tx.Model(&AgentSubUser{}).Where("agent_id IN ?", affectedAgentIDs).Pluck("user_id", &subIDs).Error; err != nil {
+					return err
+				}
+				for _, uid := range subIDs {
+					if _, ok := seenUsers[uid]; !ok {
+						seenUsers[uid] = struct{}{}
+						revokeUserIDs = append(revokeUserIDs, uid)
+					}
 				}
 			}
 		}
@@ -868,15 +1378,47 @@ func UpdateAgentTx(agentID int64, params UpdateAgentParams) (*Agent, *Agent, err
 			if r.LessThan(minAgentWholesaleRatio) || r.GreaterThan(decimal.NewFromInt(100)) {
 				return newAgentValidationError("Wholesale ratio must be between 0.000001 and 100")
 			}
+			if before.EffectiveLevel() > 1 && before.ParentAgentID > 0 {
+				parentChain, chainErr := GetAgentAncestorChain(tx, before.ParentAgentID)
+				if chainErr != nil {
+					return chainErr
+				}
+				parentFloor := ResolveEffectiveDefaultWholesaleRatio(parentChain)
+				if r.LessThan(parentFloor) {
+					return ErrAgentWholesaleBelowParent
+				}
+			}
 			after.DefaultWholesaleRatio = FormatDecimalString(r)
 			updates["default_wholesale_ratio"] = after.DefaultWholesaleRatio
 		}
 		if params.AllowedModels != nil {
-			after.AllowedModels = NormalizeStringList(*params.AllowedModels)
+			normModels := NormalizeStringList(*params.AllowedModels)
+			if before.EffectiveLevel() > 1 && before.ParentAgentID > 0 {
+				parentChain, chainErr := GetAgentAncestorChain(tx, before.ParentAgentID)
+				if chainErr != nil {
+					return chainErr
+				}
+				pModels, pRestricted, _, _ := ResolveEffectiveAgentWhitelist(parentChain)
+				if !IsSubsetOfPolicy(pModels, pRestricted, normModels) {
+					return ErrAgentWhitelistExceedsParent
+				}
+			}
+			after.AllowedModels = normModels
 			updates["allowed_models"] = after.AllowedModels
 		}
 		if params.AllowedGroups != nil {
-			after.AllowedGroups = NormalizeStringList(*params.AllowedGroups)
+			normGroups := NormalizeStringList(*params.AllowedGroups)
+			if before.EffectiveLevel() > 1 && before.ParentAgentID > 0 {
+				parentChain, chainErr := GetAgentAncestorChain(tx, before.ParentAgentID)
+				if chainErr != nil {
+					return chainErr
+				}
+				_, _, pGroups, pRestricted := ResolveEffectiveAgentWhitelist(parentChain)
+				if !IsSubsetOfPolicy(pGroups, pRestricted, normGroups) {
+					return ErrAgentWhitelistExceedsParent
+				}
+			}
+			after.AllowedGroups = normGroups
 			updates["allowed_groups"] = after.AllowedGroups
 		}
 		if params.DefaultSubUserGroup != nil {
@@ -888,7 +1430,21 @@ func UpdateAgentTx(agentID int64, params UpdateAgentParams) (*Agent, *Agent, err
 			updates["default_sub_user_group"] = g
 		}
 		if params.AllowedGroups != nil || params.DefaultSubUserGroup != nil {
-			if len(after.AllowedGroups) > 0 && !slices.Contains(after.AllowedGroups, after.DefaultSubUserGroup) {
+			groupLayers := make([][]string, 0, AgentMaxLevel)
+			if before.EffectiveLevel() > 1 && before.ParentAgentID > 0 {
+				parentChain, chainErr := GetAgentAncestorChain(tx, before.ParentAgentID)
+				if chainErr != nil {
+					return chainErr
+				}
+				for _, a := range parentChain {
+					if a != nil {
+						groupLayers = append(groupLayers, a.AllowedGroups)
+					}
+				}
+			}
+			groupLayers = append(groupLayers, after.AllowedGroups)
+			effGroups, groupsRestricted := IntersectAllowedPolicy(groupLayers...)
+			if groupsRestricted && !slices.Contains(effGroups, after.DefaultSubUserGroup) {
 				return newAgentValidationError("Default sub-user group must be included in allowed groups")
 			}
 		}
@@ -915,6 +1471,42 @@ func UpdateAgentTx(agentID int64, params UpdateAgentParams) (*Agent, *Agent, err
 			disabled := boolInt(!*params.AllowSubOnlineTopUp)
 			after.DisableSubOnlineTopUp = disabled
 			updates["disable_sub_online_topup"] = disabled
+		}
+		if params.AllowSelfOnlineTopUp != nil {
+			disabled := boolInt(!*params.AllowSelfOnlineTopUp)
+			after.DisableSelfOnlineTopUp = disabled
+			updates["disable_self_online_topup"] = disabled
+		}
+		if params.AllowCreateSubAgent != nil {
+			v := boolInt(*params.AllowCreateSubAgent != 0)
+			if before.EffectiveLevel() >= AgentMaxLevel {
+				if v != 0 {
+					return ErrAgentMaxLevelExceeded
+				}
+				after.AllowCreateSubAgent = 0
+				after.MaxSubAgents = 0
+				updates["allow_create_sub_agent"] = 0
+				updates["max_sub_agents"] = 0
+			} else {
+				after.AllowCreateSubAgent = v
+				updates["allow_create_sub_agent"] = v
+				if v != 0 && params.MaxSubAgents == nil && after.MaxSubAgents <= 0 {
+					after.MaxSubAgents = DefaultMaxSubAgents
+					updates["max_sub_agents"] = DefaultMaxSubAgents
+				}
+			}
+		}
+		if params.MaxSubAgents != nil {
+			if *params.MaxSubAgents < 0 {
+				return newAgentValidationError("Max sub-agents cannot be negative")
+			}
+			if before.EffectiveLevel() >= AgentMaxLevel {
+				after.MaxSubAgents = 0
+				updates["max_sub_agents"] = 0
+			} else {
+				after.MaxSubAgents = *params.MaxSubAgents
+				updates["max_sub_agents"] = *params.MaxSubAgents
+			}
 		}
 		if params.EnforceAPIHostIsolation != nil {
 			v := boolInt(*params.EnforceAPIHostIsolation != 0)
@@ -944,18 +1536,29 @@ func UpdateAgentTx(agentID int64, params UpdateAgentParams) (*Agent, *Agent, err
 		return tx.Model(&Agent{}).Where("id = ?", agentID).Updates(updates).Error
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	// P2-5: immediately revoke sessions of disabled agent and all sub-users (OWASP ASVS §3.3).
+	// P2-5 + 3-level cascade: immediately revoke sessions of disabled agent,
+	// all descendant agents, and all sub-users across the subtree (OWASP ASVS §3.3).
 	for _, uid := range revokeUserIDs {
 		_, _ = RevokeAllUserSessions(uid, "agent_disabled")
 		_ = InvalidateUserTokensCache(uid)
 	}
+	notifyAgentsChanged(params.DefaultWholesaleRatio != nil)
+	return &before, &after, revokeUserIDs, nil
+}
+
+func notifyAgentsChanged(pricingChanged bool) {
 	BumpSyncTopic(SyncTopicAgents)
-	if params.DefaultWholesaleRatio != nil {
-		BumpSyncTopic(SyncTopicAgentPricing)
+	if OnAgentsChanged != nil {
+		OnAgentsChanged()
 	}
-	return &before, &after, nil
+	if pricingChanged {
+		BumpSyncTopic(SyncTopicAgentPricing)
+		if OnAgentPricingChanged != nil {
+			OnAgentPricingChanged()
+		}
+	}
 }
 
 // SyncAgentUserQuotaCacheDelta synchronizes a committed DB wallet delta to Redis cache.

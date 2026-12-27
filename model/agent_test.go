@@ -679,3 +679,613 @@ func TestAgentDisableSubOnlineTopUpLegacyUpgradeAndIdempotency(t *testing.T) {
 		})
 	}
 }
+
+type ddlAndUpdateCountingLogger struct {
+	alters  *atomic.Int32
+	updates *atomic.Int32
+}
+
+func (l *ddlAndUpdateCountingLogger) LogMode(logger.LogLevel) logger.Interface { return l }
+func (l *ddlAndUpdateCountingLogger) Info(context.Context, string, ...any)     {}
+func (l *ddlAndUpdateCountingLogger) Warn(context.Context, string, ...any)     {}
+func (l *ddlAndUpdateCountingLogger) Error(context.Context, string, ...any)    {}
+func (l *ddlAndUpdateCountingLogger) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
+	sql, _ := fc()
+	upper := strings.ToUpper(strings.TrimSpace(sql))
+	if strings.Contains(upper, "ALTER TABLE") {
+		l.alters.Add(1)
+	}
+	if strings.HasPrefix(upper, "UPDATE ") {
+		l.updates.Add(1)
+	}
+}
+
+func TestAgent3LevelLegacyUpgradeAndIdempotency(t *testing.T) {
+	run3LevelUpgrade := func(t *testing.T, db *gorm.DB, dbType common.DatabaseType, alterCount, updateCount *atomic.Int32) {
+		t.Helper()
+		oldDB := DB
+		oldRedis := common.RedisEnabled
+		oldMainType := common.MainDatabaseType()
+		oldCfg := agent_setting.GetConfig()
+		DB = db
+		common.RedisEnabled = false
+		common.SetMainDatabaseType(dbType)
+		initCol()
+		agent_setting.SetConfig(agent_setting.Config{Enabled: true, RootDomain: "28.al", PrimaryDomain: "new.28.al"})
+		t.Cleanup(func() {
+			DB = oldDB
+			common.RedisEnabled = oldRedis
+			common.SetMainDatabaseType(oldMainType)
+			initCol()
+			agent_setting.SetConfig(oldCfg)
+		})
+
+		require.NoError(t, db.AutoMigrate(&User{}, &UserSession{}, &SystemTask{}))
+		_ = db.Migrator().DropTable(
+			&AgentApplication{},
+			&AgentAuditLog{},
+			&AgentProfitRecord{},
+			&AgentLedger{},
+			&AgentPriceRule{},
+			&AgentPricingTemplate{},
+			&AgentSubUser{},
+			&Agent{},
+		)
+
+		// 1. Seed legacy single-level origin/main schema (agents without 3-level cols,
+		// agent_profit_records with legacy single-column uniqueIndex uk_apr_source_event_key,
+		// agent_ledger without related_agent_id).
+		type LegacyAgentV1 struct {
+			ID                      int64            `gorm:"primaryKey"`
+			UserID                  int              `gorm:"not null;uniqueIndex:uk_agents_user_id"`
+			Code                    string           `gorm:"type:varchar(32);not null;uniqueIndex:uk_agents_code"`
+			Name                    string           `gorm:"type:varchar(64);not null"`
+			Status                  int              `gorm:"not null;default:1;index:idx_agents_status"`
+			SubdomainPrefix         string           `gorm:"type:varchar(32);not null;uniqueIndex:uk_agents_subdomain_prefix"`
+			BrandName               string           `gorm:"type:varchar(64);not null;default:''"`
+			LogoURL                 string           `gorm:"type:varchar(512);not null;default:''"`
+			FooterHTML              string           `gorm:"type:text"`
+			ContactInfo             string           `gorm:"type:varchar(255);not null;default:''"`
+			PortalConfig            PortalConfigJSON `gorm:"type:text"`
+			DefaultWholesaleRatio   DecimalString    `gorm:"type:decimal(18,6);not null;default:1.000000"`
+			AllowedModels           StringListJSON   `gorm:"type:text"`
+			AllowedGroups           StringListJSON   `gorm:"type:text"`
+			DefaultSubUserGroup     string           `gorm:"type:varchar(64);not null;default:'default'"`
+			DefaultTemplateID       int64            `gorm:"not null;default:0"`
+			AllowSelfRegister       int              `gorm:"not null;default:1"`
+			DisableSubOnlineTopUp   int              `gorm:"column:disable_sub_online_topup;type:int;not null;default:0"`
+			EnforceAPIHostIsolation int              `gorm:"not null;default:0"`
+			RegisterWelcomeQuota    int64            `gorm:"type:bigint;not null;default:0"`
+			MaxSubUsers             int              `gorm:"not null;default:500"`
+			InitialWalletQuota      int64            `gorm:"type:bigint;not null;default:0"`
+			InitialUsedQuota        int64            `gorm:"type:bigint;not null;default:0"`
+			Remark                  string           `gorm:"type:varchar(255);not null;default:''"`
+			CreatedAt               int64            `gorm:"type:bigint;not null;index"`
+			UpdatedAt               int64            `gorm:"type:bigint;not null"`
+		}
+		type LegacyProfitV1 struct {
+			ID                 int64         `gorm:"primaryKey"`
+			SourceEventKey     string        `gorm:"type:varchar(128);not null;uniqueIndex:uk_apr_source_event_key"`
+			SourceLogID        int64         `gorm:"type:bigint;not null;default:0;index:idx_apr_source_log_id"`
+			SourceRequestID    string        `gorm:"type:varchar(64);not null;default:'';index:idx_apr_request_id"`
+			SourceTaskID       string        `gorm:"type:varchar(191);not null;default:'';index:idx_apr_task_id"`
+			AgentID            int64         `gorm:"not null;index:idx_apr_agent_status_settle,priority:1"`
+			SubUserID          int           `gorm:"not null;index:idx_apr_sub_created,priority:1"`
+			ModelName          string        `gorm:"type:varchar(128);not null;index"`
+			IsAsyncTask        int           `gorm:"not null;default:0"`
+			UpstreamGroupRatio DecimalString `gorm:"type:decimal(18,6);not null;default:1.000000"`
+			WholesaleRatio     DecimalString `gorm:"type:decimal(18,6);not null"`
+			RetailRatio        DecimalString `gorm:"type:decimal(18,6);not null"`
+			PricingSnapshot    JSONText      `gorm:"type:text"`
+			RetailQuota        int64         `gorm:"type:bigint;not null;default:0"`
+			WholesaleQuota     int64         `gorm:"type:bigint;not null;default:0"`
+			ProfitQuota        int64         `gorm:"type:bigint;not null;default:0"`
+			Status             string        `gorm:"type:varchar(16);not null;index:idx_apr_agent_status_settle,priority:2"`
+			SettleEligible     int           `gorm:"not null;default:0;index:idx_apr_agent_status_settle,priority:3"`
+			SettleAfter        int64         `gorm:"type:bigint;not null;default:0;index:idx_apr_agent_status_settle,priority:4"`
+			SettledAt          int64         `gorm:"type:bigint;not null;default:0"`
+			SettlementBatchID  string        `gorm:"type:varchar(64);not null;default:'';index"`
+			LedgerID           int64         `gorm:"type:bigint;not null;default:0"`
+			ReversedAt         int64         `gorm:"type:bigint;not null;default:0"`
+			ReverseReason      string        `gorm:"type:varchar(255);not null;default:''"`
+			ReverseLedgerID    int64         `gorm:"type:bigint;not null;default:0"`
+			CreatedAt          int64         `gorm:"type:bigint;not null;index:idx_apr_sub_created,priority:2"`
+			UpdatedAt          int64         `gorm:"type:bigint;not null"`
+		}
+		type LegacyLedgerV1 struct {
+			ID               int64  `gorm:"primaryKey"`
+			IdempotencyKey   string `gorm:"type:varchar(128);not null;uniqueIndex:uk_al_idempotency_key"`
+			AgentID          int64  `gorm:"not null;index:idx_al_agent_created,priority:1;index:idx_al_agent_type,priority:1"`
+			SubUserID        int    `gorm:"not null;default:0;index:idx_al_sub_user"`
+			Type             string `gorm:"type:varchar(32);not null;index:idx_al_agent_type,priority:2"`
+			Amount           int64  `gorm:"type:bigint;not null"`
+			AgentQuotaBefore int64  `gorm:"type:bigint;not null"`
+			AgentQuotaAfter  int64  `gorm:"type:bigint;not null"`
+			SubQuotaBefore   int64  `gorm:"type:bigint;not null;default:0"`
+			SubQuotaAfter    int64  `gorm:"type:bigint;not null;default:0"`
+			OperatorUserID   int    `gorm:"not null;default:0"`
+			OperatorRole     string `gorm:"type:varchar(16);not null;default:'system'"`
+			RefID            string `gorm:"type:varchar(128);not null;default:'';index"`
+			Remark           string `gorm:"type:varchar(255);not null;default:''"`
+			CreatedAt        int64  `gorm:"type:bigint;not null;index:idx_al_agent_created,priority:2"`
+		}
+
+		require.NoError(t, db.Table("agents").AutoMigrate(&LegacyAgentV1{}))
+		require.NoError(t, db.Table("agent_profit_records").AutoMigrate(&LegacyProfitV1{}))
+		require.NoError(t, db.Table("agent_ledger").AutoMigrate(&LegacyLedgerV1{}))
+		assert.True(t, db.Migrator().HasIndex(&AgentProfitRecord{}, "uk_apr_source_event_key"))
+
+		legA := LegacyAgentV1{
+			UserID: 7101, Code: "AG-10001", Name: "Legacy L1 A", Status: AgentStatusActive,
+			SubdomainPrefix: "legl1a", DefaultWholesaleRatio: "0.800000", DefaultSubUserGroup: "default",
+			AllowSelfRegister: 1, MaxSubUsers: 500, CreatedAt: 1700000000, UpdatedAt: 1700000000,
+		}
+		legB := LegacyAgentV1{
+			UserID: 7102, Code: "AG-10002", Name: "Legacy L1 B", Status: AgentStatusActive,
+			SubdomainPrefix: "legl1b", DefaultWholesaleRatio: "0.900000", DefaultSubUserGroup: "default",
+			AllowSelfRegister: 1, MaxSubUsers: 500, CreatedAt: 1700000001, UpdatedAt: 1700000001,
+		}
+		require.NoError(t, db.Table("agents").Create(&legA).Error)
+		require.NoError(t, db.Table("agents").Create(&legB).Error)
+
+		legProfit := LegacyProfitV1{
+			SourceEventKey: "consume:legacy-req-1", AgentID: legA.ID, SubUserID: 8101,
+			ModelName: "gpt-4o", UpstreamGroupRatio: "1.000000", WholesaleRatio: "0.800000", RetailRatio: "1.200000",
+			RetailQuota: 12000, WholesaleQuota: 8000, ProfitQuota: 4000,
+			Status: AgentProfitStatusSettled, CreatedAt: 1700000010, UpdatedAt: 1700000010,
+		}
+		require.NoError(t, db.Table("agent_profit_records").Create(&legProfit).Error)
+
+		legLedger := LegacyLedgerV1{
+			IdempotencyKey: "legacy-fund-0001", AgentID: legA.ID, Type: AgentLedgerTypePlatformFund,
+			Amount: 500000, AgentQuotaBefore: 0, AgentQuotaAfter: 500000, CreatedAt: 1700000005,
+		}
+		require.NoError(t, db.Table("agent_ledger").Create(&legLedger).Error)
+
+		// 2. Pass 1 migration upgrades schema, drops uk_apr_source_event_key, creates uk_apr_event_agent,
+		// and backfills legacy L1 agents & profit rows.
+		require.NoError(t, migrateAgentTables())
+
+		assert.False(t, db.Migrator().HasIndex(&AgentProfitRecord{}, "uk_apr_source_event_key"), "legacy single-column unique index must be dropped")
+		assert.False(t, db.Migrator().HasConstraint(&AgentProfitRecord{}, "uk_apr_source_event_key"), "legacy single-column unique constraint must be dropped")
+		assert.True(t, db.Migrator().HasIndex(&AgentProfitRecord{}, "uk_apr_event_agent"), "composite unique index uk_apr_event_agent must exist")
+
+		upgradedA, err := GetAgentByID(legA.ID)
+		require.NoError(t, err)
+		assert.Equal(t, 1, upgradedA.Level)
+		assert.Equal(t, int64(0), upgradedA.ParentAgentID)
+		assert.Equal(t, legA.ID, upgradedA.RootAgentID)
+		assert.Equal(t, fmt.Sprintf("/%d/", legA.ID), upgradedA.AncestorPath)
+		assert.Equal(t, 0, upgradedA.AllowCreateSubAgent)
+		assert.Equal(t, 0, upgradedA.MaxSubAgents)
+		assert.Equal(t, 0, upgradedA.DisableSelfOnlineTopUp)
+		assert.True(t, upgradedA.AllowsSelfOnlineTopUp())
+
+		upgradedB, err := GetAgentByID(legB.ID)
+		require.NoError(t, err)
+		assert.Equal(t, fmt.Sprintf("/%d/", legB.ID), upgradedB.AncestorPath)
+		assert.Equal(t, legB.ID, upgradedB.RootAgentID)
+
+		var upgradedProfit AgentProfitRecord
+		require.NoError(t, db.Where("id = ?", legProfit.ID).First(&upgradedProfit).Error)
+		assert.Equal(t, legA.ID, upgradedProfit.SourceAgentID)
+		assert.Equal(t, int64(0), upgradedProfit.ChildAgentID)
+		assert.Equal(t, 1, upgradedProfit.BeneficiaryLevel)
+		assert.Equal(t, AgentConsumeSourceSubUser, upgradedProfit.ConsumeSource)
+		assert.Equal(t, 1, upgradedProfit.IsLeafHop)
+
+		// Verify composite uniqueness: 3 hops with SAME source_event_key and DISTINCT agent_ids succeed,
+		// while duplicating (source_event_key, agent_id) fails.
+		for idx, aid := range []int64{legA.ID, legB.ID, 9999} {
+			rec := AgentProfitRecord{
+				SourceEventKey: "consume:multi-hop-event-1", AgentID: aid, SourceAgentID: 9999,
+				BeneficiaryLevel: idx + 1, ConsumeSource: AgentConsumeSourceSubUser,
+				IsLeafHop: boolInt(idx == 2), SubUserID: 8888, ModelName: "gpt-4o",
+				UpstreamGroupRatio: "1.000000", WholesaleRatio: "1.000000", RetailRatio: "1.200000",
+				Status: AgentProfitStatusPending, CreatedAt: 1700000020, UpdatedAt: 1700000020,
+			}
+			affected, insertErr := InsertAgentProfitRecordIdempotent(db, &rec)
+			require.NoError(t, insertErr)
+			assert.Equal(t, int64(1), affected)
+		}
+		// Verify explicit IsLeafHop=0 persisted faithfully (not silently turned into 1 by default:1).
+		var overrideRow AgentProfitRecord
+		require.NoError(t, db.Where("source_event_key = ? AND agent_id = ?", "consume:multi-hop-event-1", legA.ID).First(&overrideRow).Error)
+		assert.Equal(t, 0, overrideRow.IsLeafHop)
+
+		// Idempotent conflict check: duplicate (source_event_key, agent_id) inserts 0 rows (DoNothing)
+		// and raw Create rejects with unique constraint error.
+		dupRec := AgentProfitRecord{
+			SourceEventKey: "consume:multi-hop-event-1", AgentID: legA.ID, SourceAgentID: 9999,
+			BeneficiaryLevel: 1, ConsumeSource: AgentConsumeSourceSubUser, IsLeafHop: 0,
+			SubUserID: 8888, ModelName: "gpt-4o", UpstreamGroupRatio: "1.000000", WholesaleRatio: "1.000000",
+			RetailRatio: "1.200000", Status: AgentProfitStatusPending, CreatedAt: 1700000021, UpdatedAt: 1700000021,
+		}
+		dupAffected, dupIdemErr := InsertAgentProfitRecordIdempotent(db, &dupRec)
+		require.NoError(t, dupIdemErr)
+		assert.Equal(t, int64(0), dupAffected)
+		assert.Error(t, db.Create(&dupRec).Error, "duplicate (source_event_key, agent_id) must be rejected by uk_apr_event_agent")
+
+		// 3. Pass 2 MUST issue strictly 0 ALTER TABLE and 0 UPDATE statements!
+		alterCount.Store(0)
+		updateCount.Store(0)
+		require.NoError(t, migrateAgentTables())
+		assert.Equal(t, int32(0), alterCount.Load(), "Pass 2 migrateAgentTables must issue 0 ALTER TABLE statements")
+		assert.Equal(t, int32(0), updateCount.Load(), "Pass 2 migrateAgentTables must issue 0 UPDATE statements")
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		var alters, updates atomic.Int32
+		dsn := fmt.Sprintf("file:%s_sqlite?mode=memory&cache=shared", t.Name())
+		db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{Logger: &ddlAndUpdateCountingLogger{alters: &alters, updates: &updates}})
+		require.NoError(t, err)
+		sqlDB, err := db.DB()
+		require.NoError(t, err)
+		sqlDB.SetMaxOpenConns(1)
+		t.Cleanup(func() { _ = sqlDB.Close() })
+		run3LevelUpgrade(t, db, common.DatabaseTypeSQLite, &alters, &updates)
+	})
+
+	if pgDSN := strings.TrimSpace(os.Getenv("TEST_POSTGRES_DSN")); pgDSN != "" {
+		t.Run("postgres_simple_protocol", func(t *testing.T) {
+			var alters, updates atomic.Int32
+			db, err := gorm.Open(postgres.New(postgres.Config{
+				DSN:                  pgDSN,
+				PreferSimpleProtocol: true,
+			}), &gorm.Config{Logger: &ddlAndUpdateCountingLogger{alters: &alters, updates: &updates}})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = sqlDB.Close() })
+			run3LevelUpgrade(t, db, common.DatabaseTypePostgreSQL, &alters, &updates)
+		})
+	}
+
+	if mysqlDSN := strings.TrimSpace(os.Getenv("TEST_MYSQL_DSN")); mysqlDSN != "" {
+		t.Run("mysql", func(t *testing.T) {
+			var alters, updates atomic.Int32
+			db, err := gorm.Open(mysql.Open(mysqlDSN), &gorm.Config{Logger: &ddlAndUpdateCountingLogger{alters: &alters, updates: &updates}})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = sqlDB.Close() })
+			run3LevelUpgrade(t, db, common.DatabaseTypeMySQL, &alters, &updates)
+		})
+	}
+}
+
+func TestAgent3LevelHierarchyCreateTransferAndCascade(t *testing.T) {
+	db := setupAgentTestDB(t)
+	prev := agent_setting.GetConfig()
+	t.Cleanup(func() { agent_setting.SetConfig(prev) })
+	agent_setting.SetConfig(agent_setting.Config{Enabled: true, RootDomain: "28.al", PrimaryDomain: "new.28.al"})
+
+	// 1. Create L1 with allow_create_sub_agent disabled by default.
+	l1, l1User, err := CreateAgentTx(CreateAgentParams{
+		Username: "l1_owner", Password: "StrongPass123!", Name: "Alice L1",
+		SubdomainPrefix: "alice", DefaultWholesaleRatio: decimal.RequireFromString("0.8"),
+		AllowedModels: []string{"gpt-4o", "claude-3-5-sonnet", "o3"},
+		AllowedGroups: []string{"default", "vip"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, l1.Level)
+	assert.Equal(t, int64(0), l1.ParentAgentID)
+	assert.Equal(t, l1.ID, l1.RootAgentID)
+	assert.Equal(t, fmt.Sprintf("/%d/", l1.ID), l1.AncestorPath)
+	assert.Equal(t, 0, l1.AllowCreateSubAgent)
+	assert.Equal(t, 0, l1.MaxSubAgents)
+	assert.True(t, l1.AllowsSelfOnlineTopUp())
+
+	_, _, err = PlatformFundAgentTx(l1.ID, "fund", 10_000_000, "l1-fund-init-0001", 1, "root", "fund L1")
+	require.NoError(t, err)
+
+	// Disabled L1 cannot create L2.
+	_, _, _, err = CreateChildAgentTx(CreateChildAgentParams{
+		ParentAgentID: l1.ID, Username: "l2_blocked", Password: "StrongPass123!",
+		Name: "Blocked L2", SubdomainPrefix: "blocked2",
+		DefaultWholesaleRatio: decimal.RequireFromString("1.0"),
+	})
+	assert.ErrorIs(t, err, ErrAgentSubAgentCreationDisabled)
+
+	// Enable allow_create_sub_agent on L1 -> defaults max_sub_agents = 10, then narrow to 1 to test cap.
+	one := 1
+	_, l1Enabled, err := UpdateAgentTx(l1.ID, UpdateAgentParams{AllowCreateSubAgent: &one})
+	require.NoError(t, err)
+	assert.Equal(t, 1, l1Enabled.AllowCreateSubAgent)
+	assert.Equal(t, DefaultMaxSubAgents, l1Enabled.MaxSubAgents)
+
+	capOne := 1
+	_, _, err = UpdateAgentTx(l1.ID, UpdateAgentParams{MaxSubAgents: &capOne})
+	require.NoError(t, err)
+
+	// Reject child wholesale below parent floor (0.7 < 0.8).
+	_, _, _, err = CreateChildAgentTx(CreateChildAgentParams{
+		ParentAgentID: l1.ID, Username: "l2_loww", Password: "StrongPass123!",
+		Name: "Low W L2", SubdomainPrefix: "lowwl2",
+		DefaultWholesaleRatio: decimal.RequireFromString("0.7"),
+	})
+	assert.ErrorIs(t, err, ErrAgentWholesaleBelowParent)
+
+	// Reject child whitelist exceeding parent whitelist.
+	_, _, _, err = CreateChildAgentTx(CreateChildAgentParams{
+		ParentAgentID: l1.ID, Username: "l2_badm", Password: "StrongPass123!",
+		Name: "Bad Models L2", SubdomainPrefix: "badml2",
+		DefaultWholesaleRatio: decimal.RequireFromString("1.0"),
+		AllowedModels:         []string{"gpt-4o", "gemini-2.5-pro"},
+	})
+	assert.ErrorIs(t, err, ErrAgentWhitelistExceedsParent)
+
+	// Create L2 with atomic initial transfer 3,000,000 and allow_create_sub_agent=1.
+	l2, l2User, initLedger, err := CreateChildAgentTx(CreateChildAgentParams{
+		ParentAgentID:         l1.ID,
+		Username:              "l2_owner",
+		Password:              "StrongPass123!",
+		Name:                  "Bob L2",
+		SubdomainPrefix:       "bob",
+		DefaultWholesaleRatio: decimal.RequireFromString("1.1"),
+		AllowedModels:         []string{"gpt-4o", "claude-3-5-sonnet"},
+		AllowedGroups:         []string{"default"},
+		AllowCreateSubAgent:   &one,
+		InitialTransferQuota:  3_000_000,
+		IdempotencyKey:        "create-l2-init-0001",
+		OperatorUserID:        l1User.Id,
+		OperatorRole:          "agent",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, initLedger)
+	assert.Equal(t, 2, l2.Level)
+	assert.Equal(t, l1.ID, l2.ParentAgentID)
+	assert.Equal(t, l1.ID, l2.RootAgentID)
+	assert.Equal(t, fmt.Sprintf("/%d/%d/", l1.ID, l2.ID), l2.AncestorPath)
+	assert.Equal(t, 1, l2.AllowCreateSubAgent)
+	assert.Equal(t, DefaultMaxSubAgents, l2.MaxSubAgents)
+	assert.Equal(t, int64(0), l2.InitialWalletQuota, "child initial funding uses dual-row ledger, not agent_init_balance")
+	assert.Equal(t, 3_000_000, l2User.Quota)
+
+	// Verify child's parent_fund ledger row NEVER leaks parent's wallet balance.
+	var l2InitPeer AgentLedger
+	require.NoError(t, db.Where("idempotency_key = ?", BuildPeerIdemKey("create-l2-init-0001")).First(&l2InitPeer).Error)
+	assert.Equal(t, AgentLedgerTypeParentFund, l2InitPeer.Type)
+	assert.Equal(t, l2.ID, l2InitPeer.AgentID)
+	assert.Equal(t, l1.ID, l2InitPeer.RelatedAgentID)
+	assert.Equal(t, int64(0), l2InitPeer.SubQuotaBefore, "must NOT leak parent wallet balance")
+	assert.Equal(t, int64(0), l2InitPeer.SubQuotaAfter, "must NOT leak parent wallet balance")
+	assert.Equal(t, 37, len(BuildPeerIdemKey(strings.Repeat("x", 128))))
+
+	// L1 max_sub_agents=1 cap rejects second L2.
+	_, _, _, err = CreateChildAgentTx(CreateChildAgentParams{
+		ParentAgentID: l1.ID, Username: "l2_second", Password: "StrongPass123!",
+		Name: "Second L2", SubdomainPrefix: "second2",
+		DefaultWholesaleRatio: decimal.RequireFromString("1.1"),
+	})
+	assert.ErrorIs(t, err, ErrAgentSubAgentLimitExceeded)
+
+	// Create L3 under L2 — even if caller passes AllowCreateSubAgent=1, L3 MUST hard-enforce 0!
+	l3, l3User, _, err := CreateChildAgentTx(CreateChildAgentParams{
+		ParentAgentID:         l2.ID,
+		Username:              "l3_owner",
+		Password:              "StrongPass123!",
+		Name:                  "Carol L3",
+		SubdomainPrefix:       "carol",
+		DefaultWholesaleRatio: decimal.RequireFromString("1.4"),
+		AllowedModels:         []string{"gpt-4o"},
+		AllowCreateSubAgent:   &one,
+		InitialTransferQuota:  1_000_000,
+		IdempotencyKey:        "create-l3-init-0001",
+		OperatorUserID:        l2User.Id,
+		OperatorRole:          "agent",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 3, l3.Level)
+	assert.Equal(t, l2.ID, l3.ParentAgentID)
+	assert.Equal(t, l1.ID, l3.RootAgentID)
+	assert.Equal(t, fmt.Sprintf("/%d/%d/%d/", l1.ID, l2.ID, l3.ID), l3.AncestorPath)
+	assert.Equal(t, 0, l3.AllowCreateSubAgent, "L3 must hard-enforce allow_create_sub_agent=0")
+	assert.Equal(t, 0, l3.MaxSubAgents, "L3 must hard-enforce max_sub_agents=0")
+	assert.Equal(t, 1_000_000, l3User.Quota)
+
+	// L3 cannot create L4 and cannot enable allow_create_sub_agent.
+	_, _, _, err = CreateChildAgentTx(CreateChildAgentParams{
+		ParentAgentID: l3.ID, Username: "l4_owner", Password: "StrongPass123!",
+		Name: "Forbidden L4", SubdomainPrefix: "forbid4",
+		DefaultWholesaleRatio: decimal.RequireFromString("1.5"),
+	})
+	assert.ErrorIs(t, err, ErrAgentMaxLevelExceeded)
+	_, _, err = UpdateAgentTx(l3.ID, UpdateAgentParams{AllowCreateSubAgent: &one})
+	assert.ErrorIs(t, err, ErrAgentMaxLevelExceeded)
+
+	// Ancestor chain & descendant queries (zero recursive CTEs).
+	chainL3, err := GetAgentAncestorChain(db, l3.ID)
+	require.NoError(t, err)
+	require.Len(t, chainL3, 3)
+	assert.Equal(t, []int64{l1.ID, l2.ID, l3.ID}, []int64{chainL3[0].ID, chainL3[1].ID, chainL3[2].ID})
+
+	descL1, err := ListDescendantAgents(db, l1)
+	require.NoError(t, err)
+	require.Len(t, descL1, 2)
+	assert.Equal(t, []int64{l2.ID, l3.ID}, []int64{descL1[0].ID, descL1[1].ID})
+
+	descL2, err := ListDescendantAgents(db, l2)
+	require.NoError(t, err)
+	require.Len(t, descL2, 1)
+	assert.Equal(t, l3.ID, descL2[0].ID)
+
+	descL3, err := ListDescendantAgents(db, l3)
+	require.NoError(t, err)
+	assert.Empty(t, descL3)
+
+	// Direct-parent boundary: L1 cannot directly transfer to L3.
+	_, _, err = TransferParentChildAgentQuotaTx(l1.ID, l3.ID, "transfer", 100_000, "l1-to-l3-forbid", l1User.Id, "")
+	assert.ErrorIs(t, err, ErrAgentNotDirectParent)
+
+	// Parent<->Child transfer + idempotency replay + conflict + anti-cashout recall.
+	xfer1, replayed, err := TransferParentChildAgentQuotaTx(l1.ID, l2.ID, "transfer", 500_000, "l1-l2-xfer-0001", l1User.Id, "topup L2")
+	require.NoError(t, err)
+	assert.False(t, replayed)
+	xfer1Replay, replayed, err := TransferParentChildAgentQuotaTx(l1.ID, l2.ID, "transfer", 500_000, "l1-l2-xfer-0001", l1User.Id, "topup L2")
+	require.NoError(t, err)
+	assert.True(t, replayed)
+	assert.Equal(t, xfer1.ID, xfer1Replay.ID)
+	_, _, err = TransferParentChildAgentQuotaTx(l1.ID, l2.ID, "transfer", 600_000, "l1-l2-xfer-0001", l1User.Id, "tampered")
+	assert.ErrorIs(t, err, ErrAgentIdempotencyConflict)
+
+	// L2 receives 2,000,000 online self top-up (balance = 2,500,000 + 2,000,000 = 4,500,000; net transferred from L1 = 3,500,000).
+	require.NoError(t, db.AutoMigrate(&TopUp{}))
+	require.NoError(t, db.Create(&TopUp{
+		UserId: l2User.Id, Amount: 4, Money: 4, TradeNo: "L2-SELF-TOPUP-1",
+		PaymentMethod: "alipay", PaymentProvider: PaymentProviderEpay, Status: common.TopUpStatusPending,
+	}).Error)
+	_, err = RechargeEpay("L2-SELF-TOPUP-1", "alipay", "127.0.0.1")
+	require.NoError(t, err)
+
+	// L1 tries to recall 3,500,001 (> netTransferred 3,500,000 even though L2 wallet is 4,500,000) -> blocked!
+	_, _, err = TransferParentChildAgentQuotaTx(l1.ID, l2.ID, "recall", 3_500_001, "l1-l2-rc-over-1", l1User.Id, "cashout attempt")
+	assert.ErrorIs(t, err, ErrAgentRecallExceedsTransferred)
+
+	// L1 recalls 1,000,000 within netTransferred -> succeeds and writes zero-leak peer parent_recall row.
+	_, replayed, err = TransferParentChildAgentQuotaTx(l1.ID, l2.ID, "recall", 1_000_000, "l1-l2-rc-ok-001", l1User.Id, "valid recall")
+	require.NoError(t, err)
+	assert.False(t, replayed)
+	var peerRecall AgentLedger
+	require.NoError(t, db.Where("idempotency_key = ?", BuildPeerIdemKey("l1-l2-rc-ok-001")).First(&peerRecall).Error)
+	assert.Equal(t, AgentLedgerTypeParentRecall, peerRecall.Type)
+	assert.Equal(t, int64(0), peerRecall.SubQuotaBefore)
+	assert.Equal(t, int64(0), peerRecall.SubQuotaAfter)
+
+	// Create sub-users under L2 & L3, seed active sessions across L1/L2/L3/sub-users, then disable L1 -> cascade revoke ALL!
+	sub2, _, _, err := CreateAgentSubUserTx(CreateAgentSubUserParams{
+		AgentID: l2.ID, Username: "sub_under_l2", Password: "StrongPass123!",
+	})
+	require.NoError(t, err)
+	sub3, _, _, err := CreateAgentSubUserTx(CreateAgentSubUserParams{
+		AgentID: l3.ID, Username: "sub_under_l3", Password: "StrongPass123!",
+	})
+	require.NoError(t, err)
+
+	allTreeUIDs := []int{l1User.Id, l2User.Id, l3User.Id, sub2.Id, sub3.Id}
+	now := common.GetTimestamp()
+	for idx, uid := range allTreeUIDs {
+		require.NoError(t, db.Create(&UserSession{
+			SID:             fmt.Sprintf("sess-3level-%d", idx),
+			UserID:          uid,
+			UserAuthVersion: 1,
+			Version:         1,
+			RefreshHash:     fmt.Sprintf("hash-3level-%d", idx),
+			Status:          UserSessionStatusActive,
+			ExpiresAt:       now + 3600,
+			CreatedAt:       now,
+		}).Error)
+	}
+
+	disabled := AgentStatusDisabled
+	_, _, affectedUIDs, err := UpdateAgentTxWithAffected(l1.ID, UpdateAgentParams{Status: &disabled})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, allTreeUIDs, affectedUIDs)
+
+	var remainingActive int64
+	require.NoError(t, db.Model(&UserSession{}).Where("user_id IN ? AND status = ?", allTreeUIDs, UserSessionStatusActive).Count(&remainingActive).Error)
+	assert.Equal(t, int64(0), remainingActive, "disabling L1 must cascade-revoke sessions for L1, L2, L3, and all their sub-users")
+}
+
+func TestAgent3LevelReviewRegressionGuardrails(t *testing.T) {
+	db := setupAgentTestDB(t)
+	prev := agent_setting.GetConfig()
+	t.Cleanup(func() { agent_setting.SetConfig(prev) })
+	agent_setting.SetConfig(agent_setting.Config{Enabled: true, RootDomain: "28.al", PrimaryDomain: "new.28.al"})
+
+	// P2-3: negative MaxSubAgents must be rejected even when AllowCreateSubAgent is nil/0.
+	negOne := -1
+	_, _, err := CreateAgentTx(CreateAgentParams{
+		Username: "neg_max_sub", Password: "StrongPass123!", Name: "Neg Max", SubdomainPrefix: "negmax",
+		MaxSubAgents: &negOne,
+	})
+	var valErr *AgentValidationError
+	require.ErrorAs(t, err, &valErr, "negative MaxSubAgents must return AgentValidationError even when AllowCreateSubAgent is nil")
+
+	// P1-1: Fail-Close empty group intersection on DefaultSubUserGroup for BOTH CreateChildAgentTx and UpdateAgentTxWithAffected.
+	one := 1
+	l1, l1User, err := CreateAgentTx(CreateAgentParams{
+		Username: "fc_l1", Password: "StrongPass123!", Name: "FC L1", SubdomainPrefix: "fcl1ag",
+		DefaultWholesaleRatio: decimal.RequireFromString("0.8"),
+		AllowedGroups:         []string{"default", "vip"},
+		DefaultSubUserGroup:   "default",
+		AllowCreateSubAgent:   &one,
+	})
+	require.NoError(t, err)
+	_, _, err = PlatformFundAgentTx(l1.ID, "fund", 1_000_000, "fc-l1-fund-0001", 1, "root", "seed")
+	require.NoError(t, err)
+
+	l2, l2User, _, err := CreateChildAgentTx(CreateChildAgentParams{
+		ParentAgentID:         l1.ID,
+		Username:              "fc_l2",
+		Password:              "StrongPass123!",
+		Name:                  "FC L2",
+		SubdomainPrefix:       "fcl2ag",
+		DefaultWholesaleRatio: decimal.RequireFromString("1.0"),
+		AllowedGroups:         []string{"default"},
+		DefaultSubUserGroup:   "default",
+		AllowCreateSubAgent:   &one,
+		OperatorUserID:        l1User.Id,
+		OperatorRole:          "agent",
+	})
+	require.NoError(t, err)
+
+	// Narrow L1 to ["vip"] so L1 ∩ L2 = ∅ (restricted=true, allowed=[]).
+	vipOnly := []string{"vip"}
+	vipGroup := "vip"
+	_, _, err = UpdateAgentTx(l1.ID, UpdateAgentParams{
+		AllowedGroups:       &vipOnly,
+		DefaultSubUserGroup: &vipGroup,
+	})
+	require.NoError(t, err)
+
+	// CreateChildAgentTx under L2 with inherited AllowedGroups: nil and DefaultSubUserGroup: "default" MUST fail with AgentValidationError!
+	_, _, _, err = CreateChildAgentTx(CreateChildAgentParams{
+		ParentAgentID:         l2.ID,
+		Username:              "fc_l3_blocked",
+		Password:              "StrongPass123!",
+		Name:                  "FC L3",
+		SubdomainPrefix:       "fcl3ag",
+		DefaultWholesaleRatio: decimal.RequireFromString("1.2"),
+		AllowedGroups:         nil,
+		DefaultSubUserGroup:   "default",
+		OperatorUserID:        l2User.Id,
+		OperatorRole:          "agent",
+	})
+	require.ErrorAs(t, err, &valErr, "CreateChildAgentTx must reject DefaultSubUserGroup under empty ancestor group intersection")
+
+	// UpdateAgentTxWithAffected on L2 updating DefaultSubUserGroup (both with existing AllowedGroups and with cleared AllowedGroups) MUST fail!
+	defGroup := "default"
+	_, _, _, err = UpdateAgentTxWithAffected(l2.ID, UpdateAgentParams{DefaultSubUserGroup: &defGroup})
+	require.ErrorAs(t, err, &valErr, "UpdateAgentTxWithAffected must reject DefaultSubUserGroup under empty ancestor group intersection")
+
+	emptyGroups := []string{}
+	_, _, _, err = UpdateAgentTxWithAffected(l2.ID, UpdateAgentParams{
+		AllowedGroups:       &emptyGroups,
+		DefaultSubUserGroup: &defGroup,
+	})
+	require.ErrorAs(t, err, &valErr, "UpdateAgentTxWithAffected must reject DefaultSubUserGroup when child clears AllowedGroups under restricted parent")
+
+	// P2-3: TransferParentChildAgentQuotaTx collision on peerIdemKey cleanly rolls back and returns ErrAgentIdempotencyConflict.
+	collideClientKey := "peer-collide-test-0001"
+	require.NoError(t, db.Create(&AgentLedger{
+		IdempotencyKey:   BuildPeerIdemKey(collideClientKey),
+		AgentID:          l2.ID,
+		RelatedAgentID:   l1.ID,
+		Type:             AgentLedgerTypeParentFund,
+		Amount:           100,
+		AgentQuotaBefore: 0,
+		AgentQuotaAfter:  100,
+		CreatedAt:        common.GetTimestamp(),
+	}).Error)
+
+	_, _, err = TransferParentChildAgentQuotaTx(l1.ID, l2.ID, "transfer", 200_000, collideClientKey, l1User.Id, "peer collide")
+	assert.ErrorIs(t, err, ErrAgentIdempotencyConflict, "peerIdemKey collision must return ErrAgentIdempotencyConflict")
+
+	// Verify wallet balances were rolled back cleanly (L1 still 1,000,000, L2 still 0).
+	var l1After, l2After User
+	require.NoError(t, db.Where("id = ?", l1User.Id).First(&l1After).Error)
+	require.NoError(t, db.Where("id = ?", l2User.Id).First(&l2After).Error)
+	assert.Equal(t, 1_000_000, l1After.Quota)
+	assert.Equal(t, 0, l2After.Quota)
+}

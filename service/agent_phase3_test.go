@@ -3,9 +3,13 @@ package service
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -19,6 +23,7 @@ import (
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
 
@@ -822,4 +827,867 @@ func TestAgentOnlineTopUpConservationAndAntiCashoutRecall(t *testing.T) {
 	assert.Equal(t, rep.AgentOnlineFunded, overview.Reconcile.AgentOnlineFunded)
 	assert.Equal(t, rep.SubUsersOnlineTopUp, overview.Reconcile.SubUsersOnlineTopUp)
 	assert.Equal(t, int64(0), overview.Reconcile.Diff)
+}
+
+func TestAgent3LevelTelescopingWaterfallEdgeCases(t *testing.T) {
+	dec := decimal.RequireFromString
+	cases := []struct {
+		name      string
+		billed    int64
+		wRatios   []decimal.Decimal
+		billedR   decimal.Decimal
+		zeroHops  []int
+		wantFirst *int64 // optional exact Q1 check
+	}{
+		{
+			name:    "zero_billed",
+			billed:  0,
+			wRatios: []decimal.Decimal{dec("0.8"), dec("1.1"), dec("1.4")},
+			billedR: dec("2.0"),
+		},
+		{
+			name:    "one_quota_dust_free",
+			billed:  1,
+			wRatios: []decimal.Decimal{dec("1.0"), dec("1.2"), dec("1.5")},
+			billedR: dec("2.0"),
+		},
+		{
+			name:    "two_quota_odd_ratios",
+			billed:  2,
+			wRatios: []decimal.Decimal{dec("0.7"), dec("1.1"), dec("1.3")},
+			billedR: dec("1.9"),
+		},
+		{
+			name:    "three_quota_prime_ratios",
+			billed:  3,
+			wRatios: []decimal.Decimal{dec("0.333333"), dec("0.666667"), dec("1.0")},
+			billedR: dec("1.333333"),
+		},
+		{
+			name:    "seven_quota",
+			billed:  7,
+			wRatios: []decimal.Decimal{dec("0.8"), dec("1.1"), dec("1.4")},
+			billedR: dec("2.0"),
+		},
+		{
+			name:    "hundred_quota",
+			billed:  100,
+			wRatios: []decimal.Decimal{dec("0.8"), dec("1.1"), dec("1.4")},
+			billedR: dec("2.0"),
+		},
+		{
+			name:    "1999_quota_rounding",
+			billed:  1999,
+			wRatios: []decimal.Decimal{dec("0.83"), dec("1.17"), dec("1.51")},
+			billedR: dec("2.13"),
+		},
+		{
+			name:    "50M_quota_exact",
+			billed:  50_000_000,
+			wRatios: []decimal.Decimal{dec("0.8"), dec("1.1"), dec("1.4")},
+			billedR: dec("2.0"),
+		},
+		{
+			name:     "equal_middle_hop_strictly_zero_profit",
+			billed:   1999,
+			wRatios:  []decimal.Decimal{dec("1.0"), dec("1.0"), dec("1.5")},
+			billedR:  dec("2.0"),
+			zeroHops: []int{0},
+		},
+		{
+			name:     "all_equal_floor_clamped_zero_profit",
+			billed:   50000,
+			wRatios:  []decimal.Decimal{dec("1.8"), dec("1.8"), dec("1.8")},
+			billedR:  dec("1.8"),
+			zeroHops: []int{0, 1, 2},
+		},
+		{
+			name:    "two_hop_l3_self_consume",
+			billed:  14000,
+			wRatios: []decimal.Decimal{dec("0.8"), dec("1.1")},
+			billedR: dec("1.4"),
+		},
+		{
+			name:    "large_1e15_multiply_before_divide_exact",
+			billed:  1_000_000_000_000_000,
+			wRatios: []decimal.Decimal{dec("1"), dec("2"), dec("3")},
+			billedR: dec("6"),
+		},
+		{
+			name:     "zero_billed_ratio_preserves_conservation_zero_profit",
+			billed:   12345,
+			wRatios:  []decimal.Decimal{dec("0.8"), dec("1.1"), dec("1.4")},
+			billedR:  dec("0"),
+			zeroHops: []int{0, 1, 2},
+		},
+		{
+			name:     "max_int64_overflow_fallback_preserves_conservation",
+			billed:   math.MaxInt64,
+			wRatios:  []decimal.Decimal{dec("0.8"), dec("1.1"), dec("1.4")},
+			billedR:  dec("2.0"),
+			zeroHops: []int{0, 1, 2},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			allocs := SplitMultiHopQuota(tc.billed, tc.wRatios, tc.billedR)
+			require.Len(t, allocs, len(tc.wRatios))
+
+			var profitSum int64
+			for i, a := range allocs {
+				assert.GreaterOrEqual(t, a.WholesaleQuota, int64(0))
+				assert.GreaterOrEqual(t, a.RetailQuota, a.WholesaleQuota)
+				assert.GreaterOrEqual(t, a.ProfitQuota, int64(0))
+				assert.Equal(t, a.RetailQuota-a.WholesaleQuota, a.ProfitQuota)
+				if i > 0 {
+					assert.Equal(t, allocs[i-1].RetailQuota, a.WholesaleQuota, "adjacent hops must telescope cleanly")
+				}
+				profitSum += a.ProfitQuota
+			}
+			for _, idx := range tc.zeroHops {
+				assert.Equal(t, int64(0), allocs[idx].ProfitQuota, "equal-ratio hop %d must have strictly 0 profit", idx)
+			}
+			assert.Equal(t, tc.billed, allocs[0].WholesaleQuota+profitSum, "Q1 + SUM(P_i) must equal billedQuota with zero rounding dust")
+		})
+	}
+}
+
+func assertTreeBalanced(t *testing.T, label string, l1ID, l2ID, l3ID int64) (*AgentReconcileReport, *AgentReconcileReport, *AgentReconcileReport, *AgentTreeReconcileReport) {
+	t.Helper()
+	r1, err := ReconcileAgent(l1ID)
+	require.NoError(t, err, label)
+	assert.Equal(t, int64(0), r1.Diff, "%s: L1 Diff_local must be 0 (LHS=%d RHS=%d)", label, r1.LHSTotal, r1.RHSTotal)
+	assert.True(t, r1.Balanced, "%s: L1 must be balanced", label)
+
+	r2, err := ReconcileAgent(l2ID)
+	require.NoError(t, err, label)
+	assert.Equal(t, int64(0), r2.Diff, "%s: L2 Diff_local must be 0 (LHS=%d RHS=%d)", label, r2.LHSTotal, r2.RHSTotal)
+	assert.True(t, r2.Balanced, "%s: L2 must be balanced", label)
+
+	r3, err := ReconcileAgent(l3ID)
+	require.NoError(t, err, label)
+	assert.Equal(t, int64(0), r3.Diff, "%s: L3 Diff_local must be 0 (LHS=%d RHS=%d)", label, r3.LHSTotal, r3.RHSTotal)
+	assert.True(t, r3.Balanced, "%s: L3 must be balanced", label)
+
+	tree, err := ReconcileAgentTree(l1ID)
+	require.NoError(t, err, label)
+	assert.Equal(t, int64(0), tree.Diff, "%s: Tree Diff_tree must be 0 (LHS=%d RHS=%d)", label, tree.LHSTotal, tree.RHSTotal)
+	assert.True(t, tree.Balanced, "%s: Tree must be balanced", label)
+	assert.Equal(t, 3, tree.AgentCount)
+	return r1, r2, r3, tree
+}
+
+func TestAgent3LevelFullLifecycleReconciliationAndPrivacy(t *testing.T) {
+	f := setupAgentPhase3Fixture(t)
+	require.NoError(t, f.db.AutoMigrate(&model.TopUp{}))
+
+	// Use L1 from fixture (W1=0.8), fund it with 50,000,000, and enable sub-agent creation.
+	l1 := f.agent
+	l1User := f.agentUser
+	one := 1
+	_, _, err := model.UpdateAgentTx(l1.ID, model.UpdateAgentParams{AllowCreateSubAgent: &one})
+	require.NoError(t, err)
+	_, _, err = model.PlatformFundAgentTx(l1.ID, "fund", 50_000_000, "3lvl-l1-fund-0001", 1, "root", "fund L1")
+	require.NoError(t, err)
+
+	// Create L2 (W2=1.1) with initial transfer 15,000,000.
+	l2, l2User, _, err := model.CreateChildAgentTx(model.CreateChildAgentParams{
+		ParentAgentID:         l1.ID,
+		Username:              "bob_l2_full",
+		Password:              "StrongPass123!",
+		Name:                  "Bob L2",
+		SubdomainPrefix:       "bobl2",
+		DefaultWholesaleRatio: decimal.RequireFromString("1.1"),
+		AllowCreateSubAgent:   &one,
+		InitialTransferQuota:  15_000_000,
+		IdempotencyKey:        "3lvl-l2-init-0001",
+		OperatorUserID:        l1User.Id,
+		OperatorRole:          "agent",
+	})
+	require.NoError(t, err)
+
+	// Create L3 (W3=1.4) with initial transfer 6,000,000, and set L3 retail template markup so R3 = 1.4 * 1.5 = 2.1 (or explicit 2.0).
+	l3, l3User, _, err := model.CreateChildAgentTx(model.CreateChildAgentParams{
+		ParentAgentID:         l2.ID,
+		Username:              "carol_l3_full",
+		Password:              "StrongPass123!",
+		Name:                  "Carol L3",
+		SubdomainPrefix:       "caroll3",
+		DefaultWholesaleRatio: decimal.RequireFromString("1.4"),
+		InitialTransferQuota:  6_000_000,
+		IdempotencyKey:        "3lvl-l3-init-0001",
+		OperatorUserID:        l2User.Id,
+		OperatorRole:          "agent",
+	})
+	require.NoError(t, err)
+
+	// Configure L3 explicit retail rule for gpt-4o = 2.0.
+	rRules3, _, err := ValidateAndNormalizePriceRules(model.AgentPriceScopeRetail, l3.ID, l3.DefaultTemplateID, []model.AgentPriceRule{
+		{ModelName: "gpt-4o", RuleType: model.AgentPriceRuleTypeRatio, RuleValue: "2.000000", Enabled: 1},
+	})
+	require.NoError(t, err)
+	require.NoError(t, model.ReplaceAgentPriceRulesTx(model.AgentPriceScopeRetail, l3.ID, l3.DefaultTemplateID, rRules3, l3User.Id))
+	_ = InvalidateAgentPricingCache(context.Background())
+
+	// Create SubUser3 under L3 with initial transfer 2,000,000 and daily limit 30,000 (to prove 1x not 3x counting!).
+	sub3, _, _, err := model.CreateAgentSubUserTx(model.CreateAgentSubUserParams{
+		AgentID:              l3.ID,
+		Username:             "end_user_l3",
+		Password:             "StrongPass123!",
+		PricingTemplateID:    l3.DefaultTemplateID,
+		DailyQuotaLimit:      30_000,
+		TotalQuotaLimit:      100_000,
+		InitialTransferQuota: 2_000_000,
+		IdempotencyKey:       "3lvl-sub3-init-0001",
+		OperatorUserID:       l3User.Id,
+		OperatorRole:         "agent",
+	})
+	require.NoError(t, err)
+
+	// Checkpoint 1: After hierarchy creation & transfers.
+	assertTreeBalanced(t, "CP1_hierarchy_created", l1.ID, l2.ID, l3.ID)
+
+	// Online top-ups at L2 (+$4 = 2,000,000), L3 (+$2 = 1,000,000), and SubUser3 (+$2 = 1,000,000).
+	for _, item := range []struct {
+		uid     int
+		amount  int
+		tradeNo string
+	}{
+		{l2User.Id, 4, "3LVL-ONLINE-L2-1"},
+		{l3User.Id, 2, "3LVL-ONLINE-L3-1"},
+		{sub3.Id, 2, "3LVL-ONLINE-SUB3-1"},
+	} {
+		require.NoError(t, f.db.Create(&model.TopUp{
+			UserId: item.uid, Amount: int64(item.amount), Money: float64(item.amount),
+			TradeNo: item.tradeNo, PaymentMethod: "alipay", PaymentProvider: model.PaymentProviderEpay,
+			Status: common.TopUpStatusPending,
+		}).Error)
+		_, err := model.RechargeEpay(item.tradeNo, "alipay", "127.0.0.1")
+		require.NoError(t, err)
+	}
+	assertTreeBalanced(t, "CP2_after_online_topups", l1.ID, l2.ID, l3.ID)
+
+	// Helper to simulate a synchronous relay consumption through ResolveAgentPricing + RecordConsumeLog.
+	simulateConsume := func(userID int, reqID, modelName string, billedQuota int, taskID string, isAsync bool) *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		c.Set(common.RequestIdKey, reqID)
+		c.Set("id", userID)
+		ri := &relaycommon.RelayInfo{UserId: userID, OriginModelName: modelName}
+		_ = ResolveAgentPricing(c, ri, hosttypes.GroupRatioInfo{GroupRatio: 1.0})
+		require.NoError(t, model.DecreaseUserQuota(userID, billedQuota, true))
+		model.UpdateUserUsedQuotaAndRequestCount(userID, billedQuota)
+		other := model.NewLogOther()
+		if taskID != "" {
+			other.SetPublic("is_task", true)
+			other.SetPublic("task_sync_terminal", !isAsync)
+			other.SetPublic("task_id", taskID)
+		}
+		model.RecordConsumeLog(c, userID, model.RecordConsumeLogParams{
+			ModelName: modelName, Quota: billedQuota, Group: "default", Other: other,
+		})
+		return c
+	}
+
+	// 1. SubUser3 consumes 20,000 quota on gpt-4o (W1=0.8, W2=1.1, W3=1.4, R3=2.0).
+	// Expected split: Q1=8000 (platform), L1=3000, L2=3000, L3=6000 (sum = 20000).
+	simulateConsume(sub3.Id, "req-sub3-sync-1", "gpt-4o", 20_000, "", false)
+
+	var sub3Hops []model.AgentProfitRecord
+	require.NoError(t, f.db.Where("source_event_key = ?", "consume:req-sub3-sync-1").Order("beneficiary_level asc").Find(&sub3Hops).Error)
+	require.Len(t, sub3Hops, 3)
+
+	// Verify hop allocations, IsLeafHop flags, and ChildAgentID attribution.
+	assert.Equal(t, l1.ID, sub3Hops[0].AgentID)
+	assert.Equal(t, l2.ID, sub3Hops[0].ChildAgentID)
+	assert.Equal(t, 0, sub3Hops[0].IsLeafHop)
+	assert.Equal(t, int64(8_000), sub3Hops[0].WholesaleQuota)
+	assert.Equal(t, int64(11_000), sub3Hops[0].RetailQuota)
+	assert.Equal(t, int64(3_000), sub3Hops[0].ProfitQuota)
+
+	assert.Equal(t, l2.ID, sub3Hops[1].AgentID)
+	assert.Equal(t, l3.ID, sub3Hops[1].ChildAgentID)
+	assert.Equal(t, 0, sub3Hops[1].IsLeafHop)
+	assert.Equal(t, int64(11_000), sub3Hops[1].WholesaleQuota)
+	assert.Equal(t, int64(14_000), sub3Hops[1].RetailQuota)
+	assert.Equal(t, int64(3_000), sub3Hops[1].ProfitQuota)
+
+	assert.Equal(t, l3.ID, sub3Hops[2].AgentID)
+	assert.Equal(t, int64(0), sub3Hops[2].ChildAgentID)
+	assert.Equal(t, 1, sub3Hops[2].IsLeafHop)
+	assert.Equal(t, int64(14_000), sub3Hops[2].WholesaleQuota)
+	assert.Equal(t, int64(20_000), sub3Hops[2].RetailQuota)
+	assert.Equal(t, int64(6_000), sub3Hops[2].ProfitQuota)
+
+	// P0-5 Snapshot Privacy Check: L2's snapshot NEVER contains L1's 0.8; L3's snapshot NEVER contains 0.8 or 1.1!
+	assert.NotContains(t, string(sub3Hops[1].PricingSnapshot), `"0.8"`, "L2 pricing_snapshot must NEVER leak L1 wholesale 0.8")
+	assert.NotContains(t, string(sub3Hops[2].PricingSnapshot), `"0.8"`, "L3 pricing_snapshot must NEVER leak L1 wholesale 0.8")
+	assert.NotContains(t, string(sub3Hops[2].PricingSnapshot), `"1.1"`, "L3 pricing_snapshot must NEVER leak L2 wholesale 1.1")
+
+	// P0-3 Daily & Total Quota Limit Check: 1 call of 20,000 MUST count strictly 1x (NOT 3x = 60,000)!
+	dailyUsed, err := GetSubUserDailyConsumedQuota(sub3.Id)
+	require.NoError(t, err)
+	assert.Equal(t, int64(20_000), dailyUsed, "daily consumed quota under L3 must count 1x, not 3x")
+	totalUsed, err := GetSubUserTotalConsumedQuota(sub3.Id)
+	require.NoError(t, err)
+	assert.Equal(t, int64(20_000), totalUsed, "total consumed quota under L3 must count 1x, not 3x")
+
+	// With daily limit 30,000 and 20,000 consumed, SubUser3 MUST still be allowed (under old 3x bug 60,000 >= 30,000 would return 429!).
+	cCheck, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cCheck.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	cCheck.Request.Host = "caroll3.28.al"
+	cCheck.Set("id", sub3.Id)
+	assert.Nil(t, CheckAgentRelayAccess(cCheck, "gpt-4o"), "SubUser3 at 20k/30k daily limit must NOT be falsely blocked by 3x counting")
+
+	assertTreeBalanced(t, "CP3_after_sub3_sync_consume", l1.ID, l2.ID, l3.ID)
+
+	// 2. L2 self-consumption: 11,000 quota at W2=1.1 -> 1 hop on L1 (Q1=8000, Q2=11000, L1 profit=3000, consume_source='agent_self', is_leaf_hop=0).
+	simulateConsume(l2User.Id, "req-l2-self-1", "gpt-4o", 11_000, "", false)
+	var l2SelfHops []model.AgentProfitRecord
+	require.NoError(t, f.db.Where("source_event_key = ?", "consume:req-l2-self-1").Find(&l2SelfHops).Error)
+	require.Len(t, l2SelfHops, 1)
+	assert.Equal(t, l1.ID, l2SelfHops[0].AgentID)
+	assert.Equal(t, model.AgentConsumeSourceAgentSelf, l2SelfHops[0].ConsumeSource)
+	assert.Equal(t, 0, l2SelfHops[0].IsLeafHop)
+	assert.Equal(t, int64(8_000), l2SelfHops[0].WholesaleQuota)
+	assert.Equal(t, int64(3_000), l2SelfHops[0].ProfitQuota)
+
+	// 3. L3 self-consumption: 14,000 quota at W3=1.4 -> 2 hops (L1: 8000->11000=+3000, L2: 11000->14000=+3000).
+	simulateConsume(l3User.Id, "req-l3-self-1", "gpt-4o", 14_000, "", false)
+	var l3SelfHops []model.AgentProfitRecord
+	require.NoError(t, f.db.Where("source_event_key = ?", "consume:req-l3-self-1").Order("beneficiary_level asc").Find(&l3SelfHops).Error)
+	require.Len(t, l3SelfHops, 2)
+	assert.Equal(t, int64(3_000), l3SelfHops[0].ProfitQuota)
+	assert.Equal(t, int64(3_000), l3SelfHops[1].ProfitQuota)
+	assert.Equal(t, 0, l3SelfHops[0].IsLeafHop)
+	assert.Equal(t, 0, l3SelfHops[1].IsLeafHop)
+
+	// 4. L1 self-consumption: 8,000 quota at W1=0.8 -> 0 profit hops.
+	simulateConsume(l1User.Id, "req-l1-self-1", "gpt-4o", 8_000, "", false)
+	var l1SelfCount int64
+	require.NoError(t, f.db.Model(&model.AgentProfitRecord{}).Where("source_event_key = ?", "consume:req-l1-self-1").Count(&l1SelfCount).Error)
+	assert.Equal(t, int64(0), l1SelfCount)
+
+	assertTreeBalanced(t, "CP4_after_all_self_consumes", l1.ID, l2.ID, l3.ID)
+
+	// 5. Partial settlement: settle ONLY L1 first (leaving L2/L3 pending) -> every local & tree diff MUST still be 0!
+	resL1, err := SettleDueAgentProfits(l1.ID, 100)
+	require.NoError(t, err)
+	assert.Equal(t, int64(9_000), resL1.SettledProfit, "L1 override profit: 3k(sub3) + 3k(l2self) + 3k(l3self)")
+	r1AfterSettle, _, _, _ := assertTreeBalanced(t, "CP5_after_l1_only_settle", l1.ID, l2.ID, l3.ID)
+	assert.Equal(t, int64(9_000), r1AfterSettle.OverrideSettledProfit)
+
+	// Settle L2 & L3 as well.
+	_, err = SettleDueAgentProfits(0, 100)
+	require.NoError(t, err)
+	assertTreeBalanced(t, "CP6_after_all_sync_settled", l1.ID, l2.ID, l3.ID)
+
+	// 6. Multi-hop async task lifecycle: submit -> recalculate (while pending) -> unlock -> partial settle ONLY L3 -> late refund!
+	simulateConsume(sub3.Id, "req-async-task-1", "gpt-4o", 40_000, "task-3lvl-001", true)
+	assertTreeBalanced(t, "CP7_async_submitted_pending", l1.ID, l2.ID, l3.ID)
+
+	// Recalculate task down from 40,000 to 20,000 (simulate partial refund of 20,000 to sub3 user wallet).
+	require.NoError(t, model.IncreaseUserQuota(sub3.Id, 20_000, true))
+	require.NoError(t, f.db.Model(&model.User{}).Where("id = ?", sub3.Id).Update("used_quota", gorm.Expr("used_quota - ?", 20_000)).Error)
+	OnAgentTaskRecalculated("task-3lvl-001", 20_000)
+	assertTreeBalanced(t, "CP8_async_recalculated_pending", l1.ID, l2.ID, l3.ID)
+
+	// Unlock task, then settle ONLY L3 (simulating partial batch settlement race: L3 settled, L1 & L2 still pending!).
+	OnAgentTaskSucceeded("task-3lvl-001")
+	resL3Partial, err := SettleDueAgentProfits(l3.ID, 100)
+	require.NoError(t, err)
+	assert.Equal(t, int64(6_000), resL3Partial.SettledProfit)
+	assertTreeBalanced(t, "CP9_async_partial_l3_settled", l1.ID, l2.ID, l3.ID)
+
+	// Fire late refund of remaining 20,000 to sub3: L3 must reverse settled profit (-6,000), L1 & L2 must void pending with 0 wallet change!
+	require.NoError(t, model.IncreaseUserQuota(sub3.Id, 20_000, true))
+	require.NoError(t, f.db.Model(&model.User{}).Where("id = ?", sub3.Id).Update("used_quota", gorm.Expr("used_quota - ?", 20_000)).Error)
+	OnAgentTaskRefunded("task-3lvl-001", 20_000, "upstream late refund")
+
+	var taskHops []model.AgentProfitRecord
+	require.NoError(t, f.db.Where("source_task_id = ?", "task-3lvl-001").Order("beneficiary_level asc").Find(&taskHops).Error)
+	require.Len(t, taskHops, 3)
+	for _, h := range taskHops {
+		assert.Equal(t, model.AgentProfitStatusReversed, h.Status)
+	}
+	assert.Equal(t, int64(0), taskHops[0].ReverseLedgerID, "L1 was pending -> reversed with zero wallet mutation")
+	assert.Equal(t, int64(0), taskHops[1].ReverseLedgerID, "L2 was pending -> reversed with zero wallet mutation")
+	assert.Greater(t, taskHops[2].ReverseLedgerID, int64(0), "L3 was settled -> reversed with profit_reversal ledger")
+	assertTreeBalanced(t, "CP10_after_late_refund_mixed_state", l1.ID, l2.ID, l3.ID)
+
+	// 7. Upward price revision: Root raises L1 wholesale for gpt-4o to 2.5 (> L2 1.1, > L3 1.4, > R3 2.0).
+	// Must succeed non-blocking, return downstream inversion warning for direct child L2, clamp runtime floor to 2.5,
+	// AND ApplyAgentPricingDisplay must match ResolveAgentPricing exact retail ratio (2.5)!
+	wRulesUp, warnings, err := ValidateAndNormalizePriceRules(model.AgentPriceScopeWholesale, l1.ID, 0, []model.AgentPriceRule{
+		{ModelName: "gpt-4o", RuleType: model.AgentPriceRuleTypeRatio, RuleValue: "2.500000", Enabled: 1},
+	})
+	require.NoError(t, err)
+	assert.NotEmpty(t, warnings, "raising L1 wholesale above L2 must return direct child inversion warning")
+	foundL2Warn := false
+	for _, w := range warnings {
+		if w.ChildAgentID == l2.ID && w.ModelName == "gpt-4o" {
+			foundL2Warn = true
+		}
+	}
+	assert.True(t, foundL2Warn, "inversion warnings must flag direct child L2")
+	require.NoError(t, model.ReplaceAgentPriceRulesTx(model.AgentPriceScopeWholesale, l1.ID, 0, wRulesUp, 1))
+	_ = InvalidateAgentPricingCache(context.Background())
+
+	// Downward wholesale write below L1's new 2.5 floor MUST be rejected with ErrAgentPriceInversion!
+	_, _, err = ValidateAndNormalizePriceRules(model.AgentPriceScopeWholesale, l2.ID, 0, []model.AgentPriceRule{
+		{ModelName: "gpt-4o", RuleType: model.AgentPriceRuleTypeRatio, RuleValue: "2.200000", Enabled: 1},
+	})
+	assert.ErrorIs(t, err, ErrAgentPriceInversion)
+
+	// Verify displayed price === charged price (both clamped to 2.5x).
+	cRelay, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cRelay.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	cRelay.Set("id", sub3.Id)
+	grOut := ResolveAgentPricing(cRelay, &relaycommon.RelayInfo{UserId: sub3.Id, OriginModelName: "gpt-4o"}, hosttypes.GroupRatioInfo{GroupRatio: 1.0})
+	assert.InDelta(t, 2.5, grOut.GroupRatio, 1e-6)
+
+	cPricing, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cPricing.Request = httptest.NewRequest(http.MethodGet, "/api/pricing", nil)
+	cPricing.Request.Host = "caroll3.28.al"
+	cPricing.Set("id", sub3.Id)
+	dispPricing, _, _ := ApplyAgentPricingDisplay(
+		cPricing,
+		[]model.Pricing{{ModelName: "gpt-4o", ModelRatio: 1.0, EnableGroup: []string{"default"}}},
+		map[string]float64{"default": 1.0},
+		map[string]string{"default": "Default"},
+	)
+	require.Len(t, dispPricing, 1)
+	assert.InDelta(t, 2.5, dispPricing[0].ModelRatio, 1e-6, "displayed price must strictly equal charged price under monotonic floor")
+
+	// Consume under clamped 2.5x floor (0 profit on all 3 hops, 100% platform wholesale cost) -> Diff still 0!
+	simulateConsume(sub3.Id, "req-clamped-floor-1", "gpt-4o", 10_000, "", false)
+	_, err = SettleDueAgentProfits(0, 100)
+	require.NoError(t, err)
+	assertTreeBalanced(t, "CP11_after_clamped_zero_profit_consume", l1.ID, l2.ID, l3.ID)
+}
+
+func TestAgent3LevelWhitelistCascadeAndStatusIsolation(t *testing.T) {
+	setupAgentPhase3Fixture(t)
+
+	// Create L1 -> L2 -> L3 with progressive whitelist narrowing and cascade toggles.
+	one := 1
+	allowSubTrue := true
+	allowSelfFalse := false
+	l1, l1User, err := model.CreateAgentTx(model.CreateAgentParams{
+		Username: "wl_l1", Password: "StrongPass123!", Name: "WL L1", SubdomainPrefix: "wll1",
+		DefaultWholesaleRatio:   decimal.RequireFromString("0.8"),
+		AllowedModels:           []string{"gpt-4o", "claude-3-5-sonnet", "o3"},
+		AllowedGroups:           []string{"default", "vip"},
+		AllowCreateSubAgent:     &one,
+		AllowSubOnlineTopUp:     &allowSubTrue,
+		EnforceAPIHostIsolation: 1, // L1 enables API host isolation -> cascades via OR to L2/L3/SubUser!
+	})
+	require.NoError(t, err)
+
+	l2, l2User, _, err := model.CreateChildAgentTx(model.CreateChildAgentParams{
+		ParentAgentID:         l1.ID,
+		Username:              "wl_l2",
+		Password:              "StrongPass123!",
+		Name:                  "WL L2",
+		SubdomainPrefix:       "wll2",
+		DefaultWholesaleRatio: decimal.RequireFromString("1.0"),
+		AllowedModels:         []string{"gpt-4o", "claude-3-5-sonnet"},
+		AllowedGroups:         []string{"default"},
+		AllowCreateSubAgent:   &one,
+		AllowSelfOnlineTopUp:  &allowSelfFalse, // Parent disables L2 self online top-up!
+		OperatorUserID:        l1User.Id,
+		OperatorRole:          "agent",
+	})
+	require.NoError(t, err)
+
+	allowSubFalse := false
+	l3, l3User, _, err := model.CreateChildAgentTx(model.CreateChildAgentParams{
+		ParentAgentID:         l2.ID,
+		Username:              "wl_l3",
+		Password:              "StrongPass123!",
+		Name:                  "WL L3",
+		SubdomainPrefix:       "wll3",
+		DefaultWholesaleRatio: decimal.RequireFromString("1.2"),
+		AllowedModels:         []string{"gpt-4o"},
+		AllowSubOnlineTopUp:   &allowSubFalse,
+		OperatorUserID:        l2User.Id,
+		OperatorRole:          "agent",
+	})
+	require.NoError(t, err)
+
+	sub3, _, _, err := model.CreateAgentSubUserTx(model.CreateAgentSubUserParams{
+		AgentID: l3.ID, Username: "wl_sub3", Password: "StrongPass123!",
+	})
+	require.NoError(t, err)
+
+	// 1. Check AgentDomainSnapshot enrichment for L2 & L3.
+	_ = InvalidateAgentDomainCache(context.Background())
+	l2Dom := ResolveAgentHost("wll2.28.al")
+	require.Equal(t, DomainKindAgent, l2Dom.Kind)
+	require.NotNil(t, l2Dom.Snapshot)
+	assert.Equal(t, 2, l2Dom.Snapshot.Level)
+	assert.Equal(t, l1.ID, l2Dom.Snapshot.ParentAgentID)
+	assert.Equal(t, l1.ID, l2Dom.Snapshot.RootAgentID)
+	assert.Equal(t, "wll1", l2Dom.Snapshot.ParentPrefix)
+	assert.Equal(t, model.AgentStatusActive, l2Dom.Snapshot.EffectiveStatus)
+	assert.True(t, l2Dom.Snapshot.EffectiveAllowSubOnlineTopUp)
+	assert.False(t, l2Dom.Snapshot.EffectiveAllowSelfOnlineTopUp, "parent disabled L2 self online top-up")
+	assert.True(t, l2Dom.Snapshot.EffectiveEnforceAPIHostIsolation, "OR cascade from L1")
+
+	l3Dom := ResolveAgentHost("wll3.28.al")
+	require.Equal(t, DomainKindAgent, l3Dom.Kind)
+	require.NotNil(t, l3Dom.Snapshot)
+	assert.Equal(t, 3, l3Dom.Snapshot.Level)
+	assert.Equal(t, "wll2", l3Dom.Snapshot.ParentPrefix)
+	assert.False(t, l3Dom.Snapshot.EffectiveAllowSubOnlineTopUp)
+	assert.True(t, l3Dom.Snapshot.EffectiveAllowSelfOnlineTopUp)
+	assert.True(t, l3Dom.Snapshot.EffectiveEnforceAPIHostIsolation)
+	assert.Equal(t, []string{"gpt-4o"}, l3Dom.Snapshot.EffectiveAllowedModels)
+
+	// 2. EnforceAPIHostIsolation OR cascade blocks L3 self-consume on primary new.28.al.
+	cL3Primary, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cL3Primary.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	cL3Primary.Request.Host = "new.28.al"
+	cL3Primary.Set("id", l3User.Id)
+	chkErr := CheckAgentTokenPolicy(cL3Primary, l3User.Id, false)
+	require.NotNil(t, chkErr)
+	assert.Equal(t, "AGENT_DOMAIN_MISMATCH", chkErr.Code)
+
+	// 3. Empty-intersection Fail-Close: Root narrows L1 models to ["o3"], while L2 has ["gpt-4o","claude-3-5-sonnet"].
+	// Intersection is EMPTY with restricted=true -> MUST deny ALL models (including "o3" and "gpt-4o")!
+	narrowed := []string{"o3"}
+	_, _, err = model.UpdateAgentTx(l1.ID, model.UpdateAgentParams{AllowedModels: &narrowed})
+	require.NoError(t, err)
+
+	l3DomNarrow := ResolveAgentHost("wll3.28.al")
+	require.NotNil(t, l3DomNarrow.Snapshot)
+	assert.True(t, l3DomNarrow.Snapshot.EffectiveAllowedModelsRestricted)
+	assert.Empty(t, l3DomNarrow.Snapshot.EffectiveAllowedModels)
+
+	// Anonymous subdomain /api/pricing must return 0 models (fail-close!).
+	cAnon, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cAnon.Request = httptest.NewRequest(http.MethodGet, "/api/pricing", nil)
+	cAnon.Request.Host = "wll3.28.al"
+	anonPricing, _, _ := ApplyAgentPricingDisplay(
+		cAnon,
+		[]model.Pricing{
+			{ModelName: "gpt-4o", ModelRatio: 1.0, EnableGroup: []string{"default"}},
+			{ModelName: "o3", ModelRatio: 2.0, EnableGroup: []string{"default"}},
+		},
+		map[string]float64{"default": 1.0},
+		map[string]string{"default": "Default"},
+	)
+	assert.Empty(t, anonPricing, "empty ancestor whitelist intersection must fail-close and expose 0 models")
+
+	// Relay check for SubUser3 must deny both gpt-4o and o3.
+	for _, m := range []string{"gpt-4o", "o3"} {
+		cSub, _ := gin.CreateTestContext(httptest.NewRecorder())
+		cSub.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		cSub.Request.Host = "wll3.28.al"
+		cSub.Set("id", sub3.Id)
+		errCheck := CheckAgentRelayAccess(cSub, m)
+		require.NotNil(t, errCheck)
+		assert.Equal(t, "AGENT_MODEL_FORBIDDEN", errCheck.Code)
+	}
+
+	// P2-2: Fail-Close empty group intersection must hide models even when EnableGroup contains "all".
+	vipOnly := []string{"vip"}
+	vipGrp := "vip"
+	_, _, err = model.UpdateAgentTx(l1.ID, model.UpdateAgentParams{
+		AllowedGroups:       &vipOnly,
+		DefaultSubUserGroup: &vipGrp,
+	})
+	require.NoError(t, err)
+	cAnonAllGrp, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cAnonAllGrp.Request = httptest.NewRequest(http.MethodGet, "/api/pricing", nil)
+	cAnonAllGrp.Request.Host = "wll2.28.al"
+	anonAllGrpPricing, _, _ := ApplyAgentPricingDisplay(
+		cAnonAllGrp,
+		[]model.Pricing{{ModelName: "o3", ModelRatio: 2.0, EnableGroup: []string{"all"}}},
+		map[string]float64{"default": 1.0, "vip": 1.0},
+		map[string]string{"default": "Default", "vip": "VIP"},
+	)
+	assert.Empty(t, anonAllGrpPricing, "empty ancestor group intersection must fail-close even for EnableGroup=['all']")
+
+	// 4. Ancestor Suspended status cascade: suspending L1 makes L2 & L3 subdomains unavailable and blocks relay with 403!
+	suspended := model.AgentStatusSuspended
+	_, _, err = model.UpdateAgentTx(l1.ID, model.UpdateAgentParams{Status: &suspended})
+	require.NoError(t, err)
+
+	assert.Equal(t, DomainKindUnavailable, ResolveAgentHost("wll2.28.al").Kind)
+	assert.Equal(t, model.AgentStatusSuspended, ResolveAgentHost("wll2.28.al").Status)
+	assert.Equal(t, DomainKindUnavailable, ResolveAgentHost("wll3.28.al").Kind)
+	assert.Equal(t, model.AgentStatusSuspended, ResolveAgentHost("wll3.28.al").Status)
+
+	cSubSusp, _ := gin.CreateTestContext(httptest.NewRecorder())
+	cSubSusp.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	cSubSusp.Request.Host = "wll3.28.al"
+	cSubSusp.Set("id", sub3.Id)
+	errSusp := CheckAgentTokenPolicy(cSubSusp, sub3.Id, false)
+	require.NotNil(t, errSusp)
+	assert.Equal(t, "AGENT_SUSPENDED", errSusp.Code)
+
+	// P1-2: Incomplete/missing ancestor chain for an L2/L3 agent MUST Fail-Close and MUST NOT poison agentDomainCache.
+	_ = InvalidateAgentDomainCache(context.Background())
+	// Corrupt L2's ancestor_path to reference a non-existent ancestor ID 999999 so GetAgentAncestorChain returns incomplete chain.
+	origPath := l2.AncestorPath
+	require.NoError(t, model.DB.Model(&model.Agent{}).Where("id = ?", l2.ID).Update("ancestor_path", fmt.Sprintf("/999999/%d/", l2.ID)).Error)
+	incompleteCtx := ResolveAgentHost("wll2.28.al")
+	assert.Equal(t, DomainKindUnavailable, incompleteCtx.Kind, "incomplete ancestor chain must fail-close as DomainKindUnavailable")
+	assert.Nil(t, incompleteCtx.Snapshot)
+	agentDomainCacheMu.RLock()
+	_, poisoned := agentDomainCache["wll2"]
+	agentDomainCacheMu.RUnlock()
+	assert.False(t, poisoned, "incomplete/errored ancestor lookup must NOT populate agentDomainCache")
+
+	// Restore valid ancestor path and re-activate L1 -> next ResolveAgentHost immediately succeeds without waiting 30s TTL!
+	require.NoError(t, model.DB.Model(&model.Agent{}).Where("id = ?", l2.ID).Update("ancestor_path", origPath).Error)
+	active := model.AgentStatusActive
+	_, _, err = model.UpdateAgentTx(l1.ID, model.UpdateAgentParams{Status: &active})
+	require.NoError(t, err)
+	recoveredCtx := ResolveAgentHost("wll2.28.al")
+	assert.Equal(t, DomainKindAgent, recoveredCtx.Kind)
+	require.NotNil(t, recoveredCtx.Snapshot)
+	assert.Equal(t, "wll1", recoveredCtx.Snapshot.ParentPrefix)
+}
+
+func TestAgent3LevelPostgresHighConcurrencyZeroDeadlock(t *testing.T) {
+	pgDSN := strings.TrimSpace(os.Getenv("TEST_POSTGRES_DSN"))
+	if pgDSN == "" {
+		t.Skip("TEST_POSTGRES_DSN not set; skipping PostgreSQL concurrency stress test")
+	}
+
+	gin.SetMode(gin.TestMode)
+	db, err := gorm.Open(postgres.New(postgres.Config{
+		DSN:                  pgDSN,
+		PreferSimpleProtocol: true,
+	}), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(24)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	oldDB := model.DB
+	oldLogDB := model.LOG_DB
+	oldRedis := common.RedisEnabled
+	oldBatch := common.BatchUpdateEnabled
+	oldLogConsume := common.LogConsumeEnabled
+	oldMainType := common.MainDatabaseType()
+	oldLogType := common.LogDatabaseType()
+	oldCfg := agent_setting.GetConfig()
+
+	model.DB = db
+	model.LOG_DB = db
+	common.SetDatabaseTypes(common.DatabaseTypePostgreSQL, common.DatabaseTypePostgreSQL)
+	model.InitAgentDialectCols()
+	common.RedisEnabled = false
+	common.BatchUpdateEnabled = false
+	common.LogConsumeEnabled = true
+	agent_setting.SetConfig(agent_setting.Config{
+		Enabled:                true,
+		RootDomain:             "28.al",
+		PrimaryDomain:          "new.28.al",
+		ProfitSyncDelaySeconds: 0,
+	})
+	_ = InvalidateAgentDomainCache(context.Background())
+	_ = InvalidateAgentPricingCache(context.Background())
+	t.Cleanup(func() {
+		model.DB = oldDB
+		model.LOG_DB = oldLogDB
+		common.SetDatabaseTypes(oldMainType, oldLogType)
+		model.InitAgentDialectCols()
+		common.RedisEnabled = oldRedis
+		common.BatchUpdateEnabled = oldBatch
+		common.LogConsumeEnabled = oldLogConsume
+		agent_setting.SetConfig(oldCfg)
+		_ = InvalidateAgentDomainCache(context.Background())
+		_ = InvalidateAgentPricingCache(context.Background())
+	})
+
+	require.NoError(t, db.AutoMigrate(
+		&model.User{},
+		&model.UserSession{},
+		&model.SystemTask{},
+		&model.Log{},
+		&model.TopUp{},
+		&model.Agent{},
+		&model.AgentSubUser{},
+		&model.AgentPricingTemplate{},
+		&model.AgentPriceRule{},
+		&model.AgentLedger{},
+		&model.AgentProfitRecord{},
+		&model.AgentAuditLog{},
+		&model.AgentApplication{},
+	))
+
+	// Build L1 -> L2 -> L3 -> SubUser3 tree with generous balances.
+	one := 1
+	l1, l1User, err := model.CreateAgentTx(model.CreateAgentParams{
+		Username: "pg_stress_l1", Password: "StrongPass123!", Name: "PG L1", SubdomainPrefix: "pgl1",
+		DefaultWholesaleRatio: decimal.RequireFromString("0.8"), AllowCreateSubAgent: &one,
+	})
+	require.NoError(t, err)
+	_, _, err = model.PlatformFundAgentTx(l1.ID, "fund", 100_000_000, "pg-stress-fund-l1", 1, "root", "seed")
+	require.NoError(t, err)
+
+	l2, l2User, _, err := model.CreateChildAgentTx(model.CreateChildAgentParams{
+		ParentAgentID: l1.ID, Username: "pg_stress_l2", Password: "StrongPass123!", Name: "PG L2",
+		SubdomainPrefix: "pgl2", DefaultWholesaleRatio: decimal.RequireFromString("1.1"),
+		AllowCreateSubAgent: &one, InitialTransferQuota: 40_000_000, IdempotencyKey: "pg-stress-l2-init",
+		OperatorUserID: l1User.Id, OperatorRole: "agent",
+	})
+	require.NoError(t, err)
+
+	l3, l3User, _, err := model.CreateChildAgentTx(model.CreateChildAgentParams{
+		ParentAgentID: l2.ID, Username: "pg_stress_l3", Password: "StrongPass123!", Name: "PG L3",
+		SubdomainPrefix: "pgl3", DefaultWholesaleRatio: decimal.RequireFromString("1.4"),
+		InitialTransferQuota: 20_000_000, IdempotencyKey: "pg-stress-l3-init",
+		OperatorUserID: l2User.Id, OperatorRole: "agent",
+	})
+	require.NoError(t, err)
+
+	rRules, _, err := ValidateAndNormalizePriceRules(model.AgentPriceScopeRetail, l3.ID, l3.DefaultTemplateID, []model.AgentPriceRule{
+		{ModelName: "gpt-4o", RuleType: model.AgentPriceRuleTypeRatio, RuleValue: "2.000000", Enabled: 1},
+	})
+	require.NoError(t, err)
+	require.NoError(t, model.ReplaceAgentPriceRulesTx(model.AgentPriceScopeRetail, l3.ID, l3.DefaultTemplateID, rRules, l3User.Id))
+	_ = InvalidateAgentPricingCache(context.Background())
+
+	sub3, _, _, err := model.CreateAgentSubUserTx(model.CreateAgentSubUserParams{
+		AgentID: l3.ID, Username: "pg_stress_sub3", Password: "StrongPass123!",
+		PricingTemplateID: l3.DefaultTemplateID, InitialTransferQuota: 10_000_000,
+		IdempotencyKey: "pg-stress-sub3-init", OperatorUserID: l3User.Id, OperatorRole: "agent",
+	})
+	require.NoError(t, err)
+
+	// Pre-submit 12 async tasks for concurrent recalc & late refund racing against batch settlement.
+	const asyncCount = 12
+	for i := range asyncCount {
+		tid := fmt.Sprintf("pg-stress-task-%02d", i)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+		c.Set(common.RequestIdKey, fmt.Sprintf("pg-task-req-%02d", i))
+		c.Set("id", sub3.Id)
+		_ = ResolveAgentPricing(c, &relaycommon.RelayInfo{UserId: sub3.Id, OriginModelName: "gpt-4o"}, hosttypes.GroupRatioInfo{GroupRatio: 1.0})
+		require.NoError(t, model.DecreaseUserQuota(sub3.Id, 20_000, true))
+		model.UpdateUserUsedQuotaAndRequestCount(sub3.Id, 20_000)
+		other := model.NewLogOther()
+		other.SetPublic("is_task", true)
+		other.SetPublic("task_sync_terminal", false)
+		other.SetPublic("task_id", tid)
+		model.RecordConsumeLog(c, sub3.Id, model.RecordConsumeLogParams{
+			ModelName: "gpt-4o", Quota: 20_000, Group: "default", Other: other,
+		})
+		OnAgentTaskSucceeded(tid)
+	}
+
+	var deadlockOrErr atomic.Int64
+	var errSampleMu sync.Mutex
+	var errSamples []string
+	recordErr := func(label string, e error) {
+		if e == nil {
+			return
+		}
+		deadlockOrErr.Add(1)
+		errSampleMu.Lock()
+		if len(errSamples) < 10 {
+			errSamples = append(errSamples, fmt.Sprintf("%s: %v", label, e))
+		}
+		errSampleMu.Unlock()
+	}
+
+	var wg sync.WaitGroup
+
+	// Workers A: concurrent L1 <-> L2 transfers & recalls.
+	for i := range 10 {
+		wg.Go(func() {
+			action := "transfer"
+			if i%2 == 1 {
+				action = "recall"
+			}
+			_, _, e := model.TransferParentChildAgentQuotaTx(l1.ID, l2.ID, action, 100_000, fmt.Sprintf("pg-l1l2-%s-%02d", action, i), l1User.Id, "stress")
+			recordErr("L1<->L2", e)
+		})
+	}
+	// Workers B: concurrent L2 <-> L3 transfers & recalls.
+	for i := range 10 {
+		wg.Go(func() {
+			action := "transfer"
+			if i%2 == 1 {
+				action = "recall"
+			}
+			_, _, e := model.TransferParentChildAgentQuotaTx(l2.ID, l3.ID, action, 50_000, fmt.Sprintf("pg-l2l3-%s-%02d", action, i), l2User.Id, "stress")
+			recordErr("L2<->L3", e)
+		})
+	}
+	// Workers C: concurrent L3 <-> SubUser3 transfers & recalls.
+	for i := range 10 {
+		wg.Go(func() {
+			action := "transfer"
+			if i%2 == 1 {
+				action = "recall"
+			}
+			_, _, e := model.TransferAgentSubUserQuotaTx(l3.ID, sub3.Id, action, 25_000, fmt.Sprintf("pg-l3sub-%s-%02d", action, i), l3User.Id, "stress")
+			recordErr("L3<->Sub3", e)
+		})
+	}
+	// Workers D: concurrent sync consumptions across SubUser3, L2 self, and L3 self.
+	for i := range 15 {
+		wg.Go(func() {
+			uid := sub3.Id
+			quota := 10_000
+			if i%3 == 1 {
+				uid = l2User.Id
+				quota = 11_000
+			} else if i%3 == 2 {
+				uid = l3User.Id
+				quota = 14_000
+			}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			c.Set(common.RequestIdKey, fmt.Sprintf("pg-sync-consume-%02d", i))
+			c.Set("id", uid)
+			_ = ResolveAgentPricing(c, &relaycommon.RelayInfo{UserId: uid, OriginModelName: "gpt-4o"}, hosttypes.GroupRatioInfo{GroupRatio: 1.0})
+			if e := model.DecreaseUserQuota(uid, quota, true); e != nil {
+				recordErr("decrease", e)
+				return
+			}
+			model.UpdateUserUsedQuotaAndRequestCount(uid, quota)
+			model.RecordConsumeLog(c, uid, model.RecordConsumeLogParams{ModelName: "gpt-4o", Quota: quota, Group: "default"})
+		})
+	}
+	// Workers E: concurrent batch settlements across L1, L2, L3.
+	for range 6 {
+		wg.Go(func() {
+			_, e := SettleDueAgentProfits(0, 50)
+			recordErr("settle", e)
+		})
+	}
+	// Workers F: concurrent late refunds on the pre-submitted async tasks racing against batch settlement.
+	for i := range asyncCount {
+		wg.Go(func() {
+			tid := fmt.Sprintf("pg-stress-task-%02d", i)
+			if e := model.IncreaseUserQuota(sub3.Id, 20_000, true); e != nil {
+				recordErr("refund_credit", e)
+				return
+			}
+			if e := db.Model(&model.User{}).Where("id = ?", sub3.Id).Update("used_quota", gorm.Expr("used_quota - ?", 20_000)).Error; e != nil {
+				recordErr("refund_used", e)
+				return
+			}
+			if _, e := model.RefundAgentProfitRecordTx(tid, "pg stress refund", common.GetTimestamp()); e != nil {
+				recordErr("refund_tx", e)
+			}
+		})
+	}
+
+	wg.Wait()
+	assert.Equal(t, int64(0), deadlockOrErr.Load(), "PostgreSQL 16.9 high-concurrency stress test must have 0 deadlocks/errors: %v", errSamples)
+
+	// Final settle pass & assert BOTH local & tree conservation === 0!
+	_, err = SettleDueAgentProfits(0, 500)
+	require.NoError(t, err)
+	assertTreeBalanced(t, "PG_STRESS_FINAL", l1.ID, l2.ID, l3.ID)
 }

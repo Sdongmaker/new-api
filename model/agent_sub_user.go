@@ -247,13 +247,18 @@ func CreateAgentSubUserTx(params CreateAgentSubUserParams) (*User, *AgentSubUser
 			}
 			return err
 		}
-		if agent.Status != AgentStatusActive {
+		chain, err := GetAgentAncestorChain(tx, agent.ID)
+		if err != nil {
+			return err
+		}
+		if ResolveEffectiveAgentStatus(chain) != AgentStatusActive {
 			return ErrAgentInactive
 		}
 		agentUserID = agent.UserID
 
-		// P0-2: enforce sub-user whitelists are strict subsets of agent whitelists.
-		if !isSubsetOfStrings(agent.AllowedModels, normalizedModels) || !isSubsetOfStrings(agent.AllowedGroups, normalizedGroups) {
+		// P0-2 + P0-6: enforce sub-user whitelists are strict subsets of effective ancestor chain whitelists.
+		effModels, modelsRestricted, effGroups, groupsRestricted := ResolveEffectiveAgentWhitelist(chain)
+		if !IsSubsetOfPolicy(effModels, modelsRestricted, normalizedModels) || !IsSubsetOfPolicy(effGroups, groupsRestricted, normalizedGroups) {
 			return ErrAgentSubUserWhitelistExceedsAgent
 		}
 
@@ -435,6 +440,11 @@ func UpdateAgentSubUserTx(agentID int64, subUserID int, params UpdateAgentSubUse
 			}
 			return err
 		}
+		chain, err := GetAgentAncestorChain(tx, agent.ID)
+		if err != nil {
+			return err
+		}
+		effModels, modelsRestricted, effGroups, groupsRestricted := ResolveEffectiveAgentWhitelist(chain)
 		if err := lockForUpdate(tx).Where("agent_id = ? AND user_id = ?", agentID, subUserID).First(&before).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return ErrAgentSubUserNotFound
@@ -470,7 +480,7 @@ func UpdateAgentSubUserTx(agentID int64, subUserID int, params UpdateAgentSubUse
 		}
 		if params.AllowedModels != nil {
 			norm := NormalizeStringList(*params.AllowedModels)
-			if !isSubsetOfStrings(agent.AllowedModels, norm) {
+			if !IsSubsetOfPolicy(effModels, modelsRestricted, norm) {
 				return ErrAgentSubUserWhitelistExceedsAgent
 			}
 			after.AllowedModels = norm
@@ -478,7 +488,7 @@ func UpdateAgentSubUserTx(agentID int64, subUserID int, params UpdateAgentSubUse
 		}
 		if params.AllowedGroups != nil {
 			norm := NormalizeStringList(*params.AllowedGroups)
-			if !isSubsetOfStrings(agent.AllowedGroups, norm) {
+			if !IsSubsetOfPolicy(effGroups, groupsRestricted, norm) {
 				return ErrAgentSubUserWhitelistExceedsAgent
 			}
 			after.AllowedGroups = norm

@@ -21,7 +21,16 @@ import (
 	"github.com/shopspring/decimal"
 )
 
-const agentPricingSnapshotContextKey = "agent_pricing_snapshot"
+const (
+	agentPricingSnapshotContextKey      = "agent_pricing_snapshot"
+	agentPricingChainSnapshotContextKey = "agent_pricing_chain_snapshot"
+)
+
+func init() {
+	model.OnAgentPricingChanged = func() {
+		_ = InvalidateAgentPricingCache(context.Background())
+	}
+}
 
 var (
 	ErrAgentPriceInversion        = errors.New("retail price cannot be lower than wholesale price")
@@ -52,6 +61,46 @@ type AgentPricingSnapshot struct {
 	RetailRuleID        int64           `json:"retail_rule_id,omitempty"`
 	RetailRuleType      string          `json:"retail_rule_type"`
 	FloorApplied        bool            `json:"floor_applied,omitempty"`
+}
+
+// AgentPricingHopSnapshot is the isolated per-hop pricing snapshot persisted
+// into agent_profit_records.pricing_snapshot. It NEVER embeds ancestor
+// wholesale ratios (P0-5 privacy boundary).
+type AgentPricingHopSnapshot struct {
+	AgentID             int64           `json:"agent_id"`
+	BeneficiaryLevel    int             `json:"beneficiary_level"`
+	SourceAgentID       int64           `json:"source_agent_id"`
+	ChildAgentID        int64           `json:"child_agent_id,omitempty"`
+	SubUserID           int             `json:"sub_user_id"`
+	ConsumeSource       string          `json:"consume_source"`
+	IsLeafHop           bool            `json:"is_leaf_hop"`
+	ModelName           string          `json:"model_name"`
+	TemplateID          int64           `json:"template_id,omitempty"`
+	TemplateVersion     int64           `json:"template_version,omitempty"`
+	UpstreamGroupRatio  decimal.Decimal `json:"upstream_group_ratio"`
+	WholesaleEffRatio   decimal.Decimal `json:"wholesale_eff_ratio"`
+	RetailEffRatio      decimal.Decimal `json:"retail_eff_ratio"`
+	WholesaleFinalRatio decimal.Decimal `json:"wholesale_final_ratio"`
+	RetailFinalRatio    decimal.Decimal `json:"retail_final_ratio"`
+	WholesaleRuleID     int64           `json:"wholesale_rule_id,omitempty"`
+	WholesaleRuleType   string          `json:"wholesale_rule_type"`
+	RetailRuleID        int64           `json:"retail_rule_id,omitempty"`
+	RetailRuleType      string          `json:"retail_rule_type"`
+	FloorApplied        bool            `json:"floor_applied,omitempty"`
+}
+
+// AgentPricingChainSnapshot holds the full multi-hop pricing resolution frozen
+// onto gin.Context during HandleGroupRatio. Each hop in Hops is serialized
+// individually into its own agent_profit_records row.
+type AgentPricingChainSnapshot struct {
+	ConsumerUserID     int                       `json:"consumer_user_id"`
+	SourceAgentID      int64                     `json:"source_agent_id"`
+	ConsumeSource      string                    `json:"consume_source"`
+	ModelName          string                    `json:"model_name"`
+	UpstreamGroupRatio decimal.Decimal           `json:"upstream_group_ratio"`
+	BilledEffRatio     decimal.Decimal           `json:"billed_eff_ratio"`
+	BilledFinalRatio   decimal.Decimal           `json:"billed_final_ratio"`
+	Hops               []AgentPricingHopSnapshot `json:"hops"`
 }
 
 type agentPricingBundle struct {
@@ -89,6 +138,25 @@ func GetAgentPricingSnapshot(c *gin.Context) *AgentPricingSnapshot {
 	}
 	if v, ok := c.Get(agentPricingSnapshotContextKey); ok {
 		if snap, ok := v.(*AgentPricingSnapshot); ok && snap != nil {
+			return snap
+		}
+	}
+	return nil
+}
+
+func SetAgentPricingChainSnapshot(c *gin.Context, snap *AgentPricingChainSnapshot) {
+	if c == nil || snap == nil {
+		return
+	}
+	c.Set(agentPricingChainSnapshotContextKey, snap)
+}
+
+func GetAgentPricingChainSnapshot(c *gin.Context) *AgentPricingChainSnapshot {
+	if c == nil {
+		return nil
+	}
+	if v, ok := c.Get(agentPricingChainSnapshotContextKey); ok {
+		if snap, ok := v.(*AgentPricingChainSnapshot); ok && snap != nil {
 			return snap
 		}
 	}
@@ -258,55 +326,224 @@ func resolveRetailEffRatio(bundle *agentPricingBundle, templateID int64, modelNa
 	return eff, tplID, tplVersion, ruleID, ruleType, floorApplied
 }
 
+// ResolveAgentPricingChain computes the runtime monotonic floor chain across
+// [L1], [L1, L2], or [L1, L2, L3] for both sub-user consumption and L2/L3 agent
+// self-consumption:
+//
+//	W1_eff = raw(L1)
+//	W2_eff = max(raw(L2), W1_eff)
+//	W3_eff = max(raw(L3), W2_eff)
+//	R_eff  = max(rawRetail(leaf), W_leaf_eff)   (for sub-users)
+//
+// Each returned hop in Hops is strictly isolated and contains ONLY that hop's
+// own buy/sell ratios (never embedding ancestor W1/W2 into downstream hops).
+func ResolveAgentPricingChain(chain []*model.Agent, leafTemplateID int64, consumerUserID int, modelName string, groupRatio decimal.Decimal, isAgentSelf bool) (*AgentPricingChainSnapshot, error) {
+	if len(chain) == 0 {
+		return nil, model.ErrAgentNotFound
+	}
+	if groupRatio.LessThan(decimal.Zero) {
+		groupRatio = decimal.NewFromInt(1)
+	}
+
+	k := len(chain)
+	bundles := make([]*agentPricingBundle, k)
+	wEffs := make([]decimal.Decimal, k)
+	wRuleIDs := make([]int64, k)
+	wRuleTypes := make([]string, k)
+	wFloors := make([]bool, k)
+
+	for i, ag := range chain {
+		if ag == nil {
+			return nil, model.ErrAgentNotFound
+		}
+		b, err := loadAgentPricingBundle(ag.ID)
+		if err != nil {
+			return nil, err
+		}
+		bundles[i] = b
+		rawW, ruleID, ruleType := resolveWholesaleEffRatio(b, modelName)
+		if i > 0 && rawW.LessThan(wEffs[i-1]) {
+			wEffs[i] = wEffs[i-1]
+			wRuleIDs[i] = ruleID
+			wRuleTypes[i] = ruleType
+			wFloors[i] = true
+			common.SysError(common.LogText("agent multi-hop wholesale floor applied: agent_id=%d level=%d model=%s raw_w=%s floor_w=%s",
+				ag.ID, ag.EffectiveLevel(), modelName, rawW.StringFixed(6), wEffs[i-1].StringFixed(6)))
+		} else {
+			wEffs[i] = rawW
+			wRuleIDs[i] = ruleID
+			wRuleTypes[i] = ruleType
+		}
+	}
+
+	leaf := chain[k-1]
+	if isAgentSelf {
+		billedEff := wEffs[k-1]
+		billedFinal := groupRatio.Mul(billedEff)
+		var hops []AgentPricingHopSnapshot
+		if k > 1 {
+			hops = make([]AgentPricingHopSnapshot, 0, k-1)
+			for i := range k - 1 {
+				wFinal := groupRatio.Mul(wEffs[i])
+				rFinal := groupRatio.Mul(wEffs[i+1])
+				if rFinal.LessThan(wFinal) {
+					rFinal = wFinal
+				}
+				hops = append(hops, AgentPricingHopSnapshot{
+					AgentID:             chain[i].ID,
+					BeneficiaryLevel:    chain[i].EffectiveLevel(),
+					SourceAgentID:       leaf.ID,
+					ChildAgentID:        chain[i+1].ID,
+					SubUserID:           consumerUserID,
+					ConsumeSource:       model.AgentConsumeSourceAgentSelf,
+					IsLeafHop:           false,
+					ModelName:           modelName,
+					UpstreamGroupRatio:  groupRatio,
+					WholesaleEffRatio:   wEffs[i],
+					RetailEffRatio:      wEffs[i+1],
+					WholesaleFinalRatio: wFinal,
+					RetailFinalRatio:    rFinal,
+					WholesaleRuleID:     wRuleIDs[i],
+					WholesaleRuleType:   wRuleTypes[i],
+					RetailRuleID:        wRuleIDs[i+1],
+					RetailRuleType:      wRuleTypes[i+1],
+					FloorApplied:        wFloors[i] || wFloors[i+1],
+				})
+			}
+		}
+		return &AgentPricingChainSnapshot{
+			ConsumerUserID:     consumerUserID,
+			SourceAgentID:      leaf.ID,
+			ConsumeSource:      model.AgentConsumeSourceAgentSelf,
+			ModelName:          modelName,
+			UpstreamGroupRatio: groupRatio,
+			BilledEffRatio:     billedEff,
+			BilledFinalRatio:   billedFinal,
+			Hops:               hops,
+		}, nil
+	}
+
+	// Sub-user consumption under leaf agent chain[k-1].
+	rEff, tplID, tplVer, rRuleID, rRuleType, rFloor := resolveRetailEffRatio(bundles[k-1], leafTemplateID, modelName, wEffs[k-1])
+	if rFloor {
+		common.SysError(common.LogText("agent pricing anti-inversion floor applied: agent_id=%d sub_user_id=%d model=%s wholesale_eff=%s",
+			leaf.ID, consumerUserID, modelName, wEffs[k-1].StringFixed(6)))
+	}
+	billedFinal := groupRatio.Mul(rEff)
+	hops := make([]AgentPricingHopSnapshot, 0, k)
+	for i := range k - 1 {
+		wFinal := groupRatio.Mul(wEffs[i])
+		rFinal := groupRatio.Mul(wEffs[i+1])
+		if rFinal.LessThan(wFinal) {
+			rFinal = wFinal
+		}
+		hops = append(hops, AgentPricingHopSnapshot{
+			AgentID:             chain[i].ID,
+			BeneficiaryLevel:    chain[i].EffectiveLevel(),
+			SourceAgentID:       leaf.ID,
+			ChildAgentID:        chain[i+1].ID,
+			SubUserID:           consumerUserID,
+			ConsumeSource:       model.AgentConsumeSourceSubUser,
+			IsLeafHop:           false,
+			ModelName:           modelName,
+			UpstreamGroupRatio:  groupRatio,
+			WholesaleEffRatio:   wEffs[i],
+			RetailEffRatio:      wEffs[i+1],
+			WholesaleFinalRatio: wFinal,
+			RetailFinalRatio:    rFinal,
+			WholesaleRuleID:     wRuleIDs[i],
+			WholesaleRuleType:   wRuleTypes[i],
+			RetailRuleID:        wRuleIDs[i+1],
+			RetailRuleType:      wRuleTypes[i+1],
+			FloorApplied:        wFloors[i] || wFloors[i+1],
+		})
+	}
+	leafWFinal := groupRatio.Mul(wEffs[k-1])
+	leafRFinal := billedFinal
+	if leafRFinal.LessThan(leafWFinal) {
+		leafRFinal = leafWFinal
+		rFloor = true
+	}
+	hops = append(hops, AgentPricingHopSnapshot{
+		AgentID:             leaf.ID,
+		BeneficiaryLevel:    leaf.EffectiveLevel(),
+		SourceAgentID:       leaf.ID,
+		ChildAgentID:        0,
+		SubUserID:           consumerUserID,
+		ConsumeSource:       model.AgentConsumeSourceSubUser,
+		IsLeafHop:           true,
+		ModelName:           modelName,
+		TemplateID:          tplID,
+		TemplateVersion:     tplVer,
+		UpstreamGroupRatio:  groupRatio,
+		WholesaleEffRatio:   wEffs[k-1],
+		RetailEffRatio:      rEff,
+		WholesaleFinalRatio: leafWFinal,
+		RetailFinalRatio:    leafRFinal,
+		WholesaleRuleID:     wRuleIDs[k-1],
+		WholesaleRuleType:   wRuleTypes[k-1],
+		RetailRuleID:        rRuleID,
+		RetailRuleType:      rRuleType,
+		FloorApplied:        wFloors[k-1] || rFloor,
+	})
+
+	return &AgentPricingChainSnapshot{
+		ConsumerUserID:     consumerUserID,
+		SourceAgentID:      leaf.ID,
+		ConsumeSource:      model.AgentConsumeSourceSubUser,
+		ModelName:          modelName,
+		UpstreamGroupRatio: groupRatio,
+		BilledEffRatio:     rEff,
+		BilledFinalRatio:   leafRFinal,
+		Hops:               hops,
+	}, nil
+}
+
+func leafHopToLegacySnapshot(hop AgentPricingHopSnapshot) *AgentPricingSnapshot {
+	return &AgentPricingSnapshot{
+		AgentID:             hop.AgentID,
+		SubUserID:           hop.SubUserID,
+		ModelName:           hop.ModelName,
+		TemplateID:          hop.TemplateID,
+		TemplateVersion:     hop.TemplateVersion,
+		UpstreamGroupRatio:  hop.UpstreamGroupRatio,
+		WholesaleEffRatio:   hop.WholesaleEffRatio,
+		RetailEffRatio:      hop.RetailEffRatio,
+		WholesaleFinalRatio: hop.WholesaleFinalRatio,
+		RetailFinalRatio:    hop.RetailFinalRatio,
+		WholesaleRuleID:     hop.WholesaleRuleID,
+		WholesaleRuleType:   hop.WholesaleRuleType,
+		RetailRuleID:        hop.RetailRuleID,
+		RetailRuleType:      hop.RetailRuleType,
+		FloorApplied:        hop.FloorApplied,
+	}
+}
+
 // ComputeAgentModelPricing computes stacked (W_final = G * W_eff, R_final = G * R_eff)
-// per Spec #6.
+// across the full ancestor chain for leaf agentID and returns its leaf hop snapshot.
 func ComputeAgentModelPricing(agentID int64, templateID int64, subUserID int, modelName string, upstreamGroupRatio float64) (*AgentPricingSnapshot, error) {
-	bundle, err := loadAgentPricingBundle(agentID)
+	chain, err := model.GetAgentAncestorChain(model.DB, agentID)
 	if err != nil {
 		return nil, err
 	}
 	if math.IsNaN(upstreamGroupRatio) || math.IsInf(upstreamGroupRatio, 0) || upstreamGroupRatio < 0 {
 		upstreamGroupRatio = 1.0
 	}
-	g := decimal.NewFromFloat(upstreamGroupRatio)
-	wEff, wRuleID, wRuleType := resolveWholesaleEffRatio(bundle, modelName)
-	rEff, tplID, tplVer, rRuleID, rRuleType, floorApplied := resolveRetailEffRatio(bundle, templateID, modelName, wEff)
-
-	wFinal := g.Mul(wEff)
-	rFinal := g.Mul(rEff)
-	if rFinal.LessThan(wFinal) {
-		rFinal = wFinal
-		floorApplied = true
+	chainSnap, err := ResolveAgentPricingChain(chain, templateID, subUserID, modelName, decimal.NewFromFloat(upstreamGroupRatio), false)
+	if err != nil {
+		return nil, err
 	}
-
-	if floorApplied {
-		common.SysError(common.LogText("agent pricing anti-inversion floor applied: agent_id=%d sub_user_id=%d model=%s wholesale_eff=%s",
-			agentID, subUserID, modelName, wEff.StringFixed(6)))
+	if len(chainSnap.Hops) == 0 {
+		return nil, model.ErrAgentNotFound
 	}
-
-	return &AgentPricingSnapshot{
-		AgentID:             agentID,
-		SubUserID:           subUserID,
-		ModelName:           modelName,
-		TemplateID:          tplID,
-		TemplateVersion:     tplVer,
-		UpstreamGroupRatio:  g,
-		WholesaleEffRatio:   wEff,
-		RetailEffRatio:      rEff,
-		WholesaleFinalRatio: wFinal,
-		RetailFinalRatio:    rFinal,
-		WholesaleRuleID:     wRuleID,
-		WholesaleRuleType:   wRuleType,
-		RetailRuleID:        rRuleID,
-		RetailRuleType:      rRuleType,
-		FloorApplied:        floorApplied,
-	}, nil
+	return leafHopToLegacySnapshot(chainSnap.Hops[len(chainSnap.Hops)-1]), nil
 }
 
 // ResolveAgentPricing is the single FORK-MOUNT pricebook override inside
 // relay/helper/price.go:HandleGroupRatio.
-//   - Sub-user: applies R_final = G * R_eff and freezes AgentPricingSnapshot onto ctx.
-//   - Agent self: applies W_final = G * W_eff (no sub-user profit record).
+//   - Sub-user: applies R_leaf_final = G * R_leaf_eff and freezes multi-hop AgentPricingChainSnapshot.
+//   - L2/L3 agent self: applies W_self_final = G * W_self_eff and freezes 1..2 upstream override hops.
+//   - L1 agent self: applies W1_final = G * W1_eff (0 profit hops).
 //   - Regular user: returns groupRatioInfo unchanged.
 func ResolveAgentPricing(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, groupRatioInfo hosttypes.GroupRatioInfo) hosttypes.GroupRatioInfo {
 	if !agent_setting.IsEnabled() || relayInfo == nil || relayInfo.UserId <= 0 {
@@ -325,54 +562,214 @@ func ResolveAgentPricing(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, gro
 		return groupRatioInfo
 	}
 
+	chain := relayCtx.AncestorChain
+	if len(chain) == 0 {
+		var err error
+		chain, err = model.GetAgentAncestorChain(model.DB, relayCtx.Agent.ID)
+		if err != nil || len(chain) == 0 {
+			return groupRatioInfo
+		}
+		relayCtx.AncestorChain = chain
+	}
+
 	modelName := relayInfo.GetBillingModelName()
 	if modelName == "" {
 		modelName = relayInfo.OriginModelName
 	}
 	upstreamG := groupRatioInfo.GroupRatio
+	if math.IsNaN(upstreamG) || math.IsInf(upstreamG, 0) || upstreamG < 0 {
+		upstreamG = 1.0
+	}
+	g := decimal.NewFromFloat(upstreamG)
 
-	if relayCtx.IsAgentSelf {
-		bundle, err := loadAgentPricingBundle(relayCtx.Agent.ID)
-		if err != nil {
-			return groupRatioInfo
-		}
-		g := decimal.NewFromFloat(upstreamG)
-		wEff, _, _ := resolveWholesaleEffRatio(bundle, modelName)
-		wFinal := g.Mul(wEff)
-		if f := wFinal.InexactFloat64(); !math.IsNaN(f) && !math.IsInf(f, 0) && f >= 0 {
-			groupRatioInfo.GroupRatio = f
-		}
+	var templateID int64
+	if relayCtx.IsSubUser && relayCtx.SubUser != nil {
+		templateID = relayCtx.SubUser.PricingTemplateID
+	}
+
+	chainSnap, err := ResolveAgentPricingChain(chain, templateID, relayInfo.UserId, modelName, g, relayCtx.IsAgentSelf)
+	if err != nil || chainSnap == nil {
 		return groupRatioInfo
 	}
 
-	if relayCtx.IsSubUser && relayCtx.SubUser != nil {
-		snap, err := ComputeAgentModelPricing(relayCtx.Agent.ID, relayCtx.SubUser.PricingTemplateID, relayCtx.SubUser.UserID, modelName, upstreamG)
-		if err != nil {
-			return groupRatioInfo
+	if len(chainSnap.Hops) > 0 {
+		SetAgentPricingChainSnapshot(ctx, chainSnap)
+		if !relayCtx.IsAgentSelf {
+			SetAgentPricingSnapshot(ctx, leafHopToLegacySnapshot(chainSnap.Hops[len(chainSnap.Hops)-1]))
 		}
-		SetAgentPricingSnapshot(ctx, snap)
-		if f := snap.RetailFinalRatio.InexactFloat64(); !math.IsNaN(f) && !math.IsInf(f, 0) && f >= 0 {
-			groupRatioInfo.GroupRatio = f
-		}
+	}
+	if f := chainSnap.BilledFinalRatio.InexactFloat64(); !math.IsNaN(f) && !math.IsInf(f, 0) && f >= 0 {
+		groupRatioInfo.GroupRatio = f
 	}
 	return groupRatioInfo
 }
 
 type AgentPriceInversionWarning struct {
-	TemplateID   int64  `json:"template_id"`
-	TemplateName string `json:"template_name"`
-	ModelName    string `json:"model_name"`
-	WholesaleEff string `json:"wholesale_eff"`
-	RetailEff    string `json:"retail_eff"`
+	TemplateID     int64  `json:"template_id,omitempty"`
+	TemplateName   string `json:"template_name,omitempty"`
+	ChildAgentID   int64  `json:"child_agent_id,omitempty"`
+	ChildAgentName string `json:"child_agent_name,omitempty"`
+	ModelName      string `json:"model_name"`
+	WholesaleEff   string `json:"wholesale_eff"`
+	RetailEff      string `json:"retail_eff"`
+}
+
+func resolveChainEffectiveWholesaleForModel(chain []*model.Agent, modelName string, overrideAgentID int64, overrideDefault *decimal.Decimal, overrideRules map[string]*model.AgentPriceRule) (decimal.Decimal, error) {
+	var eff decimal.Decimal
+	for i, ag := range chain {
+		b, err := loadAgentPricingBundle(ag.ID)
+		if err != nil {
+			return decimal.Zero, err
+		}
+		activeBundle := b
+		if ag.ID == overrideAgentID && (overrideDefault != nil || overrideRules != nil) {
+			agCopy := *b.agent
+			if overrideDefault != nil {
+				agCopy.DefaultWholesaleRatio = model.FormatDecimalString(*overrideDefault)
+			}
+			rules := b.wholesaleRules
+			if overrideRules != nil {
+				rules = overrideRules
+			}
+			activeBundle = &agentPricingBundle{
+				agent:          &agCopy,
+				wholesaleRules: rules,
+				templates:      b.templates,
+				retailRules:    b.retailRules,
+			}
+		}
+		rawW, _, _ := resolveWholesaleEffRatio(activeBundle, modelName)
+		if i == 0 || rawW.GreaterThan(eff) {
+			eff = rawW
+		}
+	}
+	return eff, nil
+}
+
+// DetectDownstreamInversions scans agentID's own retail templates AND its direct
+// child agents' wholesale ratios/rules against a proposed upward wholesale update
+// so Root/L1/L2 receive non-blocking warnings without leaking grandchild details.
+func DetectDownstreamInversions(agentID int64, overrideDefaultWholesale *decimal.Decimal, overrideWholesaleRules []model.AgentPriceRule) ([]AgentPriceInversionWarning, error) {
+	chain, err := model.GetAgentAncestorChain(model.DB, agentID)
+	if err != nil {
+		return nil, err
+	}
+	bundle, err := loadAgentPricingBundle(agentID)
+	if err != nil {
+		return nil, err
+	}
+
+	var overrideRuleMap map[string]*model.AgentPriceRule
+	if overrideWholesaleRules != nil {
+		overrideRuleMap = make(map[string]*model.AgentPriceRule, len(overrideWholesaleRules))
+		for i := range overrideWholesaleRules {
+			if overrideWholesaleRules[i].Enabled != 0 {
+				r := overrideWholesaleRules[i]
+				overrideRuleMap[r.ModelName] = &r
+			}
+		}
+	}
+
+	var warnings []AgentPriceInversionWarning
+
+	// 1. Scan agentID's own retail template per-model rules.
+	for tplID, ruleMap := range bundle.retailRules {
+		tplName := ""
+		if t := bundle.templates[tplID]; t != nil {
+			tplName = t.Name
+		}
+		for modelName, rr := range ruleMap {
+			wEff, err := resolveChainEffectiveWholesaleForModel(chain, modelName, agentID, overrideDefaultWholesale, overrideRuleMap)
+			if err != nil {
+				continue
+			}
+			val, err := rr.RuleValue.Decimal()
+			if err != nil {
+				continue
+			}
+			var rEff decimal.Decimal
+			if rr.RuleType == model.AgentPriceRuleTypeFixedPrice {
+				if bp, ok := GetPlatformFixedBasePrice(modelName); ok && bp.GreaterThan(decimal.Zero) {
+					rEff = val.DivRound(bp, 12)
+				} else {
+					continue
+				}
+			} else {
+				rEff = val
+			}
+			if rEff.LessThan(wEff) {
+				warnings = append(warnings, AgentPriceInversionWarning{
+					TemplateID:   tplID,
+					TemplateName: tplName,
+					ModelName:    modelName,
+					WholesaleEff: wEff.StringFixed(6),
+					RetailEff:    rEff.StringFixed(6),
+				})
+			}
+		}
+	}
+
+	// 2. Scan direct child agents (default wholesale ratio + per-model wholesale rules).
+	children, err := model.ListDirectChildAgents(model.DB, agentID)
+	if err != nil {
+		return warnings, nil
+	}
+	parentDefaultWEff, _ := resolveChainEffectiveWholesaleForModel(chain, "", agentID, overrideDefaultWholesale, overrideRuleMap)
+	for _, child := range children {
+		if child == nil {
+			continue
+		}
+		childBundle, err := loadAgentPricingBundle(child.ID)
+		if err != nil {
+			continue
+		}
+		childDefault, err := child.DefaultWholesaleRatio.Decimal()
+		if err == nil && childDefault.GreaterThan(decimal.Zero) && childDefault.LessThan(parentDefaultWEff) {
+			warnings = append(warnings, AgentPriceInversionWarning{
+				ChildAgentID:   child.ID,
+				ChildAgentName: child.Name,
+				ModelName:      "*",
+				WholesaleEff:   parentDefaultWEff.StringFixed(6),
+				RetailEff:      childDefault.StringFixed(6),
+			})
+		}
+
+		checkedModels := make(map[string]struct{}, len(childBundle.wholesaleRules)+len(overrideRuleMap))
+		for m := range childBundle.wholesaleRules {
+			checkedModels[m] = struct{}{}
+		}
+		for m := range overrideRuleMap {
+			checkedModels[m] = struct{}{}
+		}
+		for modelName := range checkedModels {
+			parentModelWEff, err := resolveChainEffectiveWholesaleForModel(chain, modelName, agentID, overrideDefaultWholesale, overrideRuleMap)
+			if err != nil {
+				continue
+			}
+			childModelWEff, _, _ := resolveWholesaleEffRatio(childBundle, modelName)
+			if childModelWEff.LessThan(parentModelWEff) {
+				warnings = append(warnings, AgentPriceInversionWarning{
+					ChildAgentID:   child.ID,
+					ChildAgentName: child.Name,
+					ModelName:      modelName,
+					WholesaleEff:   parentModelWEff.StringFixed(6),
+					RetailEff:      childModelWEff.StringFixed(6),
+				})
+			}
+		}
+	}
+
+	return warnings, nil
 }
 
 // ValidateAndNormalizePriceRules validates bounds, fixed_price eligibility, and
-// anti-inversion rules before saving wholesale or retail price rules.
+// monotonic anti-inversion rules before saving wholesale or retail price rules.
 func ValidateAndNormalizePriceRules(scope string, agentID int64, templateID int64, rules []model.AgentPriceRule) ([]model.AgentPriceRule, []AgentPriceInversionWarning, error) {
-	bundle, err := loadAgentPricingBundle(agentID)
+	chain, err := model.GetAgentAncestorChain(model.DB, agentID)
 	if err != nil {
 		return nil, nil, err
 	}
+	targetAgent := chain[len(chain)-1]
 	seen := make(map[string]struct{}, len(rules))
 	normalized := make([]model.AgentPriceRule, 0, len(rules))
 
@@ -390,35 +787,47 @@ func ValidateAndNormalizePriceRules(scope string, agentID int64, templateID int6
 		if err != nil || val.LessThanOrEqual(decimal.Zero) {
 			return nil, nil, fmt.Errorf("%w: rule_value must be positive for %s", ErrAgentInvalidPriceRule, modelName)
 		}
+		var effVal decimal.Decimal
 		switch r.RuleType {
 		case model.AgentPriceRuleTypeRatio:
 			if val.GreaterThan(maxAgentRuleRatio) {
 				return nil, nil, fmt.Errorf("%w: ratio exceeds 100 for %s", ErrAgentInvalidPriceRule, modelName)
 			}
+			effVal = val
 		case model.AgentPriceRuleTypeFixedPrice:
 			if val.GreaterThan(maxAgentRuleFixedPrice) {
 				return nil, nil, fmt.Errorf("%w: fixed_price exceeds 1000 USD for %s", ErrAgentInvalidPriceRule, modelName)
 			}
-			if _, ok := GetPlatformFixedBasePrice(modelName); !ok {
+			basePrice, ok := GetPlatformFixedBasePrice(modelName)
+			if !ok {
 				return nil, nil, fmt.Errorf("%w: %s", ErrAgentFixedPriceUnsupported, modelName)
 			}
+			effVal = val.DivRound(basePrice, 12)
 		default:
 			return nil, nil, fmt.Errorf("%w: unsupported rule_type %s", ErrAgentInvalidPriceRule, r.RuleType)
 		}
 
-		// Retail config-time anti-inversion enforcement: R_eff >= W_eff strictly required.
-		if scope == model.AgentPriceScopeRetail && r.Enabled != 0 {
-			wEff, _, _ := resolveWholesaleEffRatio(bundle, modelName)
-			var rEff decimal.Decimal
-			if r.RuleType == model.AgentPriceRuleTypeFixedPrice {
-				basePrice, _ := GetPlatformFixedBasePrice(modelName)
-				rEff = val.DivRound(basePrice, 12)
-			} else {
-				rEff = val
+		// Downward wholesale config-time anti-inversion enforcement for L2/L3: W_child >= W_parent_eff.
+		if scope == model.AgentPriceScopeWholesale && r.Enabled != 0 && targetAgent.EffectiveLevel() > 1 && len(chain) > 1 {
+			parentWEff, err := resolveChainEffectiveWholesaleForModel(chain[:len(chain)-1], modelName, 0, nil, nil)
+			if err != nil {
+				return nil, nil, err
 			}
-			if rEff.LessThan(wEff) {
+			if effVal.LessThan(parentWEff) {
+				return nil, nil, fmt.Errorf("%w: model %s child_wholesale_eff=%s < parent_wholesale_eff=%s",
+					ErrAgentPriceInversion, modelName, effVal.StringFixed(6), parentWEff.StringFixed(6))
+			}
+		}
+
+		// Retail config-time anti-inversion enforcement: R_eff >= W_eff (full ancestor floor).
+		if scope == model.AgentPriceScopeRetail && r.Enabled != 0 {
+			wEff, err := resolveChainEffectiveWholesaleForModel(chain, modelName, 0, nil, nil)
+			if err != nil {
+				return nil, nil, err
+			}
+			if effVal.LessThan(wEff) {
 				return nil, nil, fmt.Errorf("%w: model %s retail_eff=%s < wholesale_eff=%s",
-					ErrAgentPriceInversion, modelName, rEff.StringFixed(6), wEff.StringFixed(6))
+					ErrAgentPriceInversion, modelName, effVal.StringFixed(6), wEff.StringFixed(6))
 			}
 		}
 
@@ -430,53 +839,10 @@ func ValidateAndNormalizePriceRules(scope string, agentID int64, templateID int6
 		normalized = append(normalized, r)
 	}
 
-	// For wholesale updates, scan existing retail rules to surface inversion warnings.
+	// For wholesale updates, scan own retail templates and direct children to surface inversion warnings.
 	var warnings []AgentPriceInversionWarning
 	if scope == model.AgentPriceScopeWholesale {
-		nextWholesale := make(map[string]*model.AgentPriceRule, len(normalized))
-		for i := range normalized {
-			if normalized[i].Enabled != 0 {
-				nextWholesale[normalized[i].ModelName] = &normalized[i]
-			}
-		}
-		simBundle := &agentPricingBundle{
-			agent:          bundle.agent,
-			wholesaleRules: nextWholesale,
-			templates:      bundle.templates,
-			retailRules:    bundle.retailRules,
-		}
-		for tplID, ruleMap := range bundle.retailRules {
-			tplName := ""
-			if t := bundle.templates[tplID]; t != nil {
-				tplName = t.Name
-			}
-			for modelName, rr := range ruleMap {
-				wEff, _, _ := resolveWholesaleEffRatio(simBundle, modelName)
-				val, err := rr.RuleValue.Decimal()
-				if err != nil {
-					continue
-				}
-				var rEff decimal.Decimal
-				if rr.RuleType == model.AgentPriceRuleTypeFixedPrice {
-					if bp, ok := GetPlatformFixedBasePrice(modelName); ok && bp.GreaterThan(decimal.Zero) {
-						rEff = val.DivRound(bp, 12)
-					} else {
-						continue
-					}
-				} else {
-					rEff = val
-				}
-				if rEff.LessThan(wEff) {
-					warnings = append(warnings, AgentPriceInversionWarning{
-						TemplateID:   tplID,
-						TemplateName: tplName,
-						ModelName:    modelName,
-						WholesaleEff: wEff.StringFixed(6),
-						RetailEff:    rEff.StringFixed(6),
-					})
-				}
-			}
-		}
+		warnings, _ = DetectDownstreamInversions(agentID, nil, normalized)
 	}
 
 	return normalized, warnings, nil
@@ -485,6 +851,7 @@ func ValidateAndNormalizePriceRules(scope string, agentID int64, templateID int6
 // ApplyAgentPricingDisplay filters and transforms /api/pricing output for agent
 // sub-users and anonymous visitors on agent subdomains so only allowed models &
 // retail prices are exposed (never wholesale prices or unauthorized models).
+// Shares ResolveAgentPricingChain with relay so displayed price === charged price.
 func ApplyAgentPricingDisplay(c *gin.Context, pricing []model.Pricing, groupRatio map[string]float64, usableGroup map[string]string) ([]model.Pricing, map[string]float64, map[string]string) {
 	if !agent_setting.IsEnabled() {
 		return pricing, groupRatio, usableGroup
@@ -496,6 +863,7 @@ func ApplyAgentPricingDisplay(c *gin.Context, pricing []model.Pricing, groupRati
 	var modelRestricted bool
 	var allowedGroups []string
 	var groupRestricted bool
+	var chain []*model.Agent
 
 	userID := c.GetInt("id")
 	if userID > 0 {
@@ -507,26 +875,41 @@ func ApplyAgentPricingDisplay(c *gin.Context, pricing []model.Pricing, groupRati
 			modelRestricted = relayCtx.ModelRestricted
 			allowedGroups = relayCtx.EffectiveAllowedGroups
 			groupRestricted = relayCtx.GroupRestricted
+			chain = relayCtx.AncestorChain
 		}
 	}
 	if agentID == 0 {
 		domainCtx := GetAgentDomainContext(c)
 		if domainCtx != nil && domainCtx.Kind == DomainKindAgent && domainCtx.Snapshot != nil {
+			snap := domainCtx.Snapshot
 			agentID = domainCtx.AgentID
-			templateID = domainCtx.Snapshot.DefaultTemplateID
-			allowedModels = domainCtx.Snapshot.AllowedModels
-			modelRestricted = len(allowedModels) > 0
-			allowedGroups = domainCtx.Snapshot.AllowedGroups
-			groupRestricted = len(allowedGroups) > 0
+			templateID = snap.DefaultTemplateID
+			if snap.EffectiveAllowedModelsRestricted {
+				allowedModels = snap.EffectiveAllowedModels
+				modelRestricted = true
+			} else {
+				allowedModels = snap.AllowedModels
+				modelRestricted = len(allowedModels) > 0
+			}
+			if snap.EffectiveAllowedGroupsRestricted {
+				allowedGroups = snap.EffectiveAllowedGroups
+				groupRestricted = true
+			} else {
+				allowedGroups = snap.AllowedGroups
+				groupRestricted = len(allowedGroups) > 0
+			}
 		}
 	}
 	if agentID == 0 {
 		return pricing, groupRatio, usableGroup
 	}
 
-	bundle, err := loadAgentPricingBundle(agentID)
-	if err != nil {
-		return pricing, groupRatio, usableGroup
+	if len(chain) == 0 {
+		var err error
+		chain, err = model.GetAgentAncestorChain(model.DB, agentID)
+		if err != nil || len(chain) == 0 {
+			return pricing, groupRatio, usableGroup
+		}
 	}
 
 	if groupRestricted {
@@ -554,6 +937,7 @@ func ApplyAgentPricingDisplay(c *gin.Context, pricing []model.Pricing, groupRati
 		groupRatio = nextGroupRatio
 	}
 
+	unitGroup := decimal.NewFromInt(1)
 	out := make([]model.Pricing, 0, len(pricing))
 	for _, item := range pricing {
 		if !IsModelAllowedByPolicy(allowedModels, modelRestricted, item.ModelName) {
@@ -562,7 +946,7 @@ func ApplyAgentPricingDisplay(c *gin.Context, pricing []model.Pricing, groupRati
 		if groupRestricted {
 			keptGroups := make([]string, 0, len(item.EnableGroup))
 			for _, g := range item.EnableGroup {
-				if g == "all" || IsGroupAllowedByPolicy(allowedGroups, groupRestricted, g) {
+				if (g == "all" && (!groupRestricted || len(allowedGroups) > 0)) || IsGroupAllowedByPolicy(allowedGroups, groupRestricted, g) {
 					keptGroups = append(keptGroups, g)
 				}
 			}
@@ -572,8 +956,11 @@ func ApplyAgentPricingDisplay(c *gin.Context, pricing []model.Pricing, groupRati
 			item.EnableGroup = keptGroups
 		}
 
-		wEff, _, _ := resolveWholesaleEffRatio(bundle, item.ModelName)
-		rEff, _, _, _, _, _ := resolveRetailEffRatio(bundle, templateID, item.ModelName, wEff)
+		chainSnap, err := ResolveAgentPricingChain(chain, templateID, userID, item.ModelName, unitGroup, false)
+		if err != nil || chainSnap == nil {
+			continue
+		}
+		rEff := chainSnap.BilledEffRatio
 		rMult := rEff.InexactFloat64()
 		if !math.IsNaN(rMult) && !math.IsInf(rMult, 0) && rMult >= 0 {
 			if item.BillingMode == billing_setting.BillingModeTieredExpr || item.BillingExpr != "" || len(item.BillingPluginVariants) > 0 {

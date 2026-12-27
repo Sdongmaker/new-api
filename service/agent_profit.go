@@ -12,7 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/shopspring/decimal"
-	"gorm.io/gorm/clause"
+	"gorm.io/gorm"
 )
 
 const (
@@ -47,32 +47,86 @@ func getAgentTaskStatus(c *gin.Context) model.TaskStatus {
 	return ""
 }
 
-// SplitRetailQuota splits a settled integer retailQuota into wholesaleQuota and
-// profitQuota using shopspring/decimal + WalletQuotaFromDecimalStrict.
-// Invariants guaranteed:
-//   - 0 <= wholesaleQuota <= retailQuota
-//   - profitQuota >= 0
-//   - wholesaleQuota + profitQuota == retailQuota (exact zero-drift identity)
-func SplitRetailQuota(retailQuota int64, wholesaleFinal, retailFinal decimal.Decimal) (wholesaleQuota, profitQuota int64) {
-	if retailQuota <= 0 || retailFinal.LessThanOrEqual(decimal.Zero) {
-		return 0, 0
+// SplitMultiHopQuota computes exact telescoping integer allocations across
+// 1..k hops from (billedQuota, wholesaleRatios=[B_1..B_k], billedRatio=D) using
+// shopspring/decimal + common.WalletQuotaFromDecimalStrict.
+//
+// Invariants strictly guaranteed for every billedQuota >= 0 (including 1):
+//   - 0 <= Q_1 <= Q_2 <= ... <= Q_k <= billedQuota
+//   - P_i = Q_{i+1} - Q_i >= 0 for every hop i
+//   - Equal adjacent ratios (B_i == B_{i-1}) yield strictly P_{i-1} == 0
+//   - Q_1 + SUM(P_i) === billedQuota (ZERO 1-quota rounding dust)
+func SplitMultiHopQuota(billedQuota int64, wholesaleRatios []decimal.Decimal, billedRatio decimal.Decimal) []model.MultiHopQuotaAllocation {
+	k := len(wholesaleRatios)
+	if k == 0 {
+		return nil
 	}
-	if wholesaleFinal.GreaterThanOrEqual(retailFinal) {
-		return retailQuota, 0
+	allocs := make([]model.MultiHopQuotaAllocation, k)
+	if billedQuota <= 0 {
+		return allocs
 	}
-	ratio := wholesaleFinal.DivRound(retailFinal, 12)
-	rawWholesale := decimal.NewFromInt(retailQuota).Mul(ratio)
-	w, err := common.WalletQuotaFromDecimalStrict(rawWholesale)
-	if err != nil {
-		common.SysError(common.LogText("agent profit split overflow fallback: retail=%d err=%v", retailQuota, err))
-		return retailQuota, 0
+	if billedRatio.LessThanOrEqual(decimal.Zero) {
+		for i := range k {
+			allocs[i] = model.MultiHopQuotaAllocation{
+				WholesaleQuota: billedQuota,
+				RetailQuota:    billedQuota,
+				ProfitQuota:    0,
+			}
+		}
+		return allocs
 	}
-	w64 := min(max(int64(w), 0), retailQuota)
-	return w64, retailQuota - w64
+
+	boundaries := make([]int64, k+1)
+	boundaries[k] = billedQuota
+
+	for i := range k {
+		var prev int64
+		if i > 0 {
+			prev = boundaries[i-1]
+		}
+		bi := wholesaleRatios[i]
+		switch {
+		case bi.GreaterThanOrEqual(billedRatio):
+			boundaries[i] = billedQuota
+		case i > 0 && bi.Equal(wholesaleRatios[i-1]):
+			boundaries[i] = prev
+		case bi.LessThanOrEqual(decimal.Zero):
+			boundaries[i] = prev
+		default:
+			raw := decimal.NewFromInt(billedQuota).Mul(bi).DivRound(billedRatio, 6)
+			w, err := common.WalletQuotaFromDecimalStrict(raw)
+			if err != nil {
+				common.SysError(common.LogText("agent multi-hop profit split overflow fallback: billed=%d hop=%d err=%v", billedQuota, i, err))
+				boundaries[i] = billedQuota
+			} else {
+				boundaries[i] = min(max(int64(w), prev), billedQuota)
+			}
+		}
+	}
+
+	for i := range k {
+		allocs[i] = model.MultiHopQuotaAllocation{
+			WholesaleQuota: boundaries[i],
+			RetailQuota:    boundaries[i+1],
+			ProfitQuota:    boundaries[i+1] - boundaries[i],
+		}
+	}
+	return allocs
 }
 
-// OnConsumeSettled captures every settled sub-user consumption into
-// agent_profit_records (always starting in 'pending' status).
+// SplitRetailQuota splits a settled integer retailQuota into wholesaleQuota and
+// profitQuota for a single hop via SplitMultiHopQuota.
+func SplitRetailQuota(retailQuota int64, wholesaleFinal, retailFinal decimal.Decimal) (wholesaleQuota, profitQuota int64) {
+	allocs := SplitMultiHopQuota(retailQuota, []decimal.Decimal{wholesaleFinal}, retailFinal)
+	if len(allocs) == 0 {
+		return 0, 0
+	}
+	return allocs[0].WholesaleQuota, allocs[0].ProfitQuota
+}
+
+// OnConsumeSettled captures every settled consumption for sub-users (1..3 hops)
+// and L2/L3 self-consumption (1..2 hops) into agent_profit_records using
+// telescoping integer boundaries and isolated per-hop pricing snapshots.
 func OnConsumeSettled(c *gin.Context, userId int, params model.RecordConsumeLogParams, logId int64) {
 	// Release any in-flight pre-consume daily/total quota reservation on settle.
 	ReleaseAgentPreConsumeQuota(c)
@@ -81,29 +135,86 @@ func OnConsumeSettled(c *gin.Context, userId int, params model.RecordConsumeLogP
 		return
 	}
 
-	snap := GetAgentPricingSnapshot(c)
-	if snap == nil || snap.SubUserID != userId {
-		// P1-3: Never treat params.Other["group_ratio"] (which already contains R_final)
-		// as upstream G. Resolve true upstream group ratio from ratio_setting directly.
-		relayCtx, err := ResolveAgentRelayContextForUser(userId)
-		if err != nil || relayCtx == nil || !relayCtx.IsSubUser || relayCtx.Agent == nil || relayCtx.SubUser == nil {
-			return
+	chainSnap := GetAgentPricingChainSnapshot(c)
+	if chainSnap == nil || chainSnap.ConsumerUserID != userId {
+		// Backward-compatible check if a test/caller manually attached a single-hop snapshot.
+		if legacySnap := GetAgentPricingSnapshot(c); legacySnap != nil && legacySnap.SubUserID == userId {
+			chainSnap = &AgentPricingChainSnapshot{
+				ConsumerUserID:     userId,
+				SourceAgentID:      legacySnap.AgentID,
+				ConsumeSource:      model.AgentConsumeSourceSubUser,
+				ModelName:          legacySnap.ModelName,
+				UpstreamGroupRatio: legacySnap.UpstreamGroupRatio,
+				BilledEffRatio:     legacySnap.RetailEffRatio,
+				BilledFinalRatio:   legacySnap.RetailFinalRatio,
+				Hops: []AgentPricingHopSnapshot{{
+					AgentID:             legacySnap.AgentID,
+					BeneficiaryLevel:    1,
+					SourceAgentID:       legacySnap.AgentID,
+					ChildAgentID:        0,
+					SubUserID:           userId,
+					ConsumeSource:       model.AgentConsumeSourceSubUser,
+					IsLeafHop:           true,
+					ModelName:           legacySnap.ModelName,
+					TemplateID:          legacySnap.TemplateID,
+					TemplateVersion:     legacySnap.TemplateVersion,
+					UpstreamGroupRatio:  legacySnap.UpstreamGroupRatio,
+					WholesaleEffRatio:   legacySnap.WholesaleEffRatio,
+					RetailEffRatio:      legacySnap.RetailEffRatio,
+					WholesaleFinalRatio: legacySnap.WholesaleFinalRatio,
+					RetailFinalRatio:    legacySnap.RetailFinalRatio,
+					WholesaleRuleID:     legacySnap.WholesaleRuleID,
+					WholesaleRuleType:   legacySnap.WholesaleRuleType,
+					RetailRuleID:        legacySnap.RetailRuleID,
+					RetailRuleType:      legacySnap.RetailRuleType,
+					FloorApplied:        legacySnap.FloorApplied,
+				}},
+			}
+		} else {
+			// P1-3: Never treat params.Other["group_ratio"] (which already contains billed final ratio)
+			// as upstream G. Resolve true upstream group ratio from ratio_setting directly.
+			relayCtx, err := ResolveAgentRelayContextForUser(userId)
+			if err != nil || relayCtx == nil || relayCtx.Agent == nil {
+				return
+			}
+			// L1 self-consumption has 0 profit hops (upstream is platform).
+			if relayCtx.IsAgentSelf && relayCtx.Agent.EffectiveLevel() <= 1 {
+				return
+			}
+			if !relayCtx.IsSubUser && !relayCtx.IsAgentSelf {
+				return
+			}
+			upstreamG := resolveTrueUpstreamGroupRatio(userId, params.Group)
+			common.SysError(common.LogText("agent OnConsumeSettled fallback pricing (missing snapshot): user=%d model=%s group=%s upstream_g=%.6f",
+				userId, params.ModelName, params.Group, upstreamG))
+			var tplID int64
+			if relayCtx.IsSubUser && relayCtx.SubUser != nil {
+				tplID = relayCtx.SubUser.PricingTemplateID
+			}
+			chain := relayCtx.AncestorChain
+			if len(chain) == 0 {
+				chain, err = model.GetAgentAncestorChain(model.DB, relayCtx.Agent.ID)
+				if err != nil || len(chain) == 0 {
+					return
+				}
+			}
+			chainSnap, err = ResolveAgentPricingChain(chain, tplID, userId, params.ModelName, decimal.NewFromFloat(upstreamG), relayCtx.IsAgentSelf)
+			if err != nil {
+				common.SysError(common.LogText("agent OnConsumeSettled fallback pricing error: user=%d model=%s err=%v", userId, params.ModelName, err))
+				return
+			}
 		}
-		upstreamG := resolveTrueUpstreamGroupRatio(userId, params.Group)
-		common.SysError(common.LogText("agent OnConsumeSettled fallback pricing (missing snapshot): user=%d model=%s group=%s upstream_g=%.6f",
-			userId, params.ModelName, params.Group, upstreamG))
-		snap, err = ComputeAgentModelPricing(relayCtx.Agent.ID, relayCtx.SubUser.PricingTemplateID, userId, params.ModelName, upstreamG)
-		if err != nil {
-			common.SysError(common.LogText("agent OnConsumeSettled fallback pricing error: user=%d model=%s err=%v", userId, params.ModelName, err))
-			return
-		}
+	}
+	if chainSnap == nil || len(chainSnap.Hops) == 0 {
+		return
 	}
 
-	retailQuota := int64(params.Quota)
-	if retailQuota < 0 {
-		retailQuota = 0
+	billedQuota := max(int64(params.Quota), 0)
+	wholesaleRatios := make([]decimal.Decimal, len(chainSnap.Hops))
+	for i, hop := range chainSnap.Hops {
+		wholesaleRatios[i] = hop.WholesaleFinalRatio
 	}
-	wholesaleQuota, profitQuota := SplitRetailQuota(retailQuota, snap.WholesaleFinalRatio, snap.RetailFinalRatio)
+	allocs := SplitMultiHopQuota(billedQuota, wholesaleRatios, chainSnap.BilledFinalRatio)
 
 	requestID := ""
 	if c != nil {
@@ -130,44 +241,59 @@ func OnConsumeSettled(c *gin.Context, userId int, params model.RecordConsumeLogP
 		settleAfter = 0
 	}
 
-	snapJSON := ""
-	if b, err := common.Marshal(snap); err == nil {
-		snapJSON = string(b)
-	}
-
-	rec := model.AgentProfitRecord{
-		SourceEventKey:     sourceEventKey,
-		SourceLogID:        logId,
-		SourceRequestID:    requestID,
-		SourceTaskID:       taskID,
-		AgentID:            snap.AgentID,
-		SubUserID:          userId,
-		ModelName:          params.ModelName,
-		IsAsyncTask:        boolToInt(isAsync),
-		UpstreamGroupRatio: model.FormatDecimalString(snap.UpstreamGroupRatio),
-		WholesaleRatio:     model.FormatDecimalString(snap.WholesaleFinalRatio),
-		RetailRatio:        model.FormatDecimalString(snap.RetailFinalRatio),
-		PricingSnapshot:    model.JSONText(snapJSON),
-		RetailQuota:        retailQuota,
-		WholesaleQuota:     wholesaleQuota,
-		ProfitQuota:        profitQuota,
-		Status:             model.AgentProfitStatusPending,
-		SettleEligible:     settleEligible,
-		SettleAfter:        settleAfter,
-		CreatedAt:          now,
-		UpdatedAt:          now,
-	}
-
-	res := model.DB.Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "source_event_key"}},
-		DoNothing: true,
-	}).Create(&rec)
-	if res.Error != nil {
-		common.SysError(common.LogText("failed to create agent_profit_record (key=%s): %v", sourceEventKey, res.Error))
+	var leafSubUserRetailDelta int64
+	err := model.DB.Transaction(func(tx *gorm.DB) error {
+		for i, hop := range chainSnap.Hops {
+			alloc := allocs[i]
+			// P0-5: Marshal ONLY this hop's isolated snapshot so downstream hops
+			// NEVER contain ancestor wholesale ratios.
+			snapJSON := ""
+			if b, mErr := common.Marshal(hop); mErr == nil {
+				snapJSON = string(b)
+			}
+			rec := model.AgentProfitRecord{
+				SourceEventKey:     sourceEventKey,
+				SourceLogID:        logId,
+				SourceRequestID:    requestID,
+				SourceTaskID:       taskID,
+				AgentID:            hop.AgentID,
+				SourceAgentID:      hop.SourceAgentID,
+				ChildAgentID:       hop.ChildAgentID,
+				BeneficiaryLevel:   hop.BeneficiaryLevel,
+				ConsumeSource:      hop.ConsumeSource,
+				IsLeafHop:          boolToInt(hop.IsLeafHop),
+				SubUserID:          userId,
+				ModelName:          params.ModelName,
+				IsAsyncTask:        boolToInt(isAsync),
+				UpstreamGroupRatio: model.FormatDecimalString(hop.UpstreamGroupRatio),
+				WholesaleRatio:     model.FormatDecimalString(hop.WholesaleFinalRatio),
+				RetailRatio:        model.FormatDecimalString(hop.RetailFinalRatio),
+				PricingSnapshot:    model.JSONText(snapJSON),
+				RetailQuota:        alloc.RetailQuota,
+				WholesaleQuota:     alloc.WholesaleQuota,
+				ProfitQuota:        alloc.ProfitQuota,
+				Status:             model.AgentProfitStatusPending,
+				SettleEligible:     settleEligible,
+				SettleAfter:        settleAfter,
+				CreatedAt:          now,
+				UpdatedAt:          now,
+			}
+			rowsAffected, insertErr := model.InsertAgentProfitRecordIdempotent(tx, &rec)
+			if insertErr != nil {
+				return insertErr
+			}
+			if rowsAffected > 0 && hop.IsLeafHop && hop.ConsumeSource == model.AgentConsumeSourceSubUser && alloc.RetailQuota > 0 {
+				leafSubUserRetailDelta = alloc.RetailQuota
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		common.SysError(common.LogText("failed to create agent_profit_record(s) (key=%s): %v", sourceEventKey, err))
 		return
 	}
-	if res.RowsAffected > 0 && retailQuota > 0 {
-		AdjustSubUserDailyConsumedQuota(userId, retailQuota, now)
+	if leafSubUserRetailDelta > 0 {
+		AdjustSubUserDailyConsumedQuota(userId, leafSubUserRetailDelta, now)
 	}
 }
 
@@ -255,9 +381,9 @@ func OnAgentTaskSucceeded(taskID string) {
 	}
 }
 
-// OnAgentTaskRecalculated recomputes retail/wholesale/profit for a task whose
-// actual settled quota changed (partial refund or extra delta charge), preserving
-// the frozen (wholesale_ratio, retail_ratio) from submission time.
+// OnAgentTaskRecalculated recomputes retail/wholesale/profit jointly across all
+// 1..3 hops for a task whose actual settled quota changed, preserving the frozen
+// per-hop ratios from submission time.
 func OnAgentTaskRecalculated(taskID string, actualQuota int) {
 	if !agent_setting.IsEnabled() || strings.TrimSpace(taskID) == "" || model.DB == nil {
 		return
@@ -265,22 +391,24 @@ func OnAgentTaskRecalculated(taskID string, actualQuota int) {
 	if actualQuota < 0 {
 		actualQuota = 0
 	}
-	out, err := model.RecalculateAgentProfitRecordTx(taskID, int64(actualQuota), common.GetTimestamp(), SplitRetailQuota)
+	out, err := model.RecalculateAgentProfitRecordTx(taskID, int64(actualQuota), common.GetTimestamp(), SplitMultiHopQuota)
 	if err != nil {
 		common.SysError(common.LogText("failed to recalculate agent profit for task %s: %v", taskID, err))
 		return
 	}
-	if out.AgentWalletDelta != 0 {
-		model.SyncAgentUserQuotaCacheDelta(out.AgentUserID, out.AgentWalletDelta)
+	for _, wd := range out.WalletDeltas {
+		if wd.Delta != 0 {
+			model.SyncAgentUserQuotaCacheDelta(wd.AgentUserID, wd.Delta)
+		}
 	}
-	if out.RetailDelta != 0 {
+	if out.SubUserID > 0 && out.RetailDelta != 0 {
 		AdjustSubUserDailyConsumedQuota(out.SubUserID, out.RetailDelta, out.RecordCreatedAt)
 	}
 }
 
-// OnAgentTaskRefunded handles async task failure/refund:
+// OnAgentTaskRefunded handles async task failure/refund across all 1..3 hops:
 //   - If still 'pending': transitions directly to 'reversed' with ZERO wallet change.
-//   - If already 'settled' (late refund): reverses profit from agent wallet + writes profit_reversal ledger.
+//   - If already 'settled' (late refund): reverses profit from that agent's wallet + writes profit_reversal ledger.
 func OnAgentTaskRefunded(taskID string, refundedQuota int, reason string) {
 	if !agent_setting.IsEnabled() || strings.TrimSpace(taskID) == "" || model.DB == nil {
 		return
@@ -290,10 +418,12 @@ func OnAgentTaskRefunded(taskID string, refundedQuota int, reason string) {
 		common.SysError(common.LogText("failed to reverse agent profit for task %s: %v", taskID, err))
 		return
 	}
-	if out.AgentWalletDelta != 0 {
-		model.SyncAgentUserQuotaCacheDelta(out.AgentUserID, out.AgentWalletDelta)
+	for _, wd := range out.WalletDeltas {
+		if wd.Delta != 0 {
+			model.SyncAgentUserQuotaCacheDelta(wd.AgentUserID, wd.Delta)
+		}
 	}
-	if out.RetailDelta != 0 {
+	if out.SubUserID > 0 && out.RetailDelta != 0 {
 		AdjustSubUserDailyConsumedQuota(out.SubUserID, out.RetailDelta, out.RecordCreatedAt)
 	}
 }

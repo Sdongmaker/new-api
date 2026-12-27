@@ -41,14 +41,19 @@ var (
 )
 
 type AgentRelayContext struct {
-	IsAgentSelf            bool
-	IsSubUser              bool
-	Agent                  *model.Agent
-	SubUser                *model.AgentSubUser
-	EffectiveAllowedModels []string
-	ModelRestricted        bool
-	EffectiveAllowedGroups []string
-	GroupRestricted        bool
+	IsAgentSelf                      bool
+	IsSubUser                        bool
+	Agent                            *model.Agent
+	AncestorChain                    []*model.Agent
+	SubUser                          *model.AgentSubUser
+	EffectiveStatus                  int
+	EffectiveAllowedModels           []string
+	ModelRestricted                  bool
+	EffectiveAllowedGroups           []string
+	GroupRestricted                  bool
+	EffectiveEnforceAPIHostIsolation bool
+	EffectiveAllowSubOnlineTopUp     bool
+	EffectiveAllowSelfOnlineTopUp    bool
 }
 
 type AgentRelayCheckError struct {
@@ -83,42 +88,89 @@ func GetAgentRelayContext(c *gin.Context) *AgentRelayContext {
 	return nil
 }
 
-// ResolveAgentRelayContextForUser loads the agent or sub-user relationship for userID.
+// ResolveAgentRelayContextForUser loads the agent or sub-user relationship and
+// resolves the full ancestor chain's effective status, whitelists, and cascade flags.
 // Returns (nil, nil) when userID is a regular platform user (not agent or sub-user).
 func ResolveAgentRelayContextForUser(userID int) (*AgentRelayContext, error) {
 	if !agent_setting.IsEnabled() || userID <= 0 || model.DB == nil {
 		return nil, nil
 	}
 	if sub, err := model.GetAgentSubUserByUserID(userID); err == nil && sub != nil {
-		agent, err := model.GetAgentByID(sub.AgentID)
+		chain, err := model.GetAgentAncestorChain(model.DB, sub.AgentID)
 		if err != nil {
 			return nil, err
 		}
-		models, modelRestricted := IntersectAllowedLists(agent.AllowedModels, sub.AllowedModels)
-		groups, groupRestricted := IntersectAllowedLists(agent.AllowedGroups, sub.AllowedGroups)
+		agent := chain[len(chain)-1]
+		modelLayers := make([][]string, 0, len(chain)+1)
+		groupLayers := make([][]string, 0, len(chain)+1)
+		enforceHostIsolation := false
+		allowSubTopUp := true
+		for _, a := range chain {
+			modelLayers = append(modelLayers, a.AllowedModels)
+			groupLayers = append(groupLayers, a.AllowedGroups)
+			if a.EnforceAPIHostIsolation != 0 {
+				enforceHostIsolation = true
+			}
+			if !a.AllowsSubOnlineTopUp() {
+				allowSubTopUp = false
+			}
+		}
+		modelLayers = append(modelLayers, sub.AllowedModels)
+		groupLayers = append(groupLayers, sub.AllowedGroups)
+		models, modelRestricted := IntersectAllowedChain(modelLayers...)
+		groups, groupRestricted := IntersectAllowedChain(groupLayers...)
 		return &AgentRelayContext{
-			IsSubUser:              true,
-			Agent:                  agent,
-			SubUser:                sub,
-			EffectiveAllowedModels: models,
-			ModelRestricted:        modelRestricted,
-			EffectiveAllowedGroups: groups,
-			GroupRestricted:        groupRestricted,
+			IsSubUser:                        true,
+			Agent:                            agent,
+			AncestorChain:                    chain,
+			SubUser:                          sub,
+			EffectiveStatus:                  ResolveEffectiveAgentStatus(chain),
+			EffectiveAllowedModels:           models,
+			ModelRestricted:                  modelRestricted,
+			EffectiveAllowedGroups:           groups,
+			GroupRestricted:                  groupRestricted,
+			EffectiveEnforceAPIHostIsolation: enforceHostIsolation,
+			EffectiveAllowSubOnlineTopUp:     allowSubTopUp,
 		}, nil
 	} else if err != nil && !errors.Is(err, model.ErrAgentSubUserNotFound) {
 		return nil, err
 	}
 
 	if agent, err := model.GetAgentByUserID(userID); err == nil && agent != nil {
-		models := slices.Clone([]string(agent.AllowedModels))
-		groups := slices.Clone([]string(agent.AllowedGroups))
+		chain, err := model.GetAgentAncestorChain(model.DB, agent.ID)
+		if err != nil {
+			return nil, err
+		}
+		leaf := chain[len(chain)-1]
+		modelLayers := make([][]string, 0, len(chain))
+		groupLayers := make([][]string, 0, len(chain))
+		enforceHostIsolation := false
+		allowSubTopUp := true
+		for _, a := range chain {
+			modelLayers = append(modelLayers, a.AllowedModels)
+			groupLayers = append(groupLayers, a.AllowedGroups)
+			if a.EnforceAPIHostIsolation != 0 {
+				enforceHostIsolation = true
+			}
+			if !a.AllowsSubOnlineTopUp() {
+				allowSubTopUp = false
+			}
+		}
+		models, modelRestricted := IntersectAllowedChain(modelLayers...)
+		groups, groupRestricted := IntersectAllowedChain(groupLayers...)
+		effStatus := ResolveEffectiveAgentStatus(chain)
 		return &AgentRelayContext{
-			IsAgentSelf:            true,
-			Agent:                  agent,
-			EffectiveAllowedModels: models,
-			ModelRestricted:        len(models) > 0,
-			EffectiveAllowedGroups: groups,
-			GroupRestricted:        len(groups) > 0,
+			IsAgentSelf:                      true,
+			Agent:                            leaf,
+			AncestorChain:                    chain,
+			EffectiveStatus:                  effStatus,
+			EffectiveAllowedModels:           models,
+			ModelRestricted:                  modelRestricted,
+			EffectiveAllowedGroups:           groups,
+			GroupRestricted:                  groupRestricted,
+			EffectiveEnforceAPIHostIsolation: enforceHostIsolation,
+			EffectiveAllowSubOnlineTopUp:     allowSubTopUp,
+			EffectiveAllowSelfOnlineTopUp:    leaf.AllowsSelfOnlineTopUp() && effStatus == model.AgentStatusActive,
 		}, nil
 	} else if err != nil && !errors.Is(err, model.ErrAgentNotFound) {
 		return nil, err
@@ -126,35 +178,16 @@ func ResolveAgentRelayContextForUser(userID int) (*AgentRelayContext, error) {
 	return nil, nil
 }
 
-// IntersectAllowedLists intersects an agent-level whitelist with a sub-user
-// whitelist. P0-2: returns restricted=true whenever EITHER layer has a non-empty
-// list; an empty intersection with restricted=true means FAIL-CLOSE (deny all).
+// IntersectAllowedChain intersects an arbitrary number of whitelist layers
+// monotonically (L1 -> L2 -> L3 -> SubUser). Any non-empty layer sets
+// restricted=true; an empty intersection with restricted=true is strictly Fail-Close.
+func IntersectAllowedChain(layers ...[]string) (allowed []string, restricted bool) {
+	return model.IntersectAllowedPolicy(layers...)
+}
+
+// IntersectAllowedLists intersects a parent whitelist with a child whitelist.
 func IntersectAllowedLists(parent, child []string) (allowed []string, restricted bool) {
-	if len(parent) == 0 && len(child) == 0 {
-		return nil, false
-	}
-	if len(parent) == 0 {
-		out := slices.Clone(child)
-		slices.Sort(out)
-		return out, true
-	}
-	if len(child) == 0 {
-		out := slices.Clone(parent)
-		slices.Sort(out)
-		return out, true
-	}
-	parentSet := make(map[string]struct{}, len(parent))
-	for _, p := range parent {
-		parentSet[p] = struct{}{}
-	}
-	out := make([]string, 0, len(child))
-	for _, c := range child {
-		if _, ok := parentSet[c]; ok {
-			out = append(out, c)
-		}
-	}
-	slices.Sort(out)
-	return out, true
+	return IntersectAllowedChain(parent, child)
 }
 
 // IsModelAllowedByPolicy checks modelName against a whitelist with an explicit
@@ -219,7 +252,11 @@ func CheckAgentTokenPolicy(c *gin.Context, userID int, enforceGroup bool) *Agent
 		SetAgentRelayContext(c, relayCtx)
 	}
 
-	if relayCtx.Agent == nil || relayCtx.Agent.Status != model.AgentStatusActive {
+	effStatus := relayCtx.EffectiveStatus
+	if effStatus == 0 && relayCtx.Agent != nil {
+		effStatus = relayCtx.Agent.Status
+	}
+	if relayCtx.Agent == nil || effStatus != model.AgentStatusActive {
 		return &AgentRelayCheckError{
 			StatusCode: http.StatusForbidden,
 			Code:       "AGENT_SUSPENDED",
@@ -243,7 +280,8 @@ func CheckAgentTokenPolicy(c *gin.Context, userID int, enforceGroup bool) *Agent
 				Message:    "API key is not allowed on this domain",
 			}
 		}
-		if relayCtx.IsSubUser && domainCtx.Kind == DomainKindPrimary && relayCtx.Agent.EnforceAPIHostIsolation != 0 {
+		enforceHostIsolation := relayCtx.EffectiveEnforceAPIHostIsolation || relayCtx.Agent.EnforceAPIHostIsolation != 0
+		if (relayCtx.IsSubUser || (relayCtx.IsAgentSelf && relayCtx.Agent.EffectiveLevel() > 1)) && domainCtx.Kind == DomainKindPrimary && enforceHostIsolation {
 			return &AgentRelayCheckError{
 				StatusCode: http.StatusForbidden,
 				Code:       "AGENT_DOMAIN_MISMATCH",
@@ -519,14 +557,22 @@ func FilterModelsForAgentContext(c *gin.Context, userID int, models []string) []
 		return out
 	}
 	domainCtx := GetAgentDomainContext(c)
-	if domainCtx != nil && domainCtx.Kind == DomainKindAgent && domainCtx.Snapshot != nil && len(domainCtx.Snapshot.AllowedModels) > 0 {
-		out := make([]string, 0, len(models))
-		for _, m := range models {
-			if IsModelAllowedByPolicy(domainCtx.Snapshot.AllowedModels, true, m) {
-				out = append(out, m)
-			}
+	if domainCtx != nil && domainCtx.Kind == DomainKindAgent && domainCtx.Snapshot != nil {
+		snap := domainCtx.Snapshot
+		restricted := snap.EffectiveAllowedModelsRestricted || len(snap.AllowedModels) > 0
+		allowed := snap.EffectiveAllowedModels
+		if !snap.EffectiveAllowedModelsRestricted && len(snap.AllowedModels) > 0 {
+			allowed = snap.AllowedModels
 		}
-		return out
+		if restricted {
+			out := make([]string, 0, len(models))
+			for _, m := range models {
+				if IsModelAllowedByPolicy(allowed, true, m) {
+					out = append(out, m)
+				}
+			}
+			return out
+		}
 	}
 	return models
 }
@@ -545,7 +591,13 @@ func IsModelAllowedForAgentContext(c *gin.Context, userID int, modelName string)
 	}
 	domainCtx := GetAgentDomainContext(c)
 	if domainCtx != nil && domainCtx.Kind == DomainKindAgent && domainCtx.Snapshot != nil {
-		return IsModelAllowedByPolicy(domainCtx.Snapshot.AllowedModels, len(domainCtx.Snapshot.AllowedModels) > 0, modelName)
+		snap := domainCtx.Snapshot
+		restricted := snap.EffectiveAllowedModelsRestricted || len(snap.AllowedModels) > 0
+		allowed := snap.EffectiveAllowedModels
+		if !snap.EffectiveAllowedModelsRestricted && len(snap.AllowedModels) > 0 {
+			allowed = snap.AllowedModels
+		}
+		return IsModelAllowedByPolicy(allowed, restricted, modelName)
 	}
 	return true
 }
@@ -562,8 +614,14 @@ func resolveEffectiveGroupPolicyForRequest(c *gin.Context, userID int) (allowed 
 		return relayCtx.EffectiveAllowedGroups, relayCtx.GroupRestricted
 	}
 	domainCtx := GetAgentDomainContext(c)
-	if domainCtx != nil && domainCtx.Kind == DomainKindAgent && domainCtx.Snapshot != nil && len(domainCtx.Snapshot.AllowedGroups) > 0 {
-		return domainCtx.Snapshot.AllowedGroups, true
+	if domainCtx != nil && domainCtx.Kind == DomainKindAgent && domainCtx.Snapshot != nil {
+		snap := domainCtx.Snapshot
+		if snap.EffectiveAllowedGroupsRestricted {
+			return snap.EffectiveAllowedGroups, true
+		}
+		if len(snap.AllowedGroups) > 0 {
+			return snap.AllowedGroups, true
+		}
 	}
 	return nil, false
 }
@@ -640,7 +698,9 @@ func GetSubUserDailyConsumedQuota(subUserID int) (int64, error) {
 	}
 	var sum int64
 	if err := model.DB.Model(&model.AgentProfitRecord{}).
-		Where("sub_user_id = ? AND status IN ? AND created_at >= ?", subUserID, []string{model.AgentProfitStatusPending, model.AgentProfitStatusSettled}, dayStart).
+		Where("sub_user_id = ? AND consume_source = ? AND is_leaf_hop = 1 AND status IN ? AND created_at >= ?",
+			subUserID, model.AgentConsumeSourceSubUser,
+			[]string{model.AgentProfitStatusPending, model.AgentProfitStatusSettled}, dayStart).
 		Select("COALESCE(SUM(retail_quota), 0)").
 		Scan(&sum).Error; err != nil {
 		return 0, err
@@ -686,7 +746,9 @@ func GetSubUserTotalConsumedQuota(subUserID int) (int64, error) {
 	}
 	var profitRetailSum int64
 	if err := model.DB.Model(&model.AgentProfitRecord{}).
-		Where("sub_user_id = ? AND status IN ?", subUserID, []string{model.AgentProfitStatusPending, model.AgentProfitStatusSettled}).
+		Where("sub_user_id = ? AND consume_source = ? AND is_leaf_hop = 1 AND status IN ?",
+			subUserID, model.AgentConsumeSourceSubUser,
+			[]string{model.AgentProfitStatusPending, model.AgentProfitStatusSettled}).
 		Select("COALESCE(SUM(retail_quota), 0)").
 		Scan(&profitRetailSum).Error; err != nil {
 		return 0, err
