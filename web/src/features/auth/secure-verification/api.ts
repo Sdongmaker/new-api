@@ -310,7 +310,7 @@ async function verifyOAuth(
   signal: AbortSignal
 ): Promise<SecurityProof> {
   // FORK-MOUNT: agent — route step-up OAuth verification through broker on agent subdomains
-  if (useSystemConfigStore.getState().agentSite) {
+  if (useSystemConfigStore.getState().config.agentSite) {
     return verifyAgentOAuth(provider, operation, signal)
   }
   const exchange = await openOAuthPopup({

@@ -22,11 +22,13 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
 import * as authApi from '@/features/auth/api'
+import { verify as verifySecurity } from '@/features/auth/secure-verification/api'
 import { UserAuthForm } from '@/features/auth/sign-in/components/user-auth-form'
 import { SignUpForm } from '@/features/auth/sign-up/components/sign-up-form'
 import type { SystemStatus } from '@/features/auth/types'
 import { STATUS_QUERY_KEY } from '@/lib/status-query'
 import { AgentOAuthCallbackPage } from '@/routes/oauth/agent-callback'
+import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import * as agentApi from '../api'
 import { AgentSiteConfigTab } from '../console/site-config-tab'
@@ -124,6 +126,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
+  useSystemConfigStore.getState().setConfig({ agentSite: undefined })
 })
 
 describe('Agent subdomain OAuth login & sign-up visibility and start routing', () => {
@@ -387,5 +390,37 @@ describe('AgentSiteConfigTab allow_oauth_login toggle', () => {
         })
       )
     })
+  })
+})
+
+describe('Step-up OAuth verification routing on agent subdomains', () => {
+  test('routes secure-verification oauth method through verifyAgentOAuth when config.agentSite is set', async () => {
+    useSystemConfigStore.getState().setConfig({
+      agentSite: baseAgentStatus.agent_site,
+    })
+    const expectedProof = {
+      proof_token: 'proof-agent-oauth-1',
+      expires_at: Math.floor(Date.now() / 1000) + 300,
+      method: 'oauth' as const,
+      scope: 'account.password.set' as const,
+    }
+    const verifySpy = vi
+      .spyOn(agentOAuth, 'verifyAgentOAuth')
+      .mockResolvedValue(expectedProof)
+
+    const controller = new AbortController()
+    const proof = await verifySecurity(
+      { method: 'oauth', provider: 'google' },
+      { scope: 'account.password.set' },
+      false,
+      controller.signal
+    )
+
+    expect(verifySpy).toHaveBeenCalledWith(
+      'google',
+      { scope: 'account.password.set' },
+      controller.signal
+    )
+    expect(proof).toEqual(expectedProof)
   })
 })
