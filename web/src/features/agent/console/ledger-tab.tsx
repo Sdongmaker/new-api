@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQuery } from '@tanstack/react-query'
+import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { Download, RefreshCw } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -51,6 +51,7 @@ import {
   buildLedgerCsv,
   downloadTextFile,
   formatAgentLedgerRemark,
+  shouldRetryAgentReadQuery,
 } from '../lib/helpers'
 import type { AgentLedger } from '../types'
 
@@ -97,6 +98,8 @@ export function AgentLedgerTab() {
   const ledgerQuery = useQuery({
     queryKey: AGENT_QUERY_KEYS.ledger(queryParams),
     queryFn: () => listAgentLedger(queryParams),
+    placeholderData: keepPreviousData,
+    retry: shouldRetryAgentReadQuery,
   })
 
   const handleExportCsv = () => {
@@ -342,7 +345,13 @@ export function AgentLedgerTab() {
         <ErrorState onRetry={() => void ledgerQuery.refetch()} />
       )}
       {!ledgerQuery.isLoading && !ledgerQuery.isError && (
-        <>
+        <div
+          className={
+            ledgerQuery.isPlaceholderData
+              ? 'space-y-4 opacity-60 transition-opacity'
+              : 'space-y-4'
+          }
+        >
           <StaticDataTable
             columns={columns}
             data={ledgerQuery.data?.items ?? []}
@@ -356,7 +365,7 @@ export function AgentLedgerTab() {
             onPageChange={setPage}
             onPageSizeChange={setPageSize}
           />
-        </>
+        </div>
       )}
     </div>
   )

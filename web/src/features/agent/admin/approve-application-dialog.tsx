@@ -48,6 +48,7 @@ import {
   extractAgentServerConflict,
   generateIdempotencyKey,
   parseQuotaFromInput,
+  shouldRetryAgentReadQuery,
   validateHttpsLogoUrl,
   validateSubdomainPrefix,
 } from '../lib/helpers'
@@ -131,6 +132,7 @@ function ApproveApplicationDialogContent(props: {
     queryFn: getAdminReservedPrefixes,
     enabled: props.open,
     staleTime: 5 * 60 * 1000,
+    retry: shouldRetryAgentReadQuery,
   })
 
   const modelsQuery = useQuery({
@@ -138,6 +140,7 @@ function ApproveApplicationDialogContent(props: {
     queryFn: listPlatformPricingModels,
     enabled: props.open,
     staleTime: 5 * 60 * 1000,
+    retry: shouldRetryAgentReadQuery,
   })
 
   const groupsQuery = useQuery({
@@ -145,6 +148,7 @@ function ApproveApplicationDialogContent(props: {
     queryFn: listAdminPlatformGroups,
     enabled: props.open,
     staleTime: 5 * 60 * 1000,
+    retry: shouldRetryAgentReadQuery,
   })
 
   const reservedData = reservedQuery.data

@@ -54,7 +54,10 @@ import {
   TreeReconcilePanel,
 } from '../components/reconcile-panel'
 import { AGENT_QUERY_KEYS, LEDGER_TYPE_META } from '../constants'
-import { formatAgentLedgerRemark } from '../lib/helpers'
+import {
+  formatAgentLedgerRemark,
+  shouldRetryAgentReadQuery,
+} from '../lib/helpers'
 import type { AdminAgentSummary, AgentLedger } from '../types'
 
 interface AdminReconcileDrawerProps {
@@ -88,12 +91,14 @@ function AdminReconcileDrawerContent(props: AdminReconcileDrawerProps) {
     queryKey: AGENT_QUERY_KEYS.adminReconcile(agentId),
     queryFn: () => getAdminAgentReconcile(agentId),
     enabled: props.open && agentId > 0,
+    retry: shouldRetryAgentReadQuery,
   })
 
   const treeReconcileQuery = useQuery({
     queryKey: AGENT_QUERY_KEYS.adminTreeReconcile(treeRootId),
     queryFn: () => getAdminAgentTreeReconcile(treeRootId),
     enabled: props.open && activeTab === 'tree' && treeRootId > 0,
+    retry: shouldRetryAgentReadQuery,
   })
 
   const settleMutation = useMutation({

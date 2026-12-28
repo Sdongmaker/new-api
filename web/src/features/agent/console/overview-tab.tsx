@@ -56,6 +56,7 @@ import { useAuthStore } from '@/stores/auth-store'
 import { getAgentOverview } from '../api'
 import { ReconcilePanel } from '../components/reconcile-panel'
 import { AGENT_LEVEL, AGENT_QUERY_KEYS } from '../constants'
+import { shouldRetryAgentReadQuery } from '../lib/helpers'
 
 const QUICK_START_DISMISS_KEY = 'agent_console_quick_start_dismissed'
 
@@ -77,6 +78,7 @@ export function AgentOverviewTab() {
   const overviewQuery = useQuery({
     queryKey: AGENT_QUERY_KEYS.overview,
     queryFn: getAgentOverview,
+    retry: shouldRetryAgentReadQuery,
   })
 
   if (overviewQuery.isLoading) {

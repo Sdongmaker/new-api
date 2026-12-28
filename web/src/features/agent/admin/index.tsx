@@ -16,7 +16,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  keepPreviousData,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query'
 import {
   ClipboardList,
   Edit3,
@@ -84,6 +89,7 @@ import {
   AGENT_STATUS,
   AGENT_STATUS_META,
 } from '../constants'
+import { shouldRetryAgentReadQuery } from '../lib/helpers'
 import { formatRatioNumber } from '../lib/pricing'
 import type { AdminAgentSummary } from '../types'
 import { AgentFormDialog } from './agent-form-dialog'
@@ -155,7 +161,14 @@ export function AdminAgentsPage() {
     queryKey: AGENT_QUERY_KEYS.adminList(queryParams),
     queryFn: () => listAdminAgents(queryParams),
     enabled: activeTab === 'agents',
+    placeholderData: keepPreviousData,
+    retry: shouldRetryAgentReadQuery,
   })
+
+  const piggybackedPendingCount = listQuery.data?.pending_applications_count
+  const needsFallbackPendingBadge =
+    activeTab !== 'agents' ||
+    (listQuery.isSuccess && piggybackedPendingCount === undefined)
 
   const pendingBadgeQuery = useQuery({
     queryKey: AGENT_QUERY_KEYS.adminApplicationsPendingCount,
@@ -165,8 +178,13 @@ export function AdminAgentsPage() {
         page_size: 1,
         status: AGENT_APPLICATION_STATUS.PENDING,
       }),
+    enabled: needsFallbackPendingBadge,
+    retry: shouldRetryAgentReadQuery,
   })
-  const pendingApplicationsCount = pendingBadgeQuery.data?.pending_count ?? 0
+  const pendingApplicationsCount =
+    activeTab === 'agents' && piggybackedPendingCount !== undefined
+      ? piggybackedPendingCount
+      : (pendingBadgeQuery.data?.pending_count ?? piggybackedPendingCount ?? 0)
 
   const statusFilterItems = useMemo<Record<string, string>>(
     () => ({
@@ -628,7 +646,13 @@ export function AdminAgentsPage() {
                   <ErrorState onRetry={() => void listQuery.refetch()} />
                 )}
                 {!listQuery.isLoading && !listQuery.isError && (
-                  <>
+                  <div
+                    className={
+                      listQuery.isPlaceholderData
+                        ? 'space-y-4 opacity-60 transition-opacity'
+                        : 'space-y-4'
+                    }
+                  >
                     <StaticDataTable
                       columns={columns}
                       data={listQuery.data?.items ?? []}
@@ -642,7 +666,7 @@ export function AdminAgentsPage() {
                       onPageChange={setPage}
                       onPageSizeChange={setPageSize}
                     />
-                  </>
+                  </div>
                 )}
               </>
             )}

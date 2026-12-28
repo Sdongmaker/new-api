@@ -101,6 +101,7 @@ func setupAgent3LevelAPIFixture(t *testing.T) *agent3LevelAPIFixture {
 		&model.AgentLedger{},
 		&model.AgentProfitRecord{},
 		&model.AgentAuditLog{},
+		&model.AgentApplication{},
 		&model.Channel{},
 		&model.Ability{},
 		&model.Model{},

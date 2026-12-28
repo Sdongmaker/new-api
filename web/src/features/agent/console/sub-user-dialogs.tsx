@@ -16,7 +16,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  keepPreviousData,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query'
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -73,6 +78,7 @@ import {
   formatTemplateDisplayName,
   generateIdempotencyKey,
   parseQuotaFromInput,
+  shouldRetryAgentReadQuery,
 } from '../lib/helpers'
 import type {
   AgentPricingTemplateItem,
@@ -163,6 +169,7 @@ function SubUserFormDialogContent(props: SubUserFormDialogProps) {
     queryFn: getAgentPricingCatalog,
     enabled: props.open,
     staleTime: 60 * 1000,
+    retry: shouldRetryAgentReadQuery,
   })
 
   const { data: usableGroups = [] } = useQuery({
@@ -170,6 +177,7 @@ function SubUserFormDialogContent(props: SubUserFormDialogProps) {
     queryFn: listAgentUsableGroups,
     enabled: props.open,
     staleTime: 5 * 60 * 1000,
+    retry: shouldRetryAgentReadQuery,
   })
 
   const modelOptions = useMemo<Option[]>(
@@ -930,6 +938,8 @@ export function SubUserLogsDrawer(props: SubUserLogsDrawerProps) {
     queryKey: AGENT_QUERY_KEYS.subUserLogs(userId, params),
     queryFn: () => listAgentSubUserLogs(userId, params),
     enabled: props.open && userId > 0,
+    placeholderData: keepPreviousData,
+    retry: shouldRetryAgentReadQuery,
   })
 
   const columns = useMemo<StaticDataTableColumn<AgentSubUserLogEntry>[]>(
@@ -1013,7 +1023,13 @@ export function SubUserLogsDrawer(props: SubUserLogsDrawerProps) {
             <ErrorState onRetry={() => void logsQuery.refetch()} />
           )}
           {!logsQuery.isLoading && !logsQuery.isError && (
-            <>
+            <div
+              className={
+                logsQuery.isPlaceholderData
+                  ? 'space-y-4 opacity-60 transition-opacity'
+                  : 'space-y-4'
+              }
+            >
               <StaticDataTable
                 columns={columns}
                 data={logsQuery.data?.items ?? []}
@@ -1027,7 +1043,7 @@ export function SubUserLogsDrawer(props: SubUserLogsDrawerProps) {
                 onPageChange={setPage}
                 onPageSizeChange={setPageSize}
               />
-            </>
+            </div>
           )}
         </div>
       </SheetContent>

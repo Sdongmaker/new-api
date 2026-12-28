@@ -89,6 +89,7 @@ import {
   extractAgentServerConflict,
   formatTemplateDisplayName,
   parseQuotaFromInput,
+  shouldRetryAgentReadQuery,
 } from '../lib/helpers'
 import {
   AGENT_PORTAL_OPTIONAL_SIDEBAR_MODULES,
@@ -169,11 +170,13 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
   const configQuery = useQuery({
     queryKey: AGENT_QUERY_KEYS.siteConfig,
     queryFn: getAgentSiteConfig,
+    retry: shouldRetryAgentReadQuery,
   })
 
   const { data: templates = [] } = useQuery({
     queryKey: AGENT_QUERY_KEYS.pricingTemplates,
     queryFn: listAgentPricingTemplates,
+    retry: shouldRetryAgentReadQuery,
   })
 
   const templateItems = useMemo<Record<string, string>>(() => {

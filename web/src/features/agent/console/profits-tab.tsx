@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQuery } from '@tanstack/react-query'
+import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { AlertTriangle, Eye, RefreshCw } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -56,6 +56,7 @@ import { formatTimestampToDate } from '@/lib/format'
 import { listAgentProfits } from '../api'
 import { ServerPagination } from '../components/server-pagination'
 import { AGENT_QUERY_KEYS, PROFIT_STATUS_META } from '../constants'
+import { shouldRetryAgentReadQuery } from '../lib/helpers'
 import { formatRatioNumber, parsePricingSnapshot } from '../lib/pricing'
 import type { AgentProfitRecord } from '../types'
 
@@ -109,6 +110,8 @@ export function AgentProfitsTab() {
   const profitsQuery = useQuery({
     queryKey: AGENT_QUERY_KEYS.profits(queryParams),
     queryFn: () => listAgentProfits(queryParams),
+    placeholderData: keepPreviousData,
+    retry: shouldRetryAgentReadQuery,
   })
 
   const parsedSnapshot = useMemo(
@@ -363,7 +366,13 @@ export function AgentProfitsTab() {
           <ErrorState onRetry={() => void profitsQuery.refetch()} />
         )}
         {!profitsQuery.isLoading && !profitsQuery.isError && (
-          <>
+          <div
+            className={
+              profitsQuery.isPlaceholderData
+                ? 'space-y-4 opacity-60 transition-opacity'
+                : 'space-y-4'
+            }
+          >
             {(profitsQuery.data?.items ?? []).length === 0 ? (
               <EmptyState
                 bordered
@@ -388,7 +397,7 @@ export function AgentProfitsTab() {
               onPageChange={setPage}
               onPageSizeChange={setPageSize}
             />
-          </>
+          </div>
         )}
       </div>
 

@@ -1057,16 +1057,35 @@ func ListMyAgentApplications(userID int, limit int) ([]*AgentApplicationRow, err
 	return enrichAgentApplicationRows(apps, false), nil
 }
 
+// CountPendingAgentApplications returns the global number of pending
+// agent applications via an indexed status count.
+func CountPendingAgentApplications() (int64, error) {
+	var count int64
+	if err := DB.Model(&AgentApplication{}).
+		Where("status = ?", AgentApplicationStatusPending).
+		Count(&count).Error; err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
 // ListAdminAgentApplications lists applications for platform admins with
 // status/keyword filtering plus the global pending count for the tab badge.
 func ListAdminAgentApplications(filter AgentApplicationListFilter, startIdx, num int) ([]*AgentApplicationRow, int64, int64, error) {
-	tx := DB.Table("agent_applications").
-		Joins("LEFT JOIN users ON users.id = agent_applications.user_id")
+	st := strings.TrimSpace(filter.Status)
+	kw := strings.TrimSpace(filter.Keyword)
 
-	if st := strings.TrimSpace(filter.Status); st != "" && st != "all" {
+	tx := DB.Table("agent_applications")
+	if kw != "" {
+		// Only join users when keyword filtering matches applicant username/email;
+		// user metadata for the returned page is batch-hydrated by enrichAgentApplicationRows.
+		tx = tx.Joins("LEFT JOIN users ON users.id = agent_applications.user_id")
+	}
+
+	if st != "" && st != "all" {
 		tx = tx.Where("agent_applications.status = ?", st)
 	}
-	if kw := strings.TrimSpace(filter.Keyword); kw != "" {
+	if kw != "" {
 		like := "%" + strings.ToLower(kw) + "%"
 		tx = tx.Where(
 			"LOWER(agent_applications.desired_name) LIKE ? OR LOWER(agent_applications.desired_brand_name) LIKE ? OR LOWER(agent_applications.desired_prefix) LIKE ? OR LOWER(agent_applications.contact_info) LIKE ? OR LOWER(users.username) LIKE ? OR LOWER(users.email) LIKE ?",
@@ -1085,10 +1104,14 @@ func ListAdminAgentApplications(filter AgentApplicationListFilter, startIdx, num
 	}
 
 	var pendingCount int64
-	if err := DB.Model(&AgentApplication{}).
-		Where("status = ?", AgentApplicationStatusPending).
-		Count(&pendingCount).Error; err != nil {
-		return nil, 0, 0, err
+	if st == AgentApplicationStatusPending && kw == "" {
+		pendingCount = total
+	} else {
+		var err error
+		pendingCount, err = CountPendingAgentApplications()
+		if err != nil {
+			return nil, 0, 0, err
+		}
 	}
 
 	return enrichAgentApplicationRows(apps, true), total, pendingCount, nil

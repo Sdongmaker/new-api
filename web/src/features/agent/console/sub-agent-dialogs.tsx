@@ -63,6 +63,7 @@ import {
   generateIdempotencyKey,
   normalizeSubdomainPrefixInput,
   parseQuotaFromInput,
+  shouldRetryAgentReadQuery,
   validateHttpsLogoUrl,
   validateSubdomainPrefix,
 } from '../lib/helpers'
@@ -156,6 +157,7 @@ function CreateSubAgentDialogContent(props: CreateSubAgentDialogProps) {
     queryFn: getAgentPricingCatalog,
     enabled: props.open,
     staleTime: 60 * 1000,
+    retry: shouldRetryAgentReadQuery,
   })
   const catalog = catalogQuery.data
 
@@ -164,6 +166,7 @@ function CreateSubAgentDialogContent(props: CreateSubAgentDialogProps) {
     queryFn: listAgentUsableGroups,
     enabled: props.open,
     staleTime: 5 * 60 * 1000,
+    retry: shouldRetryAgentReadQuery,
   })
   const usableGroups = useMemo(
     () => groupsQuery.data ?? [],
@@ -863,6 +866,7 @@ function EditSubAgentDialogContent(props: {
     queryFn: getAgentPricingCatalog,
     enabled: props.open,
     staleTime: 60 * 1000,
+    retry: shouldRetryAgentReadQuery,
   })
   const catalog = catalogQuery.data
 
@@ -871,6 +875,7 @@ function EditSubAgentDialogContent(props: {
     queryFn: listAgentUsableGroups,
     enabled: props.open,
     staleTime: 5 * 60 * 1000,
+    retry: shouldRetryAgentReadQuery,
   })
   const usableGroups = useMemo(
     () => groupsQuery.data ?? [],

@@ -16,7 +16,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  keepPreviousData,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query'
 import {
   AlertTriangle,
   Edit3,
@@ -85,6 +90,7 @@ import { AGENT_QUERY_KEYS } from '../constants'
 import {
   formatTemplateDisplayDescription,
   formatTemplateDisplayName,
+  shouldRetryAgentReadQuery,
 } from '../lib/helpers'
 import {
   evaluateRetailRule,
@@ -152,11 +158,13 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
   const templatesQuery = useQuery({
     queryKey: AGENT_QUERY_KEYS.pricingTemplates,
     queryFn: listAgentPricingTemplates,
+    retry: shouldRetryAgentReadQuery,
   })
 
   const catalogQuery = useQuery({
     queryKey: AGENT_QUERY_KEYS.pricingCatalog,
     queryFn: getAgentPricingCatalog,
+    retry: shouldRetryAgentReadQuery,
   })
 
   const templates = useMemo(
@@ -181,6 +189,7 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
     queryKey: AGENT_QUERY_KEYS.pricingTemplateRules(activeTemplateId),
     queryFn: () => getAgentPricingTemplateRules(activeTemplateId),
     enabled: activeTemplateId > 0,
+    retry: shouldRetryAgentReadQuery,
   })
 
   const bindSubUserParams = {
@@ -193,6 +202,8 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
     queryKey: AGENT_QUERY_KEYS.subUsers(bindSubUserParams),
     queryFn: () => listAgentSubUsers(bindSubUserParams),
     enabled: Boolean(bindingTpl),
+    placeholderData: keepPreviousData,
+    retry: shouldRetryAgentReadQuery,
   })
 
   const serverRulesMap = useMemo(() => {

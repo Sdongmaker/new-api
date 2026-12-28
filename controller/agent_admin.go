@@ -156,9 +156,18 @@ func AdminListAgents(c *gin.Context) {
 	for _, a := range agents {
 		items = append(items, buildAdminAgentSummaryFromStat(a, stats[a.ID]))
 	}
-	pageInfo.SetTotal(int(total))
-	pageInfo.SetItems(items)
-	common.ApiSuccess(c, pageInfo)
+	pendingApplicationsCount, err := model.CountPendingAgentApplications()
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, gin.H{
+		"page":                       pageInfo.GetPage(),
+		"page_size":                  pageInfo.GetPageSize(),
+		"total":                      total,
+		"items":                      items,
+		"pending_applications_count": pendingApplicationsCount,
+	})
 }
 
 func AdminGetAgent(c *gin.Context) {
