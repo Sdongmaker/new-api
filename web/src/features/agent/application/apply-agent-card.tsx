@@ -85,6 +85,8 @@ function formatCooldownRemaining(
   return t('{{minutes}}m remaining', { minutes })
 }
 
+const PENDING_ORDER_EXPIRY_RETRY_DELAYS_MS = [3000, 10000, 25000] as const
+
 function formatPendingOrderCountdown(
   blockingUntil: number,
   nowSec: number,
@@ -246,23 +248,50 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
     if (!isPendingOrderBlockedRaw || pendingOrdersBlockingUntil <= 0) {
       return
     }
-    const tick = () => {
-      const currentSec = Math.floor(Date.now() / 1000)
-      setNowSec(currentSec)
-      if (
-        currentSec >= pendingOrdersBlockingUntil &&
-        autoRefetchedUntilRef.current !== pendingOrdersBlockingUntil
-      ) {
-        autoRefetchedUntilRef.current = pendingOrdersBlockingUntil
+
+    let intervalId: number | undefined
+    const retryTimeoutIds: number[] = []
+
+    const scheduleExpiryRefetches = () => {
+      if (autoRefetchedUntilRef.current === pendingOrdersBlockingUntil) {
+        return
+      }
+      autoRefetchedUntilRef.current = pendingOrdersBlockingUntil
+      const invalidate = () => {
         void queryClient.invalidateQueries({
           queryKey: AGENT_QUERY_KEYS.applicationEligibility,
         })
       }
+      invalidate()
+      for (const delayMs of PENDING_ORDER_EXPIRY_RETRY_DELAYS_MS) {
+        retryTimeoutIds.push(window.setTimeout(invalidate, delayMs))
+      }
     }
+
+    const tick = () => {
+      const currentSec = Math.floor(Date.now() / 1000)
+      setNowSec(currentSec)
+      if (currentSec >= pendingOrdersBlockingUntil) {
+        if (intervalId !== undefined) {
+          window.clearInterval(intervalId)
+          intervalId = undefined
+        }
+        scheduleExpiryRefetches()
+      }
+    }
+
     tick()
-    const timer = window.setInterval(tick, 1000)
+    if (Math.floor(Date.now() / 1000) < pendingOrdersBlockingUntil) {
+      intervalId = window.setInterval(tick, 1000)
+    }
+
     return () => {
-      window.clearInterval(timer)
+      if (intervalId !== undefined) {
+        window.clearInterval(intervalId)
+      }
+      for (const id of retryTimeoutIds) {
+        window.clearTimeout(id)
+      }
     }
   }, [isPendingOrderBlockedRaw, pendingOrdersBlockingUntil, queryClient])
 

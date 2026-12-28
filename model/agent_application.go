@@ -311,8 +311,14 @@ func CheckAgentApplicationEligibility(userID int) (*AgentApplicationEligibility,
 }
 
 // AbandonAgentApplicationPendingOrdersTx atomically transitions all currently
-// pending top-up and subscription orders belonging to userID to expired status
+// pending subscription and top-up orders belonging to userID to expired status
 // so the user can proceed with self-service agent application.
+//
+// Lock ordering: never locks users across order updates, and expires
+// subscription_orders and top_ups in separate single-table transactions using
+// FOR UPDATE ordered by id asc. This eliminates AB-BA deadlocks with payment
+// completion webhooks (which lock orders -> users) and ensures audited trade_no
+// lists reflect only rows actually locked while still pending and transitioned.
 func AbandonAgentApplicationPendingOrdersTx(userID int) (*AbandonPendingOrdersResult, error) {
 	if !agent_setting.IsSelfApplyEnabled() {
 		return nil, ErrAgentApplicationDisabled
@@ -321,87 +327,48 @@ func AbandonAgentApplicationPendingOrdersTx(userID int) (*AbandonPendingOrdersRe
 		return nil, ErrAgentAbandonOrdersNotAllowed
 	}
 
+	var user User
+	if err := DB.Select("id, role, status").Where("id = ?", userID).First(&user).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrAgentAbandonOrdersNotAllowed
+		}
+		return nil, err
+	}
+	if user.Status != common.UserStatusEnabled || user.Role != common.RoleCommonUser {
+		return nil, ErrAgentAbandonOrdersNotAllowed
+	}
+	isAgent, isSubUser, err := IsUserAgentOrSubUser(userID)
+	if err != nil {
+		return nil, err
+	}
+	if isAgent || isSubUser {
+		return nil, ErrAgentAbandonOrdersNotAllowed
+	}
+
 	result := &AbandonPendingOrdersResult{}
-	err := DB.Transaction(func(tx *gorm.DB) error {
-		var user User
-		if err := lockForUpdate(tx).Where("id = ?", userID).First(&user).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return ErrAgentAbandonOrdersNotAllowed
-			}
-			return err
-		}
-		if user.Status != common.UserStatusEnabled || user.Role != common.RoleCommonUser {
-			return ErrAgentAbandonOrdersNotAllowed
-		}
 
-		var agentCount int64
-		if err := tx.Model(&Agent{}).Where("user_id = ?", userID).Count(&agentCount).Error; err != nil {
-			return err
-		}
-		if agentCount > 0 {
-			return ErrAgentAbandonOrdersNotAllowed
-		}
-
-		var subUserCount int64
-		if err := tx.Model(&AgentSubUser{}).Where("user_id = ?", userID).Count(&subUserCount).Error; err != nil {
-			return err
-		}
-		if subUserCount > 0 {
-			return ErrAgentAbandonOrdersNotAllowed
-		}
-
-		if tx.Migrator().HasTable(&TopUp{}) {
-			var pendingTopUps []struct {
-				ID      int
-				TradeNo string
-			}
-			if err := tx.Model(&TopUp{}).
-				Select("id, trade_no").
+	if DB.Migrator().HasTable(&SubscriptionOrder{}) {
+		if err := DB.Transaction(func(tx *gorm.DB) error {
+			var locked []SubscriptionOrder
+			if err := lockForUpdate(tx).
+				Select("id, trade_no, status").
 				Where("user_id = ? AND status = ?", userID, common.TopUpStatusPending).
 				Order("id asc").
-				Scan(&pendingTopUps).Error; err != nil {
+				Find(&locked).Error; err != nil {
 				return err
 			}
-			ids := make([]int, 0, len(pendingTopUps))
-			tradeNos := make([]string, 0, len(pendingTopUps))
-			for _, row := range pendingTopUps {
-				ids = append(ids, row.ID)
+			ids := make([]int, 0, len(locked))
+			tradeNos := make([]string, 0, len(locked))
+			for _, row := range locked {
+				if row.Status != common.TopUpStatusPending {
+					continue
+				}
+				ids = append(ids, row.Id)
 				if row.TradeNo != "" {
 					tradeNos = append(tradeNos, row.TradeNo)
 				}
 			}
-			for chunk := range slices.Chunk(ids, 500) {
-				res := tx.Model(&TopUp{}).
-					Where("id IN ? AND user_id = ? AND status = ?", chunk, userID, common.TopUpStatusPending).
-					Update("status", common.TopUpStatusExpired)
-				if res.Error != nil {
-					return res.Error
-				}
-				result.ExpiredTopUps += res.RowsAffected
-			}
-			result.TopUpTradeNos = tradeNos
-		}
-
-		if tx.Migrator().HasTable(&SubscriptionOrder{}) {
-			var pendingSubOrders []struct {
-				ID      int
-				TradeNo string
-			}
-			if err := tx.Model(&SubscriptionOrder{}).
-				Select("id, trade_no").
-				Where("user_id = ? AND status = ?", userID, common.TopUpStatusPending).
-				Order("id asc").
-				Scan(&pendingSubOrders).Error; err != nil {
-				return err
-			}
-			ids := make([]int, 0, len(pendingSubOrders))
-			tradeNos := make([]string, 0, len(pendingSubOrders))
-			for _, row := range pendingSubOrders {
-				ids = append(ids, row.ID)
-				if row.TradeNo != "" {
-					tradeNos = append(tradeNos, row.TradeNo)
-				}
-			}
+			var affected int64
 			for chunk := range slices.Chunk(ids, 500) {
 				res := tx.Model(&SubscriptionOrder{}).
 					Where("id IN ? AND user_id = ? AND status = ?", chunk, userID, common.TopUpStatusPending).
@@ -409,16 +376,55 @@ func AbandonAgentApplicationPendingOrdersTx(userID int) (*AbandonPendingOrdersRe
 				if res.Error != nil {
 					return res.Error
 				}
-				result.ExpiredSubscriptionOrders += res.RowsAffected
+				affected += res.RowsAffected
 			}
+			result.ExpiredSubscriptionOrders = affected
 			result.SubscriptionOrderTradeNos = tradeNos
+			return nil
+		}); err != nil {
+			return nil, err
 		}
-
-		return nil
-	})
-	if err != nil {
-		return nil, err
 	}
+
+	if DB.Migrator().HasTable(&TopUp{}) {
+		if err := DB.Transaction(func(tx *gorm.DB) error {
+			var locked []TopUp
+			if err := lockForUpdate(tx).
+				Select("id, trade_no, status").
+				Where("user_id = ? AND status = ?", userID, common.TopUpStatusPending).
+				Order("id asc").
+				Find(&locked).Error; err != nil {
+				return err
+			}
+			ids := make([]int, 0, len(locked))
+			tradeNos := make([]string, 0, len(locked))
+			for _, row := range locked {
+				if row.Status != common.TopUpStatusPending {
+					continue
+				}
+				ids = append(ids, row.Id)
+				if row.TradeNo != "" {
+					tradeNos = append(tradeNos, row.TradeNo)
+				}
+			}
+			var affected int64
+			for chunk := range slices.Chunk(ids, 500) {
+				res := tx.Model(&TopUp{}).
+					Where("id IN ? AND user_id = ? AND status = ?", chunk, userID, common.TopUpStatusPending).
+					Update("status", common.TopUpStatusExpired)
+				if res.Error != nil {
+					return res.Error
+				}
+				affected += res.RowsAffected
+			}
+			result.ExpiredTopUps = affected
+			result.TopUpTradeNos = tradeNos
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+
 	return result, nil
 }
 

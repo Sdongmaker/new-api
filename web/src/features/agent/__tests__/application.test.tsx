@@ -982,4 +982,91 @@ describe('self-service agent application UI and root approval workflow', () => {
       vi.useRealTimers()
     }
   })
+
+  test('ApplyAgentCard stops 1s interval after countdown expiry and performs bounded clock-skew retries', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const clearIntervalSpy = vi.spyOn(window, 'clearInterval')
+      useAuthStore.getState().auth.setUser({
+        id: 110,
+        username: 'skew_user',
+        role: ROLE.USER,
+        agent_info: { is_agent: false, is_sub_user: false },
+      })
+
+      const blockingUntil = Math.floor(Date.now() / 1000) + 2
+      const stillBlockedResp = {
+        enabled: true,
+        eligible: false,
+        reason_code: 'PENDING_TOP_UP',
+        reason:
+          'You have recent unpaid top-up orders. Wait for them to expire automatically, or abandon unpaid orders below if you have not paid.',
+        pending_orders_blocking_until: blockingUntil,
+        pending_top_up_count: 1,
+        pending_subscription_order_count: 0,
+        can_abandon_pending_orders: true,
+        root_domain: '28.al',
+        reserved_prefixes: ['admin'],
+        cooldown_hours: 24,
+        min_quota: 0,
+        min_used_quota: 0,
+        require_email: false,
+      }
+      const unlockedResp = {
+        enabled: true,
+        eligible: true,
+        root_domain: '28.al',
+        reserved_prefixes: ['admin'],
+        cooldown_hours: 24,
+        min_quota: 0,
+        min_used_quota: 0,
+        require_email: false,
+      }
+
+      // 1st call: initial load (blocked)
+      // 2nd call: 0s expiry refetch (clock skew -> still blocked)
+      // 3rd call: +3s retry (still blocked)
+      // 4th call: +10s retry (server now unlocked!)
+      const eligSpy = vi
+        .spyOn(agentApi, 'getAgentApplicationEligibility')
+        .mockResolvedValueOnce(stillBlockedResp)
+        .mockResolvedValueOnce(stillBlockedResp)
+        .mockResolvedValueOnce(stillBlockedResp)
+        .mockResolvedValue(unlockedResp)
+      vi.spyOn(agentApi, 'listMyAgentApplications').mockResolvedValue([])
+
+      await renderApplyAgentCard()
+      expect(await screen.findByText('Unpaid Orders Pending')).toBeVisible()
+      expect(eligSpy).toHaveBeenCalledTimes(1)
+
+      // Advance past countdown expiry -> triggers 0s refetch AND clears the 1s interval.
+      await vi.advanceTimersByTimeAsync(2200)
+      await waitFor(() => {
+        expect(eligSpy).toHaveBeenCalledTimes(2)
+      })
+      expect(clearIntervalSpy).toHaveBeenCalled()
+      expect(screen.getByText(/Expiring shortly/)).toBeVisible()
+
+      // Advance +3s -> 1st skew retry still blocked.
+      await vi.advanceTimersByTimeAsync(3100)
+      await waitFor(() => {
+        expect(eligSpy).toHaveBeenCalledTimes(3)
+      })
+
+      // Advance to +10s -> 2nd skew retry recovers and unlocks Apply button.
+      await vi.advanceTimersByTimeAsync(7100)
+      await waitFor(() => {
+        expect(eligSpy).toHaveBeenCalledTimes(4)
+      })
+      expect(
+        await screen.findByRole('button', { name: 'Apply to Become an Agent' })
+      ).toBeVisible()
+
+      // Advancing past +25s must NOT fire another refetch because remaining timeouts were cleared on unlock.
+      await vi.advanceTimersByTimeAsync(20000)
+      expect(eligSpy).toHaveBeenCalledTimes(4)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

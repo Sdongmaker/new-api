@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -1391,6 +1392,18 @@ func TestAgentPendingOrderTTLWindowAndStaleCleanupOnCreate(t *testing.T) {
 	assert.Equal(t, common.TopUpStatusExpired, subStatusByTradeNo["STALE-SUB-1"])
 	assert.Equal(t, common.TopUpStatusPending, subStatusByTradeNo["OTHER-SUB-1"])
 
+	// 4. Concurrency race (SQLite): AbandonAgentApplicationPendingOrdersTx vs concurrent RechargeEpay webhooks.
+	require.NoError(t, db.AutoMigrate(&Log{}))
+	agent_setting.SetConfig(agent_setting.Config{
+		Enabled:          true,
+		RootDomain:       "28.al",
+		PrimaryDomain:    "new.28.al",
+		SelfApplyEnabled: true,
+	})
+	raceUserSQLite := &User{Username: "race_abandon_sqlite", Password: "h", Email: "racesq@28.al", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Quota: 100_000, AffCode: "RSQ1", AuthVersion: 1}
+	require.NoError(t, db.Create(raceUserSQLite).Error)
+	runAbandonVsWebhookConcurrencySuite(t, db, raceUserSQLite.Id, 100_000, "SQLITE-RACE")
+
 	if pgDSN := strings.TrimSpace(os.Getenv("TEST_POSTGRES_DSN")); pgDSN != "" {
 		t.Run("postgres_simple_protocol", func(t *testing.T) {
 			pgDB, err := gorm.Open(postgres.New(postgres.Config{
@@ -1400,6 +1413,7 @@ func TestAgentPendingOrderTTLWindowAndStaleCleanupOnCreate(t *testing.T) {
 			require.NoError(t, err)
 			sqlDB, err := pgDB.DB()
 			require.NoError(t, err)
+			sqlDB.SetMaxOpenConns(25)
 			t.Cleanup(func() { _ = sqlDB.Close() })
 
 			oldDB := DB
@@ -1423,6 +1437,7 @@ func TestAgentPendingOrderTTLWindowAndStaleCleanupOnCreate(t *testing.T) {
 
 			require.NoError(t, pgDB.AutoMigrate(
 				&User{},
+				&Log{},
 				&SystemTask{},
 				&UserSubscription{},
 				&TopUp{},
@@ -1513,6 +1528,8 @@ func TestAgentPendingOrderTTLWindowAndStaleCleanupOnCreate(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, int64(1), abRes.ExpiredTopUps)
 			assert.Equal(t, int64(1), abRes.ExpiredSubscriptionOrders)
+			assert.Equal(t, []string{"PG-AB-ACTIVE-1"}, abRes.TopUpTradeNos)
+			assert.Equal(t, []string{"PG-AB-SUB-1"}, abRes.SubscriptionOrderTradeNos)
 
 			var paidPG TopUp
 			require.NoError(t, pgDB.Where("trade_no = ?", "PG-AB-PAID-1").First(&paidPG).Error)
@@ -1521,6 +1538,137 @@ func TestAgentPendingOrderTTLWindowAndStaleCleanupOnCreate(t *testing.T) {
 			eligPGAfter, err := CheckAgentApplicationEligibility(uAbandon.Id)
 			require.NoError(t, err)
 			assert.True(t, eligPGAfter.Eligible)
+
+			// D: Real PostgreSQL 16.9 concurrency race — 20 goroutines racing RechargeEpay webhooks vs AbandonAgentApplicationPendingOrdersTx.
+			uRacePG := createPGUser("pg_race_abandon", "PGR1")
+			runAbandonVsWebhookConcurrencySuite(t, pgDB, uRacePG.Id, 1000, "PG-RACE")
 		})
+	}
+}
+
+// runAbandonVsWebhookConcurrencySuite races 10 concurrent RechargeEpay webhooks
+// against 10 concurrent AbandonAgentApplicationPendingOrdersTx calls (20 goroutines total)
+// on the same user's pending orders and verifies:
+//   - 0 deadlocks / unexpected DB errors
+//   - exact conservation: every order ends strictly 'success' (credited once) OR 'expired' (uncredited)
+//   - audited TopUpTradeNos strictly equals the exact set of expired orders (zero paid trade_no leakage)
+func runAbandonVsWebhookConcurrencySuite(t *testing.T, db *gorm.DB, userID int, initialQuota int, prefix string) {
+	t.Helper()
+	oldQuotaPerUnit := common.QuotaPerUnit
+	common.QuotaPerUnit = 500_000
+	t.Cleanup(func() { common.QuotaPerUnit = oldQuotaPerUnit })
+
+	const totalOrders = 20
+	const webhookWorkers = 10
+	const abandonWorkers = 10
+
+	now := common.GetTimestamp()
+	allTradeNos := make([]string, totalOrders)
+	for i := range totalOrders {
+		tradeNo := fmt.Sprintf("%s-%02d", prefix, i)
+		allTradeNos[i] = tradeNo
+		require.NoError(t, db.Create(&TopUp{
+			UserId:          userID,
+			Amount:          1,
+			Money:           1.0,
+			TradeNo:         tradeNo,
+			PaymentMethod:   "alipay",
+			PaymentProvider: PaymentProviderEpay,
+			CreateTime:      now - 30,
+			Status:          common.TopUpStatusPending,
+		}).Error)
+	}
+
+	startCh := make(chan struct{})
+	var (
+		wg                   sync.WaitGroup
+		mu                   sync.Mutex
+		unexpectedErrs       []error
+		webhookSuccessOrders = make(map[string]int)
+		abandonedTradeNos    = make(map[string]int)
+		totalAbandonedCount  int64
+	)
+
+	// 10 webhook goroutines each attempt to complete a distinct pending order (top_ups FOR UPDATE -> users UPDATE).
+	for i := range webhookWorkers {
+		tradeNo := allTradeNos[i*2]
+		wg.Go(func() {
+			<-startCh
+			alreadyDone, err := RechargeEpay(tradeNo, "alipay", "127.0.0.1")
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				if !errors.Is(err, ErrTopUpStatusInvalid) {
+					unexpectedErrs = append(unexpectedErrs, fmt.Errorf("webhook %s: %w", tradeNo, err))
+				}
+				return
+			}
+			if !alreadyDone {
+				webhookSuccessOrders[tradeNo]++
+			}
+		})
+	}
+
+	// 10 abandon goroutines concurrently expire pending orders for the same user.
+	for range abandonWorkers {
+		wg.Go(func() {
+			<-startCh
+			res, err := AbandonAgentApplicationPendingOrdersTx(userID)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				unexpectedErrs = append(unexpectedErrs, fmt.Errorf("abandon: %w", err))
+				return
+			}
+			totalAbandonedCount += res.ExpiredTopUps
+			for _, tn := range res.TopUpTradeNos {
+				abandonedTradeNos[tn]++
+			}
+		})
+	}
+
+	close(startCh)
+	wg.Wait()
+
+	require.Empty(t, unexpectedErrs, "concurrent abandon vs webhook must have zero deadlocks or unexpected errors")
+
+	var rows []TopUp
+	require.NoError(t, db.Where("trade_no IN ?", allTradeNos).Find(&rows).Error)
+	require.Len(t, rows, totalOrders)
+
+	dbSuccessSet := make(map[string]bool)
+	dbExpiredSet := make(map[string]bool)
+	for _, r := range rows {
+		switch r.Status {
+		case common.TopUpStatusSuccess:
+			dbSuccessSet[r.TradeNo] = true
+		case common.TopUpStatusExpired:
+			dbExpiredSet[r.TradeNo] = true
+		default:
+			t.Fatalf("order %s ended in unexpected status %q", r.TradeNo, r.Status)
+		}
+	}
+
+	// Exact conservation of order statuses and counts.
+	assert.Equal(t, totalOrders, len(dbSuccessSet)+len(dbExpiredSet))
+	assert.Equal(t, len(dbSuccessSet), len(webhookSuccessOrders))
+	for tn, cnt := range webhookSuccessOrders {
+		assert.Equal(t, 1, cnt, "order %s must be credited at most once", tn)
+		assert.True(t, dbSuccessSet[tn], "webhook-credited order %s must have DB status=success", tn)
+	}
+
+	// Exact quota conservation on user wallet.
+	var userAfter User
+	require.NoError(t, db.Where("id = ?", userID).First(&userAfter).Error)
+	expectedQuota := initialQuota + len(dbSuccessSet)*int(common.QuotaPerUnit)
+	assert.Equal(t, expectedQuota, userAfter.Quota, "user wallet quota must equal initial + exact credited orders")
+
+	// Exact audit trade_no fidelity (P2-1): abandonedTradeNos == dbExpiredSet, zero overlap with paid orders, zero duplicates.
+	assert.Equal(t, int64(len(dbExpiredSet)), totalAbandonedCount)
+	assert.Len(t, abandonedTradeNos, len(dbExpiredSet))
+	for tn, cnt := range abandonedTradeNos {
+		assert.Equal(t, 1, cnt, "expired order %s must appear in exactly one abandon audit result", tn)
+		assert.True(t, dbExpiredSet[tn], "audited trade_no %s must actually be expired in DB", tn)
+		assert.False(t, dbSuccessSet[tn], "paid trade_no %s must NEVER leak into abandoned audit list", tn)
 	}
 }

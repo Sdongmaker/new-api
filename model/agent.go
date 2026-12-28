@@ -1112,37 +1112,10 @@ func inspectUserActivePendingOrdersTx(tx *gorm.DB, userID int, now int64) (*Agen
 // expireStaleUserPendingOrdersTx marks only stale (past provider TTL or malformed
 // create_time <= 0) pending orders belonging to userID as expired. Active
 // in-window pending orders, non-pending rows, and other users' rows are never touched.
+// Table order strictly follows subscription_orders -> top_ups (ordered by id asc).
 func expireStaleUserPendingOrdersTx(tx *gorm.DB, userID int, now int64) error {
 	if userID <= 0 {
 		return nil
-	}
-
-	if tx.Migrator().HasTable(&TopUp{}) {
-		var rows []struct {
-			ID              int
-			PaymentProvider string
-			CreateTime      int64
-		}
-		if err := tx.Model(&TopUp{}).
-			Select("id, payment_provider, create_time").
-			Where("user_id = ? AND status = ?", userID, common.TopUpStatusPending).
-			Order("id asc").
-			Scan(&rows).Error; err != nil {
-			return err
-		}
-		var staleIDs []int
-		for _, row := range rows {
-			if row.CreateTime <= 0 || row.CreateTime+AgentPendingOrderTTLSeconds(row.PaymentProvider) <= now {
-				staleIDs = append(staleIDs, row.ID)
-			}
-		}
-		for chunk := range slices.Chunk(staleIDs, 500) {
-			if err := tx.Model(&TopUp{}).
-				Where("id IN ? AND user_id = ? AND status = ?", chunk, userID, common.TopUpStatusPending).
-				Update("status", common.TopUpStatusExpired).Error; err != nil {
-				return err
-			}
-		}
 	}
 
 	if tx.Migrator().HasTable(&SubscriptionOrder{}) {
@@ -1166,6 +1139,34 @@ func expireStaleUserPendingOrdersTx(tx *gorm.DB, userID int, now int64) error {
 		}
 		for chunk := range slices.Chunk(staleIDs, 500) {
 			if err := tx.Model(&SubscriptionOrder{}).
+				Where("id IN ? AND user_id = ? AND status = ?", chunk, userID, common.TopUpStatusPending).
+				Update("status", common.TopUpStatusExpired).Error; err != nil {
+				return err
+			}
+		}
+	}
+
+	if tx.Migrator().HasTable(&TopUp{}) {
+		var rows []struct {
+			ID              int
+			PaymentProvider string
+			CreateTime      int64
+		}
+		if err := tx.Model(&TopUp{}).
+			Select("id, payment_provider, create_time").
+			Where("user_id = ? AND status = ?", userID, common.TopUpStatusPending).
+			Order("id asc").
+			Scan(&rows).Error; err != nil {
+			return err
+		}
+		var staleIDs []int
+		for _, row := range rows {
+			if row.CreateTime <= 0 || row.CreateTime+AgentPendingOrderTTLSeconds(row.PaymentProvider) <= now {
+				staleIDs = append(staleIDs, row.ID)
+			}
+		}
+		for chunk := range slices.Chunk(staleIDs, 500) {
+			if err := tx.Model(&TopUp{}).
 				Where("id IN ? AND user_id = ? AND status = ?", chunk, userID, common.TopUpStatusPending).
 				Update("status", common.TopUpStatusExpired).Error; err != nil {
 				return err
