@@ -84,7 +84,9 @@ export function UserAuthForm({
 
   const { status } = useStatus()
   // FORK-MOUNT: agent — OAuth and Passkey are disabled on agent subdomains
-  const isAgentSubdomain = Boolean(status?.agent_site ?? status?.data?.agent_site)
+  const isAgentSubdomain = Boolean(
+    status?.agent_site ?? status?.data?.agent_site
+  )
   const passkeyLoginEnabled =
     !isAgentSubdomain &&
     Boolean(status?.passkey_login ?? status?.data?.passkey_login)
@@ -112,16 +114,19 @@ export function UserAuthForm({
     !passkeySupported ||
     (requiresLegalConsent && !agreedToLegal)
   const hasWeChatLogin = !isAgentSubdomain && Boolean(status?.wechat_login)
-  const hasOAuthLogin =
-    !isAgentSubdomain &&
-    Boolean(
-      status?.github_oauth ||
+  // FORK-MOUNT: agent — allow brokered custom OAuth providers on agent subdomains when enabled
+  const hasCustomOAuthProviders =
+    (status?.custom_oauth_providers?.length ?? 0) > 0
+  const hasOAuthLogin = isAgentSubdomain
+    ? hasCustomOAuthProviders
+    : Boolean(
+        status?.github_oauth ||
         status?.discord_oauth ||
         status?.oidc_enabled ||
         status?.linuxdo_oauth ||
         status?.telegram_oauth ||
-        (status?.custom_oauth_providers?.length ?? 0) > 0
-    )
+        hasCustomOAuthProviders
+      )
   const hasAlternativeLogin =
     passkeyLoginEnabled || hasWeChatLogin || hasOAuthLogin
 

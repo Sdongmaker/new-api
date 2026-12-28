@@ -194,6 +194,7 @@ export function createDefaultAgentPortalConfig(): AgentPortalConfig {
       endpoint_description: '',
       recommended_model: '',
     },
+    allow_oauth_login: true,
   }
 }
 
@@ -290,6 +291,7 @@ export function normalizePortalConfig(
       endpoint_description: rawGuide?.endpoint_description ?? '',
       recommended_model: rawGuide?.recommended_model ?? '',
     },
+    allow_oauth_login: raw.allow_oauth_login ?? true,
   }
 }
 
@@ -427,9 +429,7 @@ export function resolvePortalDocumentTitle(
   agentSite?: AgentSiteInfo | null
 ): string {
   const brand =
-    agentSite?.brand_name?.trim() ||
-    systemName?.trim() ||
-    DEFAULT_SYSTEM_NAME
+    agentSite?.brand_name?.trim() || systemName?.trim() || DEFAULT_SYSTEM_NAME
   const suffix = agentSite?.portal_config?.branding?.site_title_suffix?.trim()
   if (agentSite && suffix) {
     return `${brand} - ${suffix}`

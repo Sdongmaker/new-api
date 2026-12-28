@@ -30,6 +30,11 @@ import {
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
+import {
+  completeAgentOAuthBindPopup,
+  isAgentSubdomainStatus,
+  startAgentOAuth,
+} from '@/features/agent/lib/agent-oauth' // FORK-MOUNT: agent
 import { createOAuthAuthorization } from '@/features/auth/api'
 import {
   openOAuthPopup,
@@ -76,6 +81,7 @@ type PreparedOAuthBinding = AccountSecurityResult & {
   provider: string
   state: string
   url: string
+  isAgentBrokered?: boolean
 }
 
 export function AccountBindings({ profile, onUpdate }: AccountBindingsProps) {
@@ -146,6 +152,20 @@ export function AccountBindings({ profile, onUpdate }: AccountBindingsProps) {
         { scope: 'account.binding.bind', context: { provider } },
         signal
       )
+      // FORK-MOUNT: agent — route custom OAuth binding through broker on agent subdomains
+      if (isAgentSubdomainStatus(status)) {
+        const authorization = await startAgentOAuth(
+          { provider, intent: 'bind' },
+          { signal, proofToken: proof }
+        )
+        return {
+          provider,
+          state: authorization.state,
+          url: authorization.authorization_url,
+          isAgentBrokered: true,
+          notification_warning: false,
+        }
+      }
       const authorization = await createOAuthAuthorization(
         provider,
         'bind',
@@ -176,6 +196,14 @@ export function AccountBindings({ profile, onUpdate }: AccountBindingsProps) {
     const prepared = preparedBinding
     setPreparedBinding(null)
     const result = await security.run(async (signal) => {
+      // FORK-MOUNT: agent — exchange brokered popup ticket on agent subdomain
+      if (prepared.isAgentBrokered) {
+        return completeAgentOAuthBindPopup(
+          prepared.provider,
+          prepared.url,
+          signal
+        )
+      }
       let exchange: OAuthPopupExchange | undefined
       try {
         exchange = await openOAuthPopup({

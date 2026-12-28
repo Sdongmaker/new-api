@@ -35,6 +35,7 @@ var builtinReservedPrefixes = []string{
 
 type Config struct {
 	Enabled                   bool
+	OAuthEnabled              *bool
 	RootDomain                string
 	PrimaryDomain             string
 	EnvReservedPrefixes       []string
@@ -65,6 +66,7 @@ func init() {
 // ReloadFromEnv loads agent settings from environment variables.
 func ReloadFromEnv() {
 	enabled := strings.EqualFold(strings.TrimSpace(os.Getenv("AGENT_ENABLED")), "true")
+	oauthEnabled := parseBoolOrDefault(os.Getenv("AGENT_OAUTH_ENABLED"), true)
 	rootDomain := normalizeDomain(os.Getenv("AGENT_ROOT_DOMAIN"))
 	if rootDomain == "" {
 		rootDomain = "28.al"
@@ -85,6 +87,7 @@ func ReloadFromEnv() {
 
 	SetConfig(Config{
 		Enabled:                   enabled,
+		OAuthEnabled:              boolPtr(oauthEnabled),
 		RootDomain:                rootDomain,
 		PrimaryDomain:             primaryDomain,
 		EnvReservedPrefixes:       envPrefixes,
@@ -123,6 +126,11 @@ func SetConfig(next Config) {
 	if next.ApplyMinUsedQuota < 0 {
 		next.ApplyMinUsedQuota = 0
 	}
+	if next.OAuthEnabled == nil {
+		next.OAuthEnabled = boolPtr(true)
+	} else {
+		next.OAuthEnabled = boolPtr(*next.OAuthEnabled)
+	}
 
 	cleanedEnv := make([]string, 0, len(next.EnvReservedPrefixes))
 	nextEnvSet := make(map[string]struct{}, len(next.EnvReservedPrefixes))
@@ -150,6 +158,9 @@ func GetConfig() Config {
 	configMu.RLock()
 	defer configMu.RUnlock()
 	out := cfg
+	if cfg.OAuthEnabled != nil {
+		out.OAuthEnabled = boolPtr(*cfg.OAuthEnabled)
+	}
 	out.EnvReservedPrefixes = slices.Clone(cfg.EnvReservedPrefixes)
 	return out
 }
@@ -158,6 +169,26 @@ func IsEnabled() bool {
 	configMu.RLock()
 	defer configMu.RUnlock()
 	return cfg.Enabled
+}
+
+// OAuthEnabled reports whether brokered third-party OAuth on agent subdomains
+// is globally enabled (requires AGENT_ENABLED=true and AGENT_OAUTH_ENABLED!=false).
+func OAuthEnabled() bool {
+	configMu.RLock()
+	defer configMu.RUnlock()
+	return cfg.Enabled && (cfg.OAuthEnabled == nil || *cfg.OAuthEnabled)
+}
+
+// SetOAuthEnabled toggles AGENT_OAUTH_ENABLED at runtime (primarily for tests).
+func SetOAuthEnabled(enabled bool) {
+	configMu.Lock()
+	cfg.OAuthEnabled = boolPtr(enabled)
+	configMu.Unlock()
+}
+
+func boolPtr(v bool) *bool {
+	b := v
+	return &b
 }
 
 func RootDomain() string {

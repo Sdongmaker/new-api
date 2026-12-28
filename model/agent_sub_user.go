@@ -178,6 +178,7 @@ type CreateAgentSubUserParams struct {
 	Username             string
 	DisplayName          string
 	Password             string
+	AllowEmptyPassword   bool
 	Email                string
 	Source               string
 	PricingTemplateID    int64
@@ -192,18 +193,35 @@ type CreateAgentSubUserParams struct {
 	IdempotencyKey       string
 	OperatorUserID       int
 	OperatorRole         string
+	OAuthBinding         *UserOAuthBinding
+	RequireSelfRegister  bool
 }
 
+var (
+	errAgentSubUserUsernameTaken = errors.New("username already exists or has been deleted")
+	ErrAgentSelfRegisterDisabled = errors.New("agent self-registration is disabled")
+)
+
 // CreateAgentSubUserTx atomically creates a zero-platform-bonus user and binds
-// it to agent_sub_users, optionally transferring an initial quota from the agent.
-// Lock order strictly follows: agents -> users (email lock + agent user) -> agent_sub_users.
+// it to agent_sub_users, optionally binding a custom OAuth identity and
+// transferring an initial quota from the agent.
+// Lock order strictly follows: agents -> withNormalizedEmailLock(users) -> agent_sub_users -> user_oauth_bindings.
 func CreateAgentSubUserTx(params CreateAgentSubUserParams) (*User, *AgentSubUser, *AgentLedger, error) {
 	username := strings.TrimSpace(params.Username)
 	if username == "" {
 		return nil, nil, nil, common.NewMessage("Username is required")
 	}
-	if len(params.Password) < 8 {
+	if params.Password == "" {
+		if !params.AllowEmptyPassword {
+			return nil, nil, nil, common.NewMessage("Password must be at least 8 characters")
+		}
+	} else if len(params.Password) < 8 {
 		return nil, nil, nil, common.NewMessage("Password must be at least 8 characters")
+	}
+	if params.OAuthBinding != nil {
+		if params.OAuthBinding.ProviderId <= 0 || strings.TrimSpace(params.OAuthBinding.ProviderUserId) == "" {
+			return nil, nil, nil, common.NewMessage("Invalid OAuth binding")
+		}
 	}
 	if params.InitialTransferQuota < 0 || params.InitialTransferQuota > common.MaxWalletQuota {
 		return nil, nil, nil, common.NewMessage("Invalid initial transfer quota")
@@ -254,6 +272,9 @@ func CreateAgentSubUserTx(params CreateAgentSubUserParams) (*User, *AgentSubUser
 		if ResolveEffectiveAgentStatus(chain) != AgentStatusActive {
 			return ErrAgentInactive
 		}
+		if params.RequireSelfRegister && agent.AllowSelfRegister == 0 {
+			return ErrAgentSelfRegisterDisabled
+		}
 		agentUserID = agent.UserID
 
 		// P0-2 + P0-6: enforce sub-user whitelists are strict subsets of effective ancestor chain whitelists.
@@ -286,7 +307,7 @@ func CreateAgentSubUserTx(params CreateAgentSubUserParams) (*User, *AgentSubUser
 				return err
 			}
 			if existingUsernameCount > 0 {
-				return common.NewMessage("Username already exists or has been deleted")
+				return errAgentSubUserUsernameTaken
 			}
 
 			tplID := params.PricingTemplateID
@@ -360,6 +381,29 @@ func CreateAgentSubUserTx(params CreateAgentSubUserParams) (*User, *AgentSubUser
 				return err
 			}
 
+			if params.OAuthBinding != nil {
+				binding := UserOAuthBinding{
+					UserId:         createdUser.Id,
+					ProviderId:     params.OAuthBinding.ProviderId,
+					ProviderUserId: strings.TrimSpace(params.OAuthBinding.ProviderUserId),
+				}
+				var existingBindingCount int64
+				if err := tx.Model(&UserOAuthBinding{}).
+					Where("provider_id = ? AND provider_user_id = ?", binding.ProviderId, binding.ProviderUserId).
+					Count(&existingBindingCount).Error; err != nil {
+					return err
+				}
+				if existingBindingCount > 0 {
+					return ErrExternalIdentityAlreadyClaimed
+				}
+				if err := CreateUserOAuthBindingWithTx(tx, &binding); err != nil {
+					if errors.Is(err, gorm.ErrDuplicatedKey) || isDuplicateConstraintError(err) {
+						return ErrExternalIdentityAlreadyClaimed
+					}
+					return err
+				}
+			}
+
 			if transferAmount > 0 {
 				agentBefore := int64(agentUser.Quota)
 				agentAfter := agentBefore - transferAmount
@@ -396,6 +440,9 @@ func CreateAgentSubUserTx(params CreateAgentSubUserParams) (*User, *AgentSubUser
 		})
 	})
 	if err != nil {
+		if errors.Is(err, errAgentSubUserUsernameTaken) {
+			return nil, nil, nil, common.NewMessage("Username already exists or has been deleted")
+		}
 		var createErr errAgentLedgerCreateFailed
 		if errors.As(err, &createErr) && explicitIdemKey != "" {
 			var existing AgentLedger
@@ -413,6 +460,130 @@ func CreateAgentSubUserTx(params CreateAgentSubUserParams) (*User, *AgentSubUser
 		SyncAgentUserQuotaCacheDelta(agentUserID, -actualTransferred)
 	}
 	return &createdUser, &createdSub, createdLedger, nil
+}
+
+type CreateAgentOAuthSubUserParams struct {
+	AgentID              int64
+	ProviderID           int
+	ProviderSlug         string
+	ProviderName         string
+	ProviderUserID       string
+	DisplayName          string
+	Email                string
+	PricingTemplateID    int64
+	InitialTransferQuota int64
+}
+
+// CreateAgentOAuthSubUserTx creates a passwordless sub-user bound to a custom
+// OAuth provider in a single transaction with zero platform signup gift and
+// bounded random-suffix retry on concurrent username collision.
+func CreateAgentOAuthSubUserTx(params CreateAgentOAuthSubUserParams) (*User, *AgentSubUser, *AgentLedger, error) {
+	prefix := sanitizeOAuthUsernamePrefix(params.ProviderSlug)
+	displayName := strings.TrimSpace(params.DisplayName)
+	if displayName == "" {
+		name := strings.TrimSpace(params.ProviderName)
+		if name == "" {
+			name = "OAuth"
+		}
+		displayName = name + " User"
+	}
+	if runes := []rune(displayName); len(runes) > 20 {
+		displayName = string(runes[:20])
+	}
+
+	idemDigest := common.GenerateHMACWithKey([]byte("agent-oauth-reg"), fmt.Sprintf("%d:%s", params.ProviderID, params.ProviderUserID))
+	if len(idemDigest) > 24 {
+		idemDigest = idemDigest[:24]
+	}
+	idemKey := fmt.Sprintf("oauth_reg:%d:%s", params.AgentID, idemDigest)
+
+	const maxUsernameAttempts = 5
+	for attempt := range maxUsernameAttempts {
+		candidate := buildOAuthSubUsername(prefix, GetMaxUserId()+1, attempt)
+		user, sub, ledger, err := CreateAgentSubUserTx(CreateAgentSubUserParams{
+			AgentID:              params.AgentID,
+			Username:             candidate,
+			DisplayName:          displayName,
+			Password:             "",
+			AllowEmptyPassword:   true,
+			RequireSelfRegister:  true,
+			Email:                params.Email,
+			Source:               AgentSubUserSourceSelfRegister,
+			PricingTemplateID:    params.PricingTemplateID,
+			InitialTransferQuota: params.InitialTransferQuota,
+			TransferLedgerType:   AgentLedgerTypeRegisterBonus,
+			AllowZeroIfLowFund:   true,
+			IdempotencyKey:       idemKey,
+			OperatorUserID:       0,
+			OperatorRole:         "system",
+			Remark:               "OAuth self-registered on agent subdomain",
+			OAuthBinding: &UserOAuthBinding{
+				ProviderId:     params.ProviderID,
+				ProviderUserId: params.ProviderUserID,
+			},
+		})
+		if err == nil {
+			return user, sub, ledger, nil
+		}
+		if attempt < maxUsernameAttempts-1 && isUsernameCollisionError(err) {
+			continue
+		}
+		return nil, nil, nil, err
+	}
+	return nil, nil, nil, common.NewMessage("Username already exists or has been deleted")
+}
+
+func sanitizeOAuthUsernamePrefix(slug string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(slug)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		}
+		if b.Len() >= 10 {
+			break
+		}
+	}
+	if b.Len() == 0 {
+		return "oauth_"
+	}
+	return b.String() + "_"
+}
+
+func buildOAuthSubUsername(prefix string, nextID int, attempt int) string {
+	if attempt == 0 {
+		candidate := fmt.Sprintf("%s%d", prefix, nextID)
+		if len(candidate) <= UserNameMaxLength {
+			return candidate
+		}
+	}
+	suffixLen := min(6, max(4, UserNameMaxLength-len(prefix)))
+	candidate := prefix + strings.ToLower(common.GetRandomString(suffixLen))
+	if len(candidate) > UserNameMaxLength {
+		return candidate[:UserNameMaxLength]
+	}
+	return candidate
+}
+
+func isUsernameCollisionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errAgentSubUserUsernameTaken) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "Username already exists or has been deleted") ||
+		(isDuplicateConstraintError(err) && strings.Contains(strings.ToLower(msg), "username"))
+}
+
+func isDuplicateConstraintError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unique constraint") ||
+		strings.Contains(msg, "duplicate key") ||
+		strings.Contains(msg, "duplicate entry")
 }
 
 type UpdateAgentSubUserParams struct {

@@ -32,12 +32,13 @@ var (
 )
 
 type AgentPortalConfig struct {
-	Version    int                       `json:"version"`
-	Theme      AgentPortalThemeConfig    `json:"theme"`
-	Branding   AgentPortalBrandingConfig `json:"branding"`
-	Content    AgentPortalContentConfig  `json:"content"`
-	Navigation AgentPortalNavConfig      `json:"navigation"`
-	APIGuide   AgentPortalAPIGuideConfig `json:"api_guide"`
+	Version         int                       `json:"version"`
+	Theme           AgentPortalThemeConfig    `json:"theme"`
+	Branding        AgentPortalBrandingConfig `json:"branding"`
+	Content         AgentPortalContentConfig  `json:"content"`
+	Navigation      AgentPortalNavConfig      `json:"navigation"`
+	APIGuide        AgentPortalAPIGuideConfig `json:"api_guide"`
+	AllowOAuthLogin *bool                     `json:"allow_oauth_login,omitempty"`
 }
 
 type AgentPortalThemeConfig struct {
@@ -125,6 +126,7 @@ func DefaultAgentPortalConfig() AgentPortalConfig {
 		APIGuide: AgentPortalAPIGuideConfig{
 			PreferredScenario: "general",
 		},
+		AllowOAuthLogin: BoolPtr(true),
 	}
 }
 
@@ -166,7 +168,14 @@ func (c AgentPortalConfig) WithDefaults() AgentPortalConfig {
 	if strings.TrimSpace(out.APIGuide.PreferredScenario) == "" {
 		out.APIGuide.PreferredScenario = "general"
 	}
+	out.AllowOAuthLogin = cloneBoolPtr(out.AllowOAuthLogin, true)
 	return out
+}
+
+// EffectiveAllowOAuthLogin returns true when brokered third-party OAuth login
+// is enabled for this agent's subdomain (nil defaults to true).
+func (c AgentPortalConfig) EffectiveAllowOAuthLogin() bool {
+	return c.AllowOAuthLogin == nil || *c.AllowOAuthLogin
 }
 
 func (n AgentPortalNavConfig) EffectiveShowHome() bool {

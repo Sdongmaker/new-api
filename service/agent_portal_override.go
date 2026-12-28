@@ -18,12 +18,13 @@ type publicAgentPortalContent struct {
 }
 
 type publicAgentPortalConfig struct {
-	Version    int                             `json:"version"`
-	Theme      model.AgentPortalThemeConfig    `json:"theme"`
-	Branding   model.AgentPortalBrandingConfig `json:"branding"`
-	Content    publicAgentPortalContent        `json:"content"`
-	Navigation model.AgentPortalNavConfig      `json:"navigation"`
-	APIGuide   model.AgentPortalAPIGuideConfig `json:"api_guide"`
+	Version         int                             `json:"version"`
+	Theme           model.AgentPortalThemeConfig    `json:"theme"`
+	Branding        model.AgentPortalBrandingConfig `json:"branding"`
+	Content         publicAgentPortalContent        `json:"content"`
+	Navigation      model.AgentPortalNavConfig      `json:"navigation"`
+	APIGuide        model.AgentPortalAPIGuideConfig `json:"api_guide"`
+	AllowOAuthLogin *bool                           `json:"allow_oauth_login,omitempty"`
 }
 
 func buildPublicPortalConfig(portal model.AgentPortalConfig) publicAgentPortalConfig {
@@ -39,8 +40,9 @@ func buildPublicPortalConfig(portal model.AgentPortalConfig) publicAgentPortalCo
 			HeroSubtitle: p.Content.HeroSubtitle,
 			Highlights:   p.Content.Highlights,
 		},
-		Navigation: p.Navigation,
-		APIGuide:   p.APIGuide,
+		Navigation:      p.Navigation,
+		APIGuide:        p.APIGuide,
+		AllowOAuthLogin: p.AllowOAuthLogin,
 	}
 }
 
@@ -103,6 +105,7 @@ func applyAgentPortalStatusOverrides(c *gin.Context, data gin.H, snap *AgentDoma
 		"footer_html":                safeFooter,
 		"contact_info":               snap.ContactInfo,
 		"allow_self_register":        snap.AllowSelfRegister,
+		"allow_oauth_login":          agent_setting.OAuthEnabled() && portal.EffectiveAllowOAuthLogin(),
 		"allow_sub_online_topup":     snap.AllowSubOnlineTopUp,
 		"enforce_api_host_isolation": snap.EnforceAPIHostIsolation,
 		"portal_config":              buildPublicPortalConfig(portal),
