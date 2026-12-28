@@ -53,14 +53,15 @@ var agentAccessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/agent/audit-logs":                         accessTokenSessionRule,
 
 	// Self-service agent applications (Session-only)
-	"GET /api/agent/application/eligibility":         accessTokenSessionRule,
-	"GET /api/agent/application/check-availability":  accessTokenSessionRule,
-	"GET /api/agent/application/mine":                accessTokenSessionRule,
-	"POST /api/agent/application":                    accessTokenSessionRule,
-	"POST /api/agent/application/:id/withdraw":       accessTokenSessionRule,
-	"GET /api/admin/agent-applications":              accessTokenSessionRule,
-	"POST /api/admin/agent-applications/:id/approve": accessTokenSessionRule,
-	"POST /api/admin/agent-applications/:id/reject":  accessTokenSessionRule,
+	"GET /api/agent/application/eligibility":             accessTokenSessionRule,
+	"GET /api/agent/application/check-availability":      accessTokenSessionRule,
+	"GET /api/agent/application/mine":                    accessTokenSessionRule,
+	"POST /api/agent/application":                        accessTokenSessionRule,
+	"POST /api/agent/application/:id/withdraw":           accessTokenSessionRule,
+	"POST /api/agent/application/abandon-pending-orders": accessTokenSessionRule,
+	"GET /api/admin/agent-applications":                  accessTokenSessionRule,
+	"POST /api/admin/agent-applications/:id/approve":     accessTokenSessionRule,
+	"POST /api/admin/agent-applications/:id/reject":      accessTokenSessionRule,
 
 	// Agent subdomain brokered OAuth (Session-only; never reachable by PAT)
 	"POST /api/agent/oauth/start":             accessTokenSessionRule,

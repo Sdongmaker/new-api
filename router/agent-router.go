@@ -40,6 +40,7 @@ func registerAgentRoutes(apiRouter *gin.RouterGroup) {
 		agentAppRoute.GET("/mine", controller.AgentListMyApplications)
 		agentAppRoute.POST("", middleware.UserCriticalRateLimit("agent_apply"), controller.AgentSubmitApplication)
 		agentAppRoute.POST("/:id/withdraw", middleware.UserCriticalRateLimit("agent_apply_withdraw"), controller.AgentWithdrawApplication)
+		agentAppRoute.POST("/abandon-pending-orders", middleware.UserCriticalRateLimit("agent_apply_abandon_orders"), controller.AgentAbandonPendingOrders)
 	}
 
 	agentOAuthRoute := apiRouter.Group("/agent/oauth")

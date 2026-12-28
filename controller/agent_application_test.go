@@ -168,6 +168,7 @@ func newAgentApplicationTestEngine(user *model.User) *gin.Engine {
 	engine.GET("/api/agent/application/mine", AgentListMyApplications)
 	engine.POST("/api/agent/application", AgentSubmitApplication)
 	engine.POST("/api/agent/application/:id/withdraw", AgentWithdrawApplication)
+	engine.POST("/api/agent/application/abandon-pending-orders", AgentAbandonPendingOrders)
 	engine.GET("/api/admin/agent-applications", AdminListAgentApplications)
 	engine.GET("/api/admin/agents", AdminListAgents)
 	engine.POST("/api/admin/agents", func(c *gin.Context) {
@@ -1619,4 +1620,282 @@ func TestAdminListAgentsPendingCountAndApplicationListOptimization(t *testing.T)
 	assert.Equal(t, float64(2), degradedRaw.Data["total"])
 	_, hasPendingKey := degradedRaw.Data["pending_applications_count"]
 	assert.False(t, hasPendingKey, "pending_applications_count should be omitted on secondary count error")
+}
+
+func TestAgentApplicationPendingOrdersTTLAbandonAndApprovalCleanup(t *testing.T) {
+	f := setupAgentApplicationFixture(t)
+	now := common.GetTimestamp()
+
+	// 1. Stale pending orders (> 2h epay, > 24h stripe, malformed create_time=0) do NOT block eligibility or submit.
+	staleTopUp := &model.TopUp{
+		UserId:          f.directUserA.Id,
+		Amount:          10,
+		TradeNo:         "APP-STALE-EPAY-1",
+		PaymentProvider: model.PaymentProviderEpay,
+		CreateTime:      now - 7200 - 30,
+		Status:          common.TopUpStatusPending,
+	}
+	staleSub := &model.SubscriptionOrder{
+		UserId:          f.directUserA.Id,
+		PlanId:          1,
+		TradeNo:         "APP-STALE-STRIPE-1",
+		PaymentProvider: model.PaymentProviderStripe,
+		CreateTime:      now - 86400 - 30,
+		Status:          common.TopUpStatusPending,
+	}
+	malformedTopUp := &model.TopUp{
+		UserId:          f.directUserA.Id,
+		Amount:          5,
+		TradeNo:         "APP-STALE-MALFORMED-1",
+		PaymentProvider: model.PaymentProviderStripe,
+		CreateTime:      0,
+		Status:          common.TopUpStatusPending,
+	}
+	paidTopUpA := &model.TopUp{
+		UserId:          f.directUserA.Id,
+		Amount:          20,
+		TradeNo:         "APP-PAID-KEEP-A",
+		PaymentProvider: model.PaymentProviderEpay,
+		CreateTime:      now - 9000,
+		Status:          common.TopUpStatusSuccess,
+	}
+	otherUserPending := &model.TopUp{
+		UserId:          f.directUserB.Id,
+		Amount:          10,
+		TradeNo:         "APP-OTHER-USER-B",
+		PaymentProvider: model.PaymentProviderEpay,
+		CreateTime:      now - 9000,
+		Status:          common.TopUpStatusPending,
+	}
+	for _, rec := range []any{staleTopUp, staleSub, malformedTopUp, paidTopUpA, otherUserPending} {
+		require.NoError(t, f.db.Create(rec).Error)
+	}
+
+	eligA, err := model.CheckAgentApplicationEligibility(f.directUserA.Id)
+	require.NoError(t, err)
+	assert.True(t, eligA.Eligible)
+	assert.Zero(t, eligA.PendingTopUpCount)
+	assert.Zero(t, eligA.PendingSubscriptionOrderCount)
+	assert.Zero(t, eligA.PendingOrdersBlockingUntil)
+	assert.False(t, eligA.CanAbandonPendingOrders)
+
+	// Submit application while stale orders exist -> succeeds.
+	submitRec := performAppJSON(newAgentApplicationTestEngine(f.directUserA), http.MethodPost, "/api/agent/application", "new.28.al", map[string]any{
+		"desired_name":   "Stale Cleanup Studio",
+		"desired_prefix": "stalestudio",
+		"contact_info":   "tg:@stale",
+	})
+	require.Equal(t, http.StatusOK, submitRec.Code)
+	var submitResp struct {
+		Success bool                   `json:"success"`
+		Data    model.AgentApplication `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(submitRec.Body.Bytes(), &submitResp))
+	require.True(t, submitResp.Success)
+
+	// If an active in-window pending order appears before approval, approval is blocked and does NOT expire the active order.
+	activeTopUpBeforeApprove := &model.TopUp{
+		UserId:          f.directUserA.Id,
+		Amount:          10,
+		TradeNo:         "APP-ACTIVE-BLOCK-APPROVE",
+		PaymentProvider: model.PaymentProviderEpay,
+		CreateTime:      now - 60,
+		Status:          common.TopUpStatusPending,
+	}
+	require.NoError(t, f.db.Create(activeTopUpBeforeApprove).Error)
+	approveBlockedRec := performAppJSON(
+		newAgentApplicationTestEngine(f.rootUser),
+		http.MethodPost,
+		fmt.Sprintf("/api/admin/agent-applications/%d/approve", submitResp.Data.ID),
+		"new.28.al",
+		map[string]any{
+			"name":                    "Stale Cleanup Studio",
+			"subdomain_prefix":        "stalestudio",
+			"default_wholesale_ratio": "0.9",
+		},
+	)
+	assert.Equal(t, http.StatusBadRequest, approveBlockedRec.Code)
+
+	var activeCheck model.TopUp
+	require.NoError(t, f.db.Where("trade_no = ?", "APP-ACTIVE-BLOCK-APPROVE").First(&activeCheck).Error)
+	assert.Equal(t, common.TopUpStatusPending, activeCheck.Status, "active in-window order must not be expired when approval fails")
+	require.NoError(t, f.db.Delete(activeTopUpBeforeApprove).Error)
+
+	// Now approve -> succeeds AND atomically expires directUserA's stale pending orders only.
+	approveOKRec := performAppJSON(
+		newAgentApplicationTestEngine(f.rootUser),
+		http.MethodPost,
+		fmt.Sprintf("/api/admin/agent-applications/%d/approve", submitResp.Data.ID),
+		"new.28.al",
+		map[string]any{
+			"name":                    "Stale Cleanup Studio",
+			"subdomain_prefix":        "stalestudio",
+			"default_wholesale_ratio": "0.9",
+		},
+	)
+	require.Equal(t, http.StatusOK, approveOKRec.Code)
+
+	for tradeNo, wantStatus := range map[string]string{
+		"APP-STALE-EPAY-1":      common.TopUpStatusExpired,
+		"APP-STALE-MALFORMED-1": common.TopUpStatusExpired,
+		"APP-PAID-KEEP-A":       common.TopUpStatusSuccess,
+		"APP-OTHER-USER-B":      common.TopUpStatusPending,
+	} {
+		var row model.TopUp
+		require.NoError(t, f.db.Where("trade_no = ?", tradeNo).First(&row).Error)
+		assert.Equal(t, wantStatus, row.Status, "trade_no=%s", tradeNo)
+	}
+	var gotStaleSub model.SubscriptionOrder
+	require.NoError(t, f.db.Where("trade_no = ?", "APP-STALE-STRIPE-1").First(&gotStaleSub).Error)
+	assert.Equal(t, common.TopUpStatusExpired, gotStaleSub.Status)
+
+	// 2. Eligibility enrichment & blocker precedence on directUserB.
+	epayCreatedAt := now - 300
+	stripeSubCreatedAt := now - 600
+	activeTopUpB := &model.TopUp{
+		UserId:          f.directUserB.Id,
+		Amount:          10,
+		TradeNo:         "B-ACTIVE-EPAY-1",
+		PaymentProvider: model.PaymentProviderEpay,
+		CreateTime:      epayCreatedAt,
+		Status:          common.TopUpStatusPending,
+	}
+	activeSubOrderB := &model.SubscriptionOrder{
+		UserId:          f.directUserB.Id,
+		PlanId:          1,
+		TradeNo:         "B-ACTIVE-STRIPE-SUB-1",
+		PaymentProvider: model.PaymentProviderStripe,
+		CreateTime:      stripeSubCreatedAt,
+		Status:          common.TopUpStatusPending,
+	}
+	paidTopUpB := &model.TopUp{
+		UserId:          f.directUserB.Id,
+		Amount:          30,
+		TradeNo:         "B-PAID-KEEP-1",
+		PaymentProvider: model.PaymentProviderEpay,
+		CreateTime:      now - 100,
+		Status:          common.TopUpStatusSuccess,
+	}
+	for _, rec := range []any{activeTopUpB, activeSubOrderB, paidTopUpB} {
+		require.NoError(t, f.db.Create(rec).Error)
+	}
+
+	// Non-pending blocker (EMAIL_REQUIRED on directUserB who has empty email) takes precedence over pending orders.
+	prevCfg := agent_setting.GetConfig()
+	agent_setting.SetConfig(agent_setting.Config{
+		Enabled:           true,
+		RootDomain:        "28.al",
+		PrimaryDomain:     "new.28.al",
+		SelfApplyEnabled:  true,
+		ApplyRequireEmail: true,
+	})
+	eligBlockedByEmail, err := model.CheckAgentApplicationEligibility(f.directUserB.Id)
+	require.NoError(t, err)
+	assert.False(t, eligBlockedByEmail.Eligible)
+	assert.Equal(t, "EMAIL_REQUIRED", eligBlockedByEmail.ReasonCode)
+	assert.False(t, eligBlockedByEmail.CanAbandonPendingOrders)
+	agent_setting.SetConfig(prevCfg)
+
+	// Without non-pending blockers, eligibility returns PENDING_TOP_UP with counts across BOTH tables and max BlockingUntil.
+	eligBRec := performAppJSON(newAgentApplicationTestEngine(f.directUserB), http.MethodGet, "/api/agent/application/eligibility", "new.28.al", nil)
+	require.Equal(t, http.StatusOK, eligBRec.Code)
+	var eligBResp struct {
+		Success bool                              `json:"success"`
+		Data    model.AgentApplicationEligibility `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(eligBRec.Body.Bytes(), &eligBResp))
+	assert.False(t, eligBResp.Data.Eligible)
+	assert.Equal(t, "PENDING_TOP_UP", eligBResp.Data.ReasonCode)
+	assert.Equal(t, 1, eligBResp.Data.PendingTopUpCount)
+	assert.Equal(t, 1, eligBResp.Data.PendingSubscriptionOrderCount)
+	assert.Equal(t, stripeSubCreatedAt+model.AgentPendingOrderMaxTTLSeconds, eligBResp.Data.PendingOrdersBlockingUntil)
+	assert.True(t, eligBResp.Data.CanAbandonPendingOrders)
+
+	// 3. POST /api/agent/application/abandon-pending-orders guards & strict payload validation.
+	// Agent subdomain -> 403.
+	subDomainRec := performAppJSON(newAgentApplicationTestEngine(f.directUserB), http.MethodPost, "/api/agent/application/abandon-pending-orders", "alice.28.al", map[string]any{"confirm_unpaid": true})
+	assert.Equal(t, http.StatusForbidden, subDomainRec.Code)
+
+	// Self-apply disabled -> 403.
+	agent_setting.SetConfig(agent_setting.Config{
+		Enabled:          true,
+		RootDomain:       "28.al",
+		PrimaryDomain:    "new.28.al",
+		SelfApplyEnabled: false,
+	})
+	disabledRec := performAppJSON(newAgentApplicationTestEngine(f.directUserB), http.MethodPost, "/api/agent/application/abandon-pending-orders", "new.28.al", map[string]any{"confirm_unpaid": true})
+	assert.Equal(t, http.StatusForbidden, disabledRec.Code)
+	agent_setting.SetConfig(prevCfg)
+
+	// Non-eligible roles (existing agent, sub-user, admin) -> 403.
+	for _, u := range []*model.User{f.agentAUser, f.subAUser, f.adminUser} {
+		rec := performAppJSON(newAgentApplicationTestEngine(u), http.MethodPost, "/api/agent/application/abandon-pending-orders", "new.28.al", map[string]any{"confirm_unpaid": true})
+		assert.Equal(t, http.StatusForbidden, rec.Code, "user=%s must get 403", u.Username)
+	}
+
+	// Strict JSON payload checks -> 400.
+	engineB := newAgentApplicationTestEngine(f.directUserB)
+	for _, rawBody := range []string{
+		``,
+		`{}`,
+		`{"confirm_unpaid":false}`,
+		`{"confirm_unpaid":"true"}`,
+		`{"confirm_unpaid":null}`,
+		`{"confirm_unpaid":true,"extra":1}`,
+		`{"confirm_unpaid":true}{"extra":1}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/agent/application/abandon-pending-orders", bytes.NewBufferString(rawBody))
+		req.Host = "new.28.al"
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		engineB.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusBadRequest, rec.Code, "rawBody=%q must return 400", rawBody)
+	}
+
+	// 4. Valid self-abandon -> 200, expires caller's pending orders (both active & stale), preserves paid order, audits, and unlocks eligibility!
+	abandonRec := performAppJSON(engineB, http.MethodPost, "/api/agent/application/abandon-pending-orders", "new.28.al", map[string]any{"confirm_unpaid": true})
+	require.Equal(t, http.StatusOK, abandonRec.Code)
+	var abandonResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			ExpiredTopUps             int64 `json:"expired_top_ups"`
+			ExpiredSubscriptionOrders int64 `json:"expired_subscription_orders"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(abandonRec.Body.Bytes(), &abandonResp))
+	assert.True(t, abandonResp.Success)
+	// directUserB had 2 pending top-ups (APP-OTHER-USER-B stale + B-ACTIVE-EPAY-1 active) and 1 pending sub order.
+	assert.Equal(t, int64(2), abandonResp.Data.ExpiredTopUps)
+	assert.Equal(t, int64(1), abandonResp.Data.ExpiredSubscriptionOrders)
+
+	var paidCheckB model.TopUp
+	require.NoError(t, f.db.Where("trade_no = ?", "B-PAID-KEEP-1").First(&paidCheckB).Error)
+	assert.Equal(t, common.TopUpStatusSuccess, paidCheckB.Status)
+
+	// Audit log recorded cleanly.
+	var auditLog model.AgentAuditLog
+	require.NoError(t, f.db.Where("action = ? AND actor_user_id = ?", "agent_application.abandon_pending_orders", f.directUserB.Id).Order("id desc").First(&auditLog).Error)
+	assert.Contains(t, auditLog.AfterJSON, "B-ACTIVE-EPAY-1")
+	assert.Contains(t, auditLog.AfterJSON, "B-ACTIVE-STRIPE-SUB-1")
+
+	// Eligibility immediately unlocks!
+	eligAfter, err := model.CheckAgentApplicationEligibility(f.directUserB.Id)
+	require.NoError(t, err)
+	assert.True(t, eligAfter.Eligible)
+	assert.False(t, eligAfter.CanAbandonPendingOrders)
+
+	// Idempotent second call -> 200 with 0, 0.
+	abandonAgainRec := performAppJSON(engineB, http.MethodPost, "/api/agent/application/abandon-pending-orders", "new.28.al", map[string]any{"confirm_unpaid": true})
+	require.Equal(t, http.StatusOK, abandonAgainRec.Code)
+	var abandonAgainResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			ExpiredTopUps             int64 `json:"expired_top_ups"`
+			ExpiredSubscriptionOrders int64 `json:"expired_subscription_orders"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(abandonAgainRec.Body.Bytes(), &abandonAgainResp))
+	assert.True(t, abandonAgainResp.Success)
+	assert.Equal(t, int64(0), abandonAgainResp.Data.ExpiredTopUps)
+	assert.Equal(t, int64(0), abandonAgainResp.Data.ExpiredSubscriptionOrders)
 }

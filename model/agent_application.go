@@ -34,6 +34,7 @@ var (
 	ErrAgentApplicationMinQuotaNotMet   = errors.New("account balance does not meet minimum requirement")
 	ErrAgentApplicationMinUsedNotMet    = errors.New("historical usage does not meet minimum requirement")
 	ErrAgentApplicationEmailRequired    = errors.New("verified email is required to apply")
+	ErrAgentAbandonOrdersNotAllowed     = errors.New("account is not eligible to abandon pending orders for agent application")
 	ErrAgentPrefixPendingConflict       = errors.New("subdomain prefix is already taken by a pending application")
 	ErrAgentNamePendingConflict         = errors.New("agent name is already taken by a pending application")
 	ErrAgentBrandNamePendingConflict    = errors.New("brand name is already taken by a pending application")
@@ -62,18 +63,29 @@ func (AgentApplication) TableName() string {
 }
 
 type AgentApplicationEligibility struct {
-	Enabled              bool     `json:"enabled"`
-	Eligible             bool     `json:"eligible"`
-	ReasonCode           string   `json:"reason_code,omitempty"`
-	Reason               string   `json:"reason,omitempty"`
-	CooldownUntil        int64    `json:"cooldown_until,omitempty"`
-	PendingApplicationID int64    `json:"pending_application_id,omitempty"`
-	RootDomain           string   `json:"root_domain"`
-	ReservedPrefixes     []string `json:"reserved_prefixes"`
-	CooldownHours        int      `json:"cooldown_hours"`
-	MinQuota             int64    `json:"min_quota"`
-	MinUsedQuota         int64    `json:"min_used_quota"`
-	RequireEmail         bool     `json:"require_email"`
+	Enabled                       bool     `json:"enabled"`
+	Eligible                      bool     `json:"eligible"`
+	ReasonCode                    string   `json:"reason_code,omitempty"`
+	Reason                        string   `json:"reason,omitempty"`
+	CooldownUntil                 int64    `json:"cooldown_until,omitempty"`
+	PendingApplicationID          int64    `json:"pending_application_id,omitempty"`
+	PendingOrdersBlockingUntil    int64    `json:"pending_orders_blocking_until,omitempty"`
+	PendingTopUpCount             int      `json:"pending_top_up_count,omitempty"`
+	PendingSubscriptionOrderCount int      `json:"pending_subscription_order_count,omitempty"`
+	CanAbandonPendingOrders       bool     `json:"can_abandon_pending_orders,omitempty"`
+	RootDomain                    string   `json:"root_domain"`
+	ReservedPrefixes              []string `json:"reserved_prefixes"`
+	CooldownHours                 int      `json:"cooldown_hours"`
+	MinQuota                      int64    `json:"min_quota"`
+	MinUsedQuota                  int64    `json:"min_used_quota"`
+	RequireEmail                  bool     `json:"require_email"`
+}
+
+type AbandonPendingOrdersResult struct {
+	ExpiredTopUps             int64
+	ExpiredSubscriptionOrders int64
+	TopUpTradeNos             []string
+	SubscriptionOrderTradeNos []string
 }
 
 type AgentApplicationConflicts struct {
@@ -244,7 +256,7 @@ func CheckAgentApplicationEligibility(userID int) (*AgentApplicationEligibility,
 		return res, nil
 	}
 
-	if err := checkExistingUserAgentEligibilityTx(DB, &user, now); err != nil {
+	if err := checkExistingUserNonPendingEligibilityTx(DB, &user, now); err != nil {
 		switch {
 		case errors.Is(err, ErrAgentUserNegativeQuota):
 			res.ReasonCode = "NEGATIVE_QUOTA"
@@ -252,12 +264,6 @@ func CheckAgentApplicationEligibility(userID int) (*AgentApplicationEligibility,
 		case errors.Is(err, ErrAgentUserHasActiveSubscription):
 			res.ReasonCode = "ACTIVE_SUBSCRIPTION"
 			res.Reason = "Accounts with an active platform subscription cannot become an agent"
-		case errors.Is(err, ErrAgentUserHasPendingTopUp):
-			res.ReasonCode = "PENDING_TOP_UP"
-			res.Reason = "Please complete or cancel pending top-up orders before applying"
-		case errors.Is(err, ErrAgentUserHasPendingSubscriptionOrder):
-			res.ReasonCode = "PENDING_SUBSCRIPTION_ORDER"
-			res.Reason = "Please complete or cancel pending subscription orders before applying"
 		case errors.Is(err, ErrAgentUserHasPendingTask):
 			res.ReasonCode = "PENDING_ASYNC_TASK"
 			res.Reason = "Please wait for your in-progress async tasks to finish before applying"
@@ -277,8 +283,143 @@ func CheckAgentApplicationEligibility(userID int) (*AgentApplicationEligibility,
 		return res, nil
 	}
 
+	pendingSummary, err := inspectUserActivePendingOrdersTx(DB, user.Id, now)
+	if err != nil {
+		return nil, err
+	}
+	if pendingSummary.ActiveTopUpCount > 0 {
+		res.ReasonCode = "PENDING_TOP_UP"
+		res.Reason = "You have recent unpaid top-up orders. Wait for them to expire automatically, or abandon unpaid orders below if you have not paid."
+		res.PendingTopUpCount = pendingSummary.ActiveTopUpCount
+		res.PendingSubscriptionOrderCount = pendingSummary.ActiveSubscriptionOrderCount
+		res.PendingOrdersBlockingUntil = pendingSummary.BlockingUntil
+		res.CanAbandonPendingOrders = true
+		return res, nil
+	}
+	if pendingSummary.ActiveSubscriptionOrderCount > 0 {
+		res.ReasonCode = "PENDING_SUBSCRIPTION_ORDER"
+		res.Reason = "You have recent unpaid subscription orders. Wait for them to expire automatically, or abandon unpaid orders below if you have not paid."
+		res.PendingTopUpCount = pendingSummary.ActiveTopUpCount
+		res.PendingSubscriptionOrderCount = pendingSummary.ActiveSubscriptionOrderCount
+		res.PendingOrdersBlockingUntil = pendingSummary.BlockingUntil
+		res.CanAbandonPendingOrders = true
+		return res, nil
+	}
+
 	res.Eligible = true
 	return res, nil
+}
+
+// AbandonAgentApplicationPendingOrdersTx atomically transitions all currently
+// pending top-up and subscription orders belonging to userID to expired status
+// so the user can proceed with self-service agent application.
+func AbandonAgentApplicationPendingOrdersTx(userID int) (*AbandonPendingOrdersResult, error) {
+	if !agent_setting.IsSelfApplyEnabled() {
+		return nil, ErrAgentApplicationDisabled
+	}
+	if userID <= 0 {
+		return nil, ErrAgentAbandonOrdersNotAllowed
+	}
+
+	result := &AbandonPendingOrdersResult{}
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var user User
+		if err := lockForUpdate(tx).Where("id = ?", userID).First(&user).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrAgentAbandonOrdersNotAllowed
+			}
+			return err
+		}
+		if user.Status != common.UserStatusEnabled || user.Role != common.RoleCommonUser {
+			return ErrAgentAbandonOrdersNotAllowed
+		}
+
+		var agentCount int64
+		if err := tx.Model(&Agent{}).Where("user_id = ?", userID).Count(&agentCount).Error; err != nil {
+			return err
+		}
+		if agentCount > 0 {
+			return ErrAgentAbandonOrdersNotAllowed
+		}
+
+		var subUserCount int64
+		if err := tx.Model(&AgentSubUser{}).Where("user_id = ?", userID).Count(&subUserCount).Error; err != nil {
+			return err
+		}
+		if subUserCount > 0 {
+			return ErrAgentAbandonOrdersNotAllowed
+		}
+
+		if tx.Migrator().HasTable(&TopUp{}) {
+			var pendingTopUps []struct {
+				ID      int
+				TradeNo string
+			}
+			if err := tx.Model(&TopUp{}).
+				Select("id, trade_no").
+				Where("user_id = ? AND status = ?", userID, common.TopUpStatusPending).
+				Order("id asc").
+				Scan(&pendingTopUps).Error; err != nil {
+				return err
+			}
+			ids := make([]int, 0, len(pendingTopUps))
+			tradeNos := make([]string, 0, len(pendingTopUps))
+			for _, row := range pendingTopUps {
+				ids = append(ids, row.ID)
+				if row.TradeNo != "" {
+					tradeNos = append(tradeNos, row.TradeNo)
+				}
+			}
+			for chunk := range slices.Chunk(ids, 500) {
+				res := tx.Model(&TopUp{}).
+					Where("id IN ? AND user_id = ? AND status = ?", chunk, userID, common.TopUpStatusPending).
+					Update("status", common.TopUpStatusExpired)
+				if res.Error != nil {
+					return res.Error
+				}
+				result.ExpiredTopUps += res.RowsAffected
+			}
+			result.TopUpTradeNos = tradeNos
+		}
+
+		if tx.Migrator().HasTable(&SubscriptionOrder{}) {
+			var pendingSubOrders []struct {
+				ID      int
+				TradeNo string
+			}
+			if err := tx.Model(&SubscriptionOrder{}).
+				Select("id, trade_no").
+				Where("user_id = ? AND status = ?", userID, common.TopUpStatusPending).
+				Order("id asc").
+				Scan(&pendingSubOrders).Error; err != nil {
+				return err
+			}
+			ids := make([]int, 0, len(pendingSubOrders))
+			tradeNos := make([]string, 0, len(pendingSubOrders))
+			for _, row := range pendingSubOrders {
+				ids = append(ids, row.ID)
+				if row.TradeNo != "" {
+					tradeNos = append(tradeNos, row.TradeNo)
+				}
+			}
+			for chunk := range slices.Chunk(ids, 500) {
+				res := tx.Model(&SubscriptionOrder{}).
+					Where("id IN ? AND user_id = ? AND status = ?", chunk, userID, common.TopUpStatusPending).
+					Update("status", common.TopUpStatusExpired)
+				if res.Error != nil {
+					return res.Error
+				}
+				result.ExpiredSubscriptionOrders += res.RowsAffected
+			}
+			result.SubscriptionOrderTradeNos = tradeNos
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 type SubmitAgentApplicationParams struct {
@@ -880,6 +1021,9 @@ func ApproveAgentApplicationTx(params ApproveAgentApplicationParams) (*ApproveAg
 			return err
 		}
 		if err := checkExistingUserAgentEligibilityTx(tx, &targetUser, now); err != nil {
+			return err
+		}
+		if err := expireStaleUserPendingOrdersTx(tx, targetUser.Id, now); err != nil {
 			return err
 		}
 

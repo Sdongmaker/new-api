@@ -1027,9 +1027,158 @@ type CreateAgentParams struct {
 	OperatorRole                  string
 }
 
-// checkExistingUserAgentEligibilityTx verifies that targetUser satisfies all
-// platform identity and accounting preconditions to become an agent.
-func checkExistingUserAgentEligibilityTx(tx *gorm.DB, targetUser *User, now int64) error {
+const (
+	AgentPendingOrderShortTTLSeconds int64 = 7200  // 2 hours: epay, waffo, waffo_pancake, legacy empty provider
+	AgentPendingOrderMaxTTLSeconds   int64 = 86400 // 24 hours: stripe, creem, and fail-closed default for unknown providers
+)
+
+// AgentPendingOrderTTLSeconds returns the active blocking window (in seconds)
+// for a pending top-up or subscription order of the given payment provider.
+func AgentPendingOrderTTLSeconds(provider string) int64 {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case PaymentProviderEpay, PaymentProviderWaffo, PaymentProviderWaffoPancake, "":
+		return AgentPendingOrderShortTTLSeconds
+	case PaymentProviderStripe, PaymentProviderCreem:
+		return AgentPendingOrderMaxTTLSeconds
+	default:
+		return AgentPendingOrderMaxTTLSeconds
+	}
+}
+
+// AgentPendingOrdersSummary captures active (within provider TTL) pending orders
+// that currently block a user from becoming an agent.
+type AgentPendingOrdersSummary struct {
+	ActiveTopUpCount             int
+	ActiveSubscriptionOrderCount int
+	BlockingUntil                int64
+}
+
+func inspectUserActivePendingOrdersTx(tx *gorm.DB, userID int, now int64) (*AgentPendingOrdersSummary, error) {
+	summary := &AgentPendingOrdersSummary{}
+	if userID <= 0 {
+		return summary, nil
+	}
+	minCreateTime := max(int64(1), now-AgentPendingOrderMaxTTLSeconds)
+
+	if tx.Migrator().HasTable(&TopUp{}) {
+		var topUpRows []struct {
+			PaymentProvider string
+			CreateTime      int64
+		}
+		if err := tx.Model(&TopUp{}).
+			Select("payment_provider, create_time").
+			Where("user_id = ? AND status = ? AND create_time >= ?", userID, common.TopUpStatusPending, minCreateTime).
+			Scan(&topUpRows).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range topUpRows {
+			if row.CreateTime <= 0 {
+				continue
+			}
+			expiresAt := row.CreateTime + AgentPendingOrderTTLSeconds(row.PaymentProvider)
+			if expiresAt > now {
+				summary.ActiveTopUpCount++
+				summary.BlockingUntil = max(summary.BlockingUntil, expiresAt)
+			}
+		}
+	}
+
+	if tx.Migrator().HasTable(&SubscriptionOrder{}) {
+		var subOrderRows []struct {
+			PaymentProvider string
+			CreateTime      int64
+		}
+		if err := tx.Model(&SubscriptionOrder{}).
+			Select("payment_provider, create_time").
+			Where("user_id = ? AND status = ? AND create_time >= ?", userID, common.TopUpStatusPending, minCreateTime).
+			Scan(&subOrderRows).Error; err != nil {
+			return nil, err
+		}
+		for _, row := range subOrderRows {
+			if row.CreateTime <= 0 {
+				continue
+			}
+			expiresAt := row.CreateTime + AgentPendingOrderTTLSeconds(row.PaymentProvider)
+			if expiresAt > now {
+				summary.ActiveSubscriptionOrderCount++
+				summary.BlockingUntil = max(summary.BlockingUntil, expiresAt)
+			}
+		}
+	}
+
+	return summary, nil
+}
+
+// expireStaleUserPendingOrdersTx marks only stale (past provider TTL or malformed
+// create_time <= 0) pending orders belonging to userID as expired. Active
+// in-window pending orders, non-pending rows, and other users' rows are never touched.
+func expireStaleUserPendingOrdersTx(tx *gorm.DB, userID int, now int64) error {
+	if userID <= 0 {
+		return nil
+	}
+
+	if tx.Migrator().HasTable(&TopUp{}) {
+		var rows []struct {
+			ID              int
+			PaymentProvider string
+			CreateTime      int64
+		}
+		if err := tx.Model(&TopUp{}).
+			Select("id, payment_provider, create_time").
+			Where("user_id = ? AND status = ?", userID, common.TopUpStatusPending).
+			Order("id asc").
+			Scan(&rows).Error; err != nil {
+			return err
+		}
+		var staleIDs []int
+		for _, row := range rows {
+			if row.CreateTime <= 0 || row.CreateTime+AgentPendingOrderTTLSeconds(row.PaymentProvider) <= now {
+				staleIDs = append(staleIDs, row.ID)
+			}
+		}
+		for chunk := range slices.Chunk(staleIDs, 500) {
+			if err := tx.Model(&TopUp{}).
+				Where("id IN ? AND user_id = ? AND status = ?", chunk, userID, common.TopUpStatusPending).
+				Update("status", common.TopUpStatusExpired).Error; err != nil {
+				return err
+			}
+		}
+	}
+
+	if tx.Migrator().HasTable(&SubscriptionOrder{}) {
+		var rows []struct {
+			ID              int
+			PaymentProvider string
+			CreateTime      int64
+		}
+		if err := tx.Model(&SubscriptionOrder{}).
+			Select("id, payment_provider, create_time").
+			Where("user_id = ? AND status = ?", userID, common.TopUpStatusPending).
+			Order("id asc").
+			Scan(&rows).Error; err != nil {
+			return err
+		}
+		var staleIDs []int
+		for _, row := range rows {
+			if row.CreateTime <= 0 || row.CreateTime+AgentPendingOrderTTLSeconds(row.PaymentProvider) <= now {
+				staleIDs = append(staleIDs, row.ID)
+			}
+		}
+		for chunk := range slices.Chunk(staleIDs, 500) {
+			if err := tx.Model(&SubscriptionOrder{}).
+				Where("id IN ? AND user_id = ? AND status = ?", chunk, userID, common.TopUpStatusPending).
+				Update("status", common.TopUpStatusExpired).Error; err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+// checkExistingUserNonPendingEligibilityTx verifies all non-pending-order
+// identity and accounting preconditions for targetUser to become an agent.
+func checkExistingUserNonPendingEligibilityTx(tx *gorm.DB, targetUser *User, now int64) error {
 	if targetUser == nil || targetUser.Role != common.RoleCommonUser || targetUser.Status != common.UserStatusEnabled {
 		return ErrAgentInvalidUser
 	}
@@ -1051,7 +1200,7 @@ func checkExistingUserAgentEligibilityTx(tx *gorm.DB, targetUser *User, now int6
 	if subCount > 0 {
 		return ErrAgentInvalidUser
 	}
-	// P0-5: reject binding users with active subscriptions or pending top-up/subscription orders.
+	// P0-5: reject binding users with active subscriptions or in-progress async tasks.
 	if tx.Migrator().HasTable(&UserSubscription{}) {
 		var activeSubCount int64
 		if err := tx.Model(&UserSubscription{}).
@@ -1061,28 +1210,6 @@ func checkExistingUserAgentEligibilityTx(tx *gorm.DB, targetUser *User, now int6
 		}
 		if activeSubCount > 0 {
 			return ErrAgentUserHasActiveSubscription
-		}
-	}
-	if tx.Migrator().HasTable(&TopUp{}) {
-		var pendingTopUpCount int64
-		if err := tx.Model(&TopUp{}).
-			Where("user_id = ? AND status = ?", targetUser.Id, common.TopUpStatusPending).
-			Count(&pendingTopUpCount).Error; err != nil {
-			return err
-		}
-		if pendingTopUpCount > 0 {
-			return ErrAgentUserHasPendingTopUp
-		}
-	}
-	if tx.Migrator().HasTable(&SubscriptionOrder{}) {
-		var pendingSubOrderCount int64
-		if err := tx.Model(&SubscriptionOrder{}).
-			Where("user_id = ? AND status = ?", targetUser.Id, common.TopUpStatusPending).
-			Count(&pendingSubOrderCount).Error; err != nil {
-			return err
-		}
-		if pendingSubOrderCount > 0 {
-			return ErrAgentUserHasPendingSubscriptionOrder
 		}
 	}
 	if tx.Migrator().HasTable(&Task{}) {
@@ -1117,6 +1244,26 @@ func checkExistingUserAgentEligibilityTx(tx *gorm.DB, targetUser *User, now int6
 		if pendingMjCount > 0 {
 			return ErrAgentUserHasPendingTask
 		}
+	}
+	return nil
+}
+
+// checkExistingUserAgentEligibilityTx verifies that targetUser satisfies all
+// platform identity and accounting preconditions to become an agent.
+// Non-pending-order blockers are always checked before pending orders.
+func checkExistingUserAgentEligibilityTx(tx *gorm.DB, targetUser *User, now int64) error {
+	if err := checkExistingUserNonPendingEligibilityTx(tx, targetUser, now); err != nil {
+		return err
+	}
+	summary, err := inspectUserActivePendingOrdersTx(tx, targetUser.Id, now)
+	if err != nil {
+		return err
+	}
+	if summary.ActiveTopUpCount > 0 {
+		return ErrAgentUserHasPendingTopUp
+	}
+	if summary.ActiveSubscriptionOrderCount > 0 {
+		return ErrAgentUserHasPendingSubscriptionOrder
 	}
 	return nil
 }
@@ -1478,6 +1625,9 @@ func CreateAgentTx(params CreateAgentParams) (*Agent, *User, error) {
 				return err
 			}
 			if err := checkExistingUserAgentEligibilityTx(tx, &targetUser, now); err != nil {
+				return err
+			}
+			if err := expireStaleUserPendingOrdersTx(tx, targetUser.Id, now); err != nil {
 				return err
 			}
 		} else {

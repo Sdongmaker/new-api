@@ -20,11 +20,13 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useLocation } from '@tanstack/react-router'
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   Clock,
   ExternalLink,
   RefreshCw,
   Store,
+  Trash2,
   Undo2,
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
@@ -38,6 +40,8 @@ import { LoadingState } from '@/components/loading-state'
 import { StatusBadge } from '@/components/status-badge'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
+import { Label } from '@/components/ui/label'
 import { TitledCard } from '@/components/ui/titled-card'
 import { formatTimestampToDate } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
@@ -46,6 +50,7 @@ import { useAuthStore } from '@/stores/auth-store'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import {
+  abandonAgentApplicationPendingOrders,
   getAgentApplicationEligibility,
   listMyAgentApplications,
   withdrawAgentApplication,
@@ -80,6 +85,77 @@ function formatCooldownRemaining(
   return t('{{minutes}}m remaining', { minutes })
 }
 
+function formatPendingOrderCountdown(
+  blockingUntil: number,
+  nowSec: number,
+  t: (key: string, opts?: Record<string, unknown>) => string
+): string {
+  const remainingSec = Math.max(0, blockingUntil - nowSec)
+  if (remainingSec <= 0) {
+    return t('Expiring shortly...')
+  }
+  if (remainingSec >= 3600) {
+    const totalMinutes = Math.ceil(remainingSec / 60)
+    const hours = Math.floor(totalMinutes / 60)
+    const minutes = totalMinutes % 60
+    return t('{{hours}}h {{minutes}}m remaining', { hours, minutes })
+  }
+  const minutes = Math.floor(remainingSec / 60)
+  const seconds = remainingSec % 60
+  if (minutes > 0) {
+    return t('{{minutes}}m {{seconds}}s remaining', { minutes, seconds })
+  }
+  return t('{{seconds}}s remaining', { seconds })
+}
+
+function formatPendingOrdersCountSummary(
+  topUpCount: number,
+  subCount: number,
+  t: (key: string, opts?: Record<string, unknown>) => string
+): string | null {
+  if (topUpCount > 0 && subCount > 0) {
+    return t(
+      'Pending orders: {{topUpCount}} top-up, {{subCount}} subscription',
+      { topUpCount, subCount }
+    )
+  }
+  if (topUpCount > 0) {
+    return t('Pending top-up orders: {{count}}', { count: topUpCount })
+  }
+  if (subCount > 0) {
+    return t('Pending subscription orders: {{count}}', { count: subCount })
+  }
+  return null
+}
+
+function formatAbandonOrdersDialogDesc(
+  topUpCount: number,
+  subCount: number,
+  t: (key: string, opts?: Record<string, unknown>) => string
+): string {
+  if (topUpCount > 0 && subCount > 0) {
+    return t(
+      'This will mark {{topUpCount}} pending top-up order(s) and {{subCount}} pending subscription order(s) as expired so you can submit an agent application.',
+      { topUpCount, subCount }
+    )
+  }
+  if (topUpCount > 0) {
+    return t(
+      'This will mark {{count}} pending top-up order(s) as expired so you can submit an agent application.',
+      { count: topUpCount }
+    )
+  }
+  if (subCount > 0) {
+    return t(
+      'This will mark {{count}} pending subscription order(s) as expired so you can submit an agent application.',
+      { count: subCount }
+    )
+  }
+  return t(
+    'This will mark your pending unpaid orders as expired so you can submit an agent application.'
+  )
+}
+
 export function ApplyAgentCard(props: ApplyAgentCardProps) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
@@ -88,10 +164,16 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
   const agentSite = useSystemConfigStore((s) => s.config.agentSite)
   const systemConfigLoading = useSystemConfigStore((s) => s.loading)
   const cardRef = useRef<HTMLDivElement>(null)
+  const autoRefetchedUntilRef = useRef<number>(0)
 
   const [applyOpen, setApplyOpen] = useState(false)
   const [withdrawTargetId, setWithdrawTargetId] = useState<number | null>(null)
+  const [abandonOpen, setAbandonOpen] = useState(false)
+  const [confirmUnpaidChecked, setConfirmUnpaidChecked] = useState(false)
   const [failedLogoUrl, setFailedLogoUrl] = useState<string | null>(null)
+  const [nowSec, setNowSec] = useState<number>(() =>
+    Math.floor(Date.now() / 1000)
+  )
 
   const isExistingAgent = !agentSite && Boolean(user?.agent_info?.is_agent)
   const isEligibleCandidate =
@@ -112,8 +194,7 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
   const mineQuery = useQuery({
     queryKey: AGENT_QUERY_KEYS.myApplications,
     queryFn: listMyAgentApplications,
-    enabled:
-      isEligibleCandidate && Boolean(eligibilityQuery.data?.enabled),
+    enabled: isEligibleCandidate && Boolean(eligibilityQuery.data?.enabled),
     retry: false,
   })
 
@@ -135,6 +216,56 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
     },
   })
 
+  const abandonMutation = useMutation({
+    mutationFn: abandonAgentApplicationPendingOrders,
+    meta: { errorToast: false },
+    onSuccess: () => {
+      toast.success(
+        t('Pending unpaid orders have been expired. You can now apply.')
+      )
+      setAbandonOpen(false)
+      setConfirmUnpaidChecked(false)
+      void queryClient.invalidateQueries({
+        queryKey: AGENT_QUERY_KEYS.applicationEligibility,
+      })
+    },
+    onError: (err) => {
+      handleServerError(err, t('Failed to abandon unpaid orders'))
+    },
+  })
+
+  const pendingOrdersBlockingUntil =
+    eligibilityQuery.data?.pending_orders_blocking_until ?? 0
+  const isPendingOrderBlockedRaw =
+    Boolean(eligibilityQuery.data?.enabled) &&
+    !eligibilityQuery.data?.eligible &&
+    (eligibilityQuery.data?.reason_code === 'PENDING_TOP_UP' ||
+      eligibilityQuery.data?.reason_code === 'PENDING_SUBSCRIPTION_ORDER')
+
+  useEffect(() => {
+    if (!isPendingOrderBlockedRaw || pendingOrdersBlockingUntil <= 0) {
+      return
+    }
+    const tick = () => {
+      const currentSec = Math.floor(Date.now() / 1000)
+      setNowSec(currentSec)
+      if (
+        currentSec >= pendingOrdersBlockingUntil &&
+        autoRefetchedUntilRef.current !== pendingOrdersBlockingUntil
+      ) {
+        autoRefetchedUntilRef.current = pendingOrdersBlockingUntil
+        void queryClient.invalidateQueries({
+          queryKey: AGENT_QUERY_KEYS.applicationEligibility,
+        })
+      }
+    }
+    tick()
+    const timer = window.setInterval(tick, 1000)
+    return () => {
+      window.clearInterval(timer)
+    }
+  }, [isPendingOrderBlockedRaw, pendingOrdersBlockingUntil, queryClient])
+
   useEffect(() => {
     const normalizedHash = locationHash.replace(/^#/, '')
     if (normalizedHash === 'apply-agent') {
@@ -150,7 +281,9 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
     const subdomainUrl = resolvePreferredAgentOrigin(agentInfo)
     const isSafeSiteLink = isSafeHttpsUrl(subdomainUrl)
     const statusCode =
-      agentInfo.effective_status ?? agentInfo.agent_status ?? AGENT_STATUS.ACTIVE
+      agentInfo.effective_status ??
+      agentInfo.agent_status ??
+      AGENT_STATUS.ACTIVE
     const statusMeta =
       AGENT_STATUS_META[statusCode] ?? AGENT_STATUS_META[AGENT_STATUS.ACTIVE]
     const levelCode = agentInfo.level ?? AGENT_LEVEL.L1
@@ -289,8 +422,7 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
     (item) => item.status === AGENT_APPLICATION_STATUS.APPROVED
   )
   const latestRejected =
-    !pendingApp &&
-    latestApp?.status === AGENT_APPLICATION_STATUS.REJECTED
+    !pendingApp && latestApp?.status === AGENT_APPLICATION_STATUS.REJECTED
       ? latestApp
       : null
 
@@ -298,6 +430,20 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
   const inCooldown =
     eligibility.reason_code === 'REJECT_COOLDOWN' &&
     Boolean(eligibility.cooldown_until)
+  const isPendingOrderBlocked =
+    !eligibility.eligible &&
+    (eligibility.reason_code === 'PENDING_TOP_UP' ||
+      eligibility.reason_code === 'PENDING_SUBSCRIPTION_ORDER')
+  const pendingTopUpCount = eligibility.pending_top_up_count ?? 0
+  const pendingSubOrderCount = eligibility.pending_subscription_order_count ?? 0
+  const pendingCountSummary = formatPendingOrdersCountSummary(
+    pendingTopUpCount,
+    pendingSubOrderCount,
+    t
+  )
+  const canAbandonPendingOrders = Boolean(
+    eligibility.can_abandon_pending_orders
+  )
 
   const handleRefresh = () => {
     if (props.onRefreshPage) {
@@ -364,11 +510,7 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
                       </div>
                     )}
                     <div>
-                      <Button
-                        type='button'
-                        size='sm'
-                        onClick={handleRefresh}
-                      >
+                      <Button type='button' size='sm' onClick={handleRefresh}>
                         <RefreshCw className='size-3.5' aria-hidden='true' />
                         {t('Refresh Page')}
                       </Button>
@@ -386,7 +528,9 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
                       </span>
                       <StatusBadge
                         variant={AGENT_APPLICATION_STATUS_META.pending.variant}
-                        label={t(AGENT_APPLICATION_STATUS_META.pending.labelKey)}
+                        label={t(
+                          AGENT_APPLICATION_STATUS_META.pending.labelKey
+                        )}
                         copyable={false}
                       />
                     </div>
@@ -477,45 +621,122 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
                 </div>
               )}
 
-              {!approvedApp && !pendingApp && (latestRejected || inCooldown) && (
-                <Alert variant='destructive'>
-                  <AlertCircle className='size-4' aria-hidden='true' />
-                  <AlertTitle>
-                    {latestRejected
-                      ? t('Previous Application Rejected')
-                      : t('Reapplication Cooldown Active')}
-                  </AlertTitle>
-                  <AlertDescription className='space-y-1.5'>
-                    {latestRejected?.review_remark && (
-                      <p>
-                        {t('Rejection Reason')}: {latestRejected.review_remark}
-                      </p>
-                    )}
-                    {latestRejected && latestRejected.reviewed_at > 0 && (
-                      <p className='text-xs opacity-90'>
-                        {t('Reviewed At')}:{' '}
-                        {formatTimestampToDate(latestRejected.reviewed_at)}
-                      </p>
-                    )}
-                    {inCooldown && eligibility.cooldown_until && (
-                      <p className='flex items-center gap-1 text-xs font-medium'>
-                        <Clock className='size-3.5' aria-hidden='true' />
-                        {t('You can reapply after {{time}}', {
-                          time: formatTimestampToDate(
-                            eligibility.cooldown_until
-                          ),
-                        })}{' '}
-                        ({formatCooldownRemaining(eligibility.cooldown_until, t)})
-                      </p>
-                    )}
-                  </AlertDescription>
-                </Alert>
-              )}
+              {!approvedApp &&
+                !pendingApp &&
+                (latestRejected || inCooldown) && (
+                  <Alert variant='destructive'>
+                    <AlertCircle className='size-4' aria-hidden='true' />
+                    <AlertTitle>
+                      {latestRejected
+                        ? t('Previous Application Rejected')
+                        : t('Reapplication Cooldown Active')}
+                    </AlertTitle>
+                    <AlertDescription className='space-y-1.5'>
+                      {latestRejected?.review_remark && (
+                        <p>
+                          {t('Rejection Reason')}:{' '}
+                          {latestRejected.review_remark}
+                        </p>
+                      )}
+                      {latestRejected && latestRejected.reviewed_at > 0 && (
+                        <p className='text-xs opacity-90'>
+                          {t('Reviewed At')}:{' '}
+                          {formatTimestampToDate(latestRejected.reviewed_at)}
+                        </p>
+                      )}
+                      {inCooldown && eligibility.cooldown_until && (
+                        <p className='flex items-center gap-1 text-xs font-medium'>
+                          <Clock className='size-3.5' aria-hidden='true' />
+                          {t('You can reapply after {{time}}', {
+                            time: formatTimestampToDate(
+                              eligibility.cooldown_until
+                            ),
+                          })}{' '}
+                          (
+                          {formatCooldownRemaining(
+                            eligibility.cooldown_until,
+                            t
+                          )}
+                          )
+                        </p>
+                      )}
+                    </AlertDescription>
+                  </Alert>
+                )}
 
               {!approvedApp &&
                 !pendingApp &&
                 !eligibility.eligible &&
-                !inCooldown && (
+                !inCooldown &&
+                isPendingOrderBlocked && (
+                  <Alert className='text-foreground border-amber-500/40 bg-amber-500/5 dark:border-amber-400/30 dark:bg-amber-400/10'>
+                    <Clock
+                      className='size-4 text-amber-600 dark:text-amber-400'
+                      aria-hidden='true'
+                    />
+                    <AlertTitle>{t('Unpaid Orders Pending')}</AlertTitle>
+                    <AlertDescription className='space-y-2.5'>
+                      <p>
+                        {t(
+                          eligibility.reason ??
+                            'You have recent unpaid top-up orders. Wait for them to expire automatically, or abandon unpaid orders below if you have not paid.'
+                        )}
+                      </p>
+                      {pendingCountSummary && (
+                        <p className='text-foreground/90 text-xs font-medium'>
+                          {pendingCountSummary}
+                        </p>
+                      )}
+                      {pendingOrdersBlockingUntil > 0 && (
+                        <p className='flex flex-wrap items-center gap-1.5 text-xs font-medium tabular-nums'>
+                          <Clock
+                            className='size-3.5 shrink-0'
+                            aria-hidden='true'
+                          />
+                          <span>
+                            {t('Automatic unlock at {{time}}', {
+                              time: formatTimestampToDate(
+                                pendingOrdersBlockingUntil
+                              ),
+                            })}
+                          </span>
+                          <span className='text-muted-foreground'>
+                            (
+                            {formatPendingOrderCountdown(
+                              pendingOrdersBlockingUntil,
+                              nowSec,
+                              t
+                            )}
+                            )
+                          </span>
+                        </p>
+                      )}
+                      {canAbandonPendingOrders && (
+                        <div className='pt-0.5'>
+                          <Button
+                            type='button'
+                            variant='outline'
+                            size='sm'
+                            onClick={() => {
+                              setConfirmUnpaidChecked(false)
+                              setAbandonOpen(true)
+                            }}
+                            disabled={abandonMutation.isPending}
+                          >
+                            <Trash2 className='size-3.5' aria-hidden='true' />
+                            {t('Abandon Unpaid Orders')}
+                          </Button>
+                        </div>
+                      )}
+                    </AlertDescription>
+                  </Alert>
+                )}
+
+              {!approvedApp &&
+                !pendingApp &&
+                !eligibility.eligible &&
+                !inCooldown &&
+                !isPendingOrderBlocked && (
                   <Alert>
                     <AlertCircle className='size-4' aria-hidden='true' />
                     <AlertTitle>{t('Currently Not Eligible')}</AlertTitle>
@@ -577,6 +798,67 @@ export function ApplyAgentCard(props: ApplyAgentCardProps) {
           }
         }}
       />
+
+      <ConfirmDialog
+        open={abandonOpen}
+        onOpenChange={(open) => {
+          if (!open && !abandonMutation.isPending) {
+            setAbandonOpen(false)
+            setConfirmUnpaidChecked(false)
+          }
+        }}
+        className='max-w-[calc(100vw-2rem)] sm:max-w-md'
+        title={t('Abandon Unpaid Orders')}
+        desc={formatAbandonOrdersDialogDesc(
+          pendingTopUpCount,
+          pendingSubOrderCount,
+          t
+        )}
+        confirmText={
+          abandonMutation.isPending ? t('Processing...') : t('Confirm Abandon')
+        }
+        destructive
+        disabled={!confirmUnpaidChecked || abandonMutation.isPending}
+        isLoading={abandonMutation.isPending}
+        handleConfirm={() => {
+          if (confirmUnpaidChecked) {
+            abandonMutation.mutate()
+          }
+        }}
+      >
+        <div className='space-y-3'>
+          <div className='flex items-start gap-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs leading-relaxed text-amber-950 dark:border-amber-400/30 dark:bg-amber-400/10 dark:text-amber-200'>
+            <AlertTriangle
+              className='mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400'
+              aria-hidden='true'
+            />
+            <p>
+              {t(
+                'If you have already completed payment via WeChat Pay, Alipay, or bank card, DO NOT confirm. Please wait for payment confirmation instead—abandoning a paid order will mark it as expired.'
+              )}
+            </p>
+          </div>
+          <div className='flex items-start gap-2.5 rounded-md border p-3'>
+            <Checkbox
+              id='confirm-abandon-unpaid-orders'
+              checked={confirmUnpaidChecked}
+              disabled={abandonMutation.isPending}
+              onCheckedChange={(checked) =>
+                setConfirmUnpaidChecked(checked === true)
+              }
+              className='mt-0.5'
+            />
+            <Label
+              htmlFor='confirm-abandon-unpaid-orders'
+              className='cursor-pointer text-xs leading-snug font-normal sm:text-sm'
+            >
+              {t(
+                'I confirm that I have not paid and agree to expire the pending orders above'
+              )}
+            </Label>
+          </div>
+        </div>
+      </ConfirmDialog>
     </div>
   )
 }

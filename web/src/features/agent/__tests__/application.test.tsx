@@ -251,9 +251,7 @@ describe('self-service agent application UI and root approval workflow', () => {
     await user.click(
       await screen.findByRole('button', { name: 'Withdraw Application' })
     )
-    expect(
-      await screen.findByText('Withdraw Agent Application')
-    ).toBeVisible()
+    expect(await screen.findByText('Withdraw Agent Application')).toBeVisible()
     await user.click(screen.getByRole('button', { name: 'Withdraw' }))
 
     await waitFor(() => {
@@ -445,9 +443,7 @@ describe('self-service agent application UI and root approval workflow', () => {
     )
 
     expect(
-      await screen.findByText(
-        /Failed to load platform configuration/
-      )
+      await screen.findByText(/Failed to load platform configuration/)
     ).toBeVisible()
     const submitBtn = screen.getByRole('button', {
       name: 'Approve & Activate Agent',
@@ -620,8 +616,7 @@ describe('self-service agent application UI and root approval workflow', () => {
           success: false,
           code: 'AGENT_PREFIX_PENDING_CONFLICT',
           field: 'desired_prefix',
-          message:
-            'Subdomain prefix is already taken by a pending application',
+          message: 'Subdomain prefix is already taken by a pending application',
         },
       },
     }
@@ -827,5 +822,164 @@ describe('self-service agent application UI and root approval workflow', () => {
         })
       )
     })
+  })
+
+  test('ApplyAgentCard renders pending order countdown, checkbox-gated abandon dialog, and unlocks apply button after abandon', async () => {
+    const user = userEvent.setup()
+    useAuthStore.getState().auth.setUser({
+      id: 108,
+      username: 'direct_user',
+      role: ROLE.USER,
+      agent_info: { is_agent: false, is_sub_user: false },
+    })
+
+    const blockingUntil = Math.floor(Date.now() / 1000) + 185
+    const eligSpy = vi
+      .spyOn(agentApi, 'getAgentApplicationEligibility')
+      .mockResolvedValueOnce({
+        enabled: true,
+        eligible: false,
+        reason_code: 'PENDING_TOP_UP',
+        reason:
+          'You have recent unpaid top-up orders. Wait for them to expire automatically, or abandon unpaid orders below if you have not paid.',
+        pending_orders_blocking_until: blockingUntil,
+        pending_top_up_count: 2,
+        pending_subscription_order_count: 1,
+        can_abandon_pending_orders: true,
+        root_domain: '28.al',
+        reserved_prefixes: ['admin'],
+        cooldown_hours: 24,
+        min_quota: 0,
+        min_used_quota: 0,
+        require_email: false,
+      })
+      .mockResolvedValue({
+        enabled: true,
+        eligible: true,
+        root_domain: '28.al',
+        reserved_prefixes: ['admin'],
+        cooldown_hours: 24,
+        min_quota: 0,
+        min_used_quota: 0,
+        require_email: false,
+      })
+
+    vi.spyOn(agentApi, 'listMyAgentApplications').mockResolvedValue([])
+    const abandonSpy = vi
+      .spyOn(agentApi, 'abandonAgentApplicationPendingOrders')
+      .mockResolvedValue({
+        expired_top_ups: 2,
+        expired_subscription_orders: 1,
+      })
+
+    await renderApplyAgentCard()
+
+    expect(await screen.findByText('Unpaid Orders Pending')).toBeVisible()
+    expect(
+      screen.getByText('Pending orders: 2 top-up, 1 subscription')
+    ).toBeVisible()
+    expect(screen.getByText(/Automatic unlock at/)).toBeVisible()
+    expect(screen.getByText(/remaining/)).toBeVisible()
+
+    const abandonTrigger = screen.getByRole('button', {
+      name: 'Abandon Unpaid Orders',
+    })
+    expect(abandonTrigger).toBeEnabled()
+    await user.click(abandonTrigger)
+
+    expect(
+      await screen.findByText(
+        /This will mark 2 pending top-up order\(s\) and 1 pending subscription order\(s\) as expired/
+      )
+    ).toBeVisible()
+    expect(
+      screen.getByText(
+        /If you have already completed payment via WeChat Pay, Alipay, or bank card, DO NOT confirm/
+      )
+    ).toBeVisible()
+
+    const confirmBtn = screen.getByRole('button', { name: 'Confirm Abandon' })
+    expect(confirmBtn).toBeDisabled()
+
+    const checkbox = screen.getByRole('checkbox', {
+      name: /I confirm that I have not paid and agree to expire the pending orders above/,
+    })
+    await user.click(checkbox)
+    expect(confirmBtn).toBeEnabled()
+
+    await user.click(confirmBtn)
+
+    await waitFor(() => {
+      expect(abandonSpy).toHaveBeenCalledTimes(1)
+    })
+    await waitFor(() => {
+      expect(eligSpy).toHaveBeenCalledTimes(2)
+    })
+    expect(
+      await screen.findByRole('button', { name: 'Apply to Become an Agent' })
+    ).toBeVisible()
+  })
+
+  test('ApplyAgentCard hides abandon button when can_abandon_pending_orders is false and auto-refetches eligibility when countdown expires', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      useAuthStore.getState().auth.setUser({
+        id: 109,
+        username: 'sub_order_user',
+        role: ROLE.USER,
+        agent_info: { is_agent: false, is_sub_user: false },
+      })
+
+      const blockingUntil = Math.floor(Date.now() / 1000) + 2
+      const eligSpy = vi
+        .spyOn(agentApi, 'getAgentApplicationEligibility')
+        .mockResolvedValueOnce({
+          enabled: true,
+          eligible: false,
+          reason_code: 'PENDING_SUBSCRIPTION_ORDER',
+          reason:
+            'You have recent unpaid subscription orders. Wait for them to expire automatically, or abandon unpaid orders below if you have not paid.',
+          pending_orders_blocking_until: blockingUntil,
+          pending_top_up_count: 0,
+          pending_subscription_order_count: 1,
+          can_abandon_pending_orders: false,
+          root_domain: '28.al',
+          reserved_prefixes: ['admin'],
+          cooldown_hours: 24,
+          min_quota: 0,
+          min_used_quota: 0,
+          require_email: false,
+        })
+        .mockResolvedValue({
+          enabled: true,
+          eligible: true,
+          root_domain: '28.al',
+          reserved_prefixes: ['admin'],
+          cooldown_hours: 24,
+          min_quota: 0,
+          min_used_quota: 0,
+          require_email: false,
+        })
+      vi.spyOn(agentApi, 'listMyAgentApplications').mockResolvedValue([])
+
+      await renderApplyAgentCard()
+
+      expect(await screen.findByText('Unpaid Orders Pending')).toBeVisible()
+      expect(screen.getByText('Pending subscription orders: 1')).toBeVisible()
+      expect(
+        screen.queryByRole('button', { name: 'Abandon Unpaid Orders' })
+      ).toBeNull()
+
+      await vi.advanceTimersByTimeAsync(2500)
+
+      await waitFor(() => {
+        expect(eligSpy).toHaveBeenCalledTimes(2)
+      })
+      expect(
+        await screen.findByRole('button', { name: 'Apply to Become an Agent' })
+      ).toBeVisible()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

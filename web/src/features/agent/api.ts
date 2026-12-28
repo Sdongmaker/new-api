@@ -20,6 +20,7 @@ import { api } from '@/lib/api'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
 import type {
+  AbandonPendingOrdersResponse,
   AdminAgentApplicationsPageResponse,
   AdminAgentReconcileResponse,
   AdminAgentsPageResponse,
@@ -454,7 +455,10 @@ export async function updateSubAgentWholesaleRules(
   id: number,
   payload: AdminSaveWholesaleRulesPayload
 ): Promise<SubAgentSaveWholesaleRulesResponse> {
-  const res = await api.put(`/api/agent/sub-agents/${id}/wholesale-rules`, payload)
+  const res = await api.put(
+    `/api/agent/sub-agents/${id}/wholesale-rules`,
+    payload
+  )
   const data = unwrapData<SubAgentSaveWholesaleRulesResponse>(res.data)
   return {
     agent_id: data.agent_id,
@@ -681,6 +685,13 @@ export async function withdrawAgentApplication(
   return unwrapData<AgentApplication>(res.data)
 }
 
+export async function abandonAgentApplicationPendingOrders(): Promise<AbandonPendingOrdersResponse> {
+  const res = await api.post('/api/agent/application/abandon-pending-orders', {
+    confirm_unpaid: true,
+  })
+  return unwrapData<AbandonPendingOrdersResponse>(res.data)
+}
+
 export async function listAdminAgentApplications(params: {
   p?: number
   page_size?: number
@@ -702,7 +713,10 @@ export async function approveAdminAgentApplication(
   id: number,
   payload: AdminApproveAgentApplicationPayload
 ): Promise<AdminApproveAgentApplicationResponse> {
-  const res = await api.post(`/api/admin/agent-applications/${id}/approve`, payload)
+  const res = await api.post(
+    `/api/admin/agent-applications/${id}/approve`,
+    payload
+  )
   return unwrapData<AdminApproveAgentApplicationResponse>(res.data)
 }
 
