@@ -53,6 +53,7 @@ import {
   updateAdminWholesaleRules,
 } from '../api'
 import { AGENT_QUERY_KEYS } from '../constants'
+import { shouldRetryAgentReadQuery } from '../lib/helpers'
 import { parsePositiveDecimal, validatePriceRuleInput } from '../lib/pricing'
 import type {
   AdminAgentSummary,
@@ -88,6 +89,7 @@ export function WholesaleRulesDrawer(props: WholesaleRulesDrawerProps) {
     queryKey: AGENT_QUERY_KEYS.adminWholesaleRules(agentId),
     queryFn: () => getAdminWholesaleRules(agentId),
     enabled: props.open && agentId > 0,
+    retry: shouldRetryAgentReadQuery,
   })
 
   const { data: platformModels = [] } = useQuery({
@@ -95,6 +97,7 @@ export function WholesaleRulesDrawer(props: WholesaleRulesDrawerProps) {
     queryFn: listPlatformPricingModels,
     enabled: props.open,
     staleTime: 5 * 60 * 1000,
+    retry: shouldRetryAgentReadQuery,
   })
 
   const modelMetaMap = useMemo(() => {

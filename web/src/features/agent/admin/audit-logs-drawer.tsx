@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQuery } from '@tanstack/react-query'
+import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { Eye } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -56,6 +56,7 @@ import {
   formatAuditActionLabel,
   formatAuditActorRole,
   formatAuditTargetLabel,
+  shouldRetryAgentReadQuery,
 } from '../lib/helpers'
 import type { AgentAuditLog } from '../types'
 
@@ -96,6 +97,8 @@ export function AdminAuditLogsDrawer(props: AdminAuditLogsDrawerProps) {
     queryKey: AGENT_QUERY_KEYS.adminAuditLogs(queryParams),
     queryFn: () => listAdminAgentAuditLogs(queryParams),
     enabled: props.open,
+    placeholderData: keepPreviousData,
+    retry: shouldRetryAgentReadQuery,
   })
 
   const columns = useMemo<StaticDataTableColumn<AgentAuditLog>[]>(
@@ -226,7 +229,13 @@ export function AdminAuditLogsDrawer(props: AdminAuditLogsDrawerProps) {
               <ErrorState onRetry={() => void auditQuery.refetch()} />
             )}
             {!auditQuery.isLoading && !auditQuery.isError && (
-              <>
+              <div
+                className={
+                  auditQuery.isPlaceholderData
+                    ? 'space-y-4 opacity-60 transition-opacity'
+                    : 'space-y-4'
+                }
+              >
                 <StaticDataTable
                   columns={columns}
                   data={auditQuery.data?.items ?? []}
@@ -240,7 +249,7 @@ export function AdminAuditLogsDrawer(props: AdminAuditLogsDrawerProps) {
                   onPageChange={setPage}
                   onPageSizeChange={setPageSize}
                 />
-              </>
+              </div>
             )}
           </div>
         </SheetContent>
@@ -279,6 +288,7 @@ export function ReservedPrefixesDialog(props: ReservedPrefixesDialogProps) {
     queryKey: AGENT_QUERY_KEYS.adminReservedPrefixes,
     queryFn: getAdminReservedPrefixes,
     enabled: props.open,
+    retry: shouldRetryAgentReadQuery,
   })
 
   return (

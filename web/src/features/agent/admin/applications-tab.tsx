@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQuery } from '@tanstack/react-query'
+import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { Check, RefreshCw, Search, X } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -49,6 +49,7 @@ import {
   AGENT_APPLICATION_STATUS_META,
   AGENT_QUERY_KEYS,
 } from '../constants'
+import { shouldRetryAgentReadQuery } from '../lib/helpers'
 import type { AgentApplicationRow } from '../types'
 import { ApproveApplicationDialog } from './approve-application-dialog'
 import { RejectApplicationDialog } from './reject-application-dialog'
@@ -95,6 +96,8 @@ export function AdminAgentApplicationsTab(
   const listQuery = useQuery({
     queryKey: AGENT_QUERY_KEYS.adminApplications(queryParams),
     queryFn: () => listAdminAgentApplications(queryParams),
+    placeholderData: keepPreviousData,
+    retry: shouldRetryAgentReadQuery,
   })
 
   const columns = useMemo<StaticDataTableColumn<AgentApplicationRow>[]>(() => {
@@ -356,7 +359,13 @@ export function AdminAgentApplicationsTab(
           <ErrorState onRetry={() => void listQuery.refetch()} />
         )}
         {!listQuery.isLoading && !listQuery.isError && (
-          <>
+          <div
+            className={
+              listQuery.isPlaceholderData
+                ? 'space-y-4 opacity-60 transition-opacity'
+                : 'space-y-4'
+            }
+          >
             <StaticDataTable
               columns={columns}
               data={listQuery.data?.items ?? []}
@@ -370,7 +379,7 @@ export function AdminAgentApplicationsTab(
               onPageChange={setPage}
               onPageSizeChange={setPageSize}
             />
-          </>
+          </div>
         )}
       </div>
 

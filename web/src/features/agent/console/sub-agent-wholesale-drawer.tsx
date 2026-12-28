@@ -54,6 +54,7 @@ import {
   updateSubAgentWholesaleRules,
 } from '../api'
 import { AGENT_QUERY_KEYS } from '../constants'
+import { shouldRetryAgentReadQuery } from '../lib/helpers'
 import {
   formatRatioNumber,
   parsePositiveDecimal,
@@ -94,6 +95,7 @@ export function SubAgentWholesaleDrawer(props: SubAgentWholesaleDrawerProps) {
     queryKey: AGENT_QUERY_KEYS.subAgentWholesaleRules(subAgentId),
     queryFn: () => getSubAgentWholesaleRules(subAgentId),
     enabled: props.open && subAgentId > 0,
+    retry: shouldRetryAgentReadQuery,
   })
 
   const catalogQuery = useQuery({
@@ -101,6 +103,7 @@ export function SubAgentWholesaleDrawer(props: SubAgentWholesaleDrawerProps) {
     queryFn: getAgentPricingCatalog,
     enabled: props.open,
     staleTime: 60 * 1000,
+    retry: shouldRetryAgentReadQuery,
   })
   const catalog = catalogQuery.data
   const queriesLoading = rulesQuery.isLoading || catalogQuery.isLoading

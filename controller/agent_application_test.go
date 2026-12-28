@@ -169,6 +169,7 @@ func newAgentApplicationTestEngine(user *model.User) *gin.Engine {
 	engine.POST("/api/agent/application", AgentSubmitApplication)
 	engine.POST("/api/agent/application/:id/withdraw", AgentWithdrawApplication)
 	engine.GET("/api/admin/agent-applications", AdminListAgentApplications)
+	engine.GET("/api/admin/agents", AdminListAgents)
 	engine.POST("/api/admin/agents", func(c *gin.Context) {
 		if c.GetInt("role") < common.RoleRootUser {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"success": false, "message": "Root required"})
@@ -1466,4 +1467,156 @@ func TestAgentApplicationReviewHardeningAndConcurrency(t *testing.T) {
 	assert.Equal(t, int32(1), createOK.Load(), "strictly 1 concurrent CreateAgentTx with same name should succeed")
 	assert.Equal(t, int32(racers-1), createConflict.Load())
 	assert.Equal(t, int32(0), createOtherErr.Load())
+}
+
+func TestAdminListAgentsPendingCountAndApplicationListOptimization(t *testing.T) {
+	f := setupAgentApplicationFixture(t)
+
+	type adminAgentsResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Page                     int                 `json:"page"`
+			PageSize                 int                 `json:"page_size"`
+			Total                    int64               `json:"total"`
+			PendingApplicationsCount int64               `json:"pending_applications_count"`
+			Items                    []adminAgentSummary `json:"items"`
+		} `json:"data"`
+	}
+
+	fetchAdminAgents := func(path string) adminAgentsResp {
+		rec := performAppJSON(newAgentApplicationTestEngine(f.adminUser), http.MethodGet, path, "new.28.al", nil)
+		require.Equal(t, http.StatusOK, rec.Code)
+		var resp adminAgentsResp
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &resp))
+		require.True(t, resp.Success)
+		return resp
+	}
+
+	// 1. Initially 0 pending applications.
+	resp0 := fetchAdminAgents("/api/admin/agents?p=1&page_size=20")
+	assert.Equal(t, int64(1), resp0.Data.Total)
+	assert.Len(t, resp0.Data.Items, 1)
+	assert.Equal(t, int64(0), resp0.Data.PendingApplicationsCount)
+
+	// 2. Submit 2 pending applications -> pending_applications_count becomes 2.
+	appA, err := model.SubmitAgentApplicationTx(model.SubmitAgentApplicationParams{
+		UserID:           f.directUserA.Id,
+		DesiredName:      "Alpha Cloud",
+		DesiredBrandName: "Alpha Brand",
+		DesiredPrefix:    "alphacloud",
+		ContactInfo:      "tg:@alpha",
+		ApplyReason:      "Enterprise reseller",
+	})
+	require.NoError(t, err)
+
+	appB, err := model.SubmitAgentApplicationTx(model.SubmitAgentApplicationParams{
+		UserID:           f.directUserB.Id,
+		DesiredName:      "Beta Cloud",
+		DesiredBrandName: "Beta Brand",
+		DesiredPrefix:    "betacloud",
+		ContactInfo:      "tg:@beta",
+		ApplyReason:      "Regional reseller",
+	})
+	require.NoError(t, err)
+
+	resp2 := fetchAdminAgents("/api/admin/agents?p=1&page_size=20")
+	assert.Equal(t, int64(2), resp2.Data.PendingApplicationsCount)
+
+	// Filtering agents list to 0 matches still reports global pending_applications_count = 2.
+	respFiltered := fetchAdminAgents("/api/admin/agents?p=1&page_size=20&keyword=doesnotexist")
+	assert.Equal(t, int64(0), respFiltered.Data.Total)
+	assert.Empty(t, respFiltered.Data.Items)
+	assert.Equal(t, int64(2), respFiltered.Data.PendingApplicationsCount)
+
+	// 3. ListAdminAgentApplications parity across status=pending, status="", status="all", and keyword != "".
+	pendingRows, pendingTotal, pendingCount, err := model.ListAdminAgentApplications(model.AgentApplicationListFilter{
+		Status: model.AgentApplicationStatusPending,
+	}, 0, 20)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), pendingTotal)
+	assert.Equal(t, int64(2), pendingCount)
+	require.Len(t, pendingRows, 2)
+	assert.Equal(t, "direct_b", pendingRows[0].Username)
+	assert.Equal(t, "direct_a", pendingRows[1].Username)
+	assert.Equal(t, "direct_a@example.com", pendingRows[1].Email)
+
+	// Keyword search against joined users.username & users.email keeps global pendingCount = 2.
+	kwRows, kwTotal, kwPendingCount, err := model.ListAdminAgentApplications(model.AgentApplicationListFilter{
+		Status:  model.AgentApplicationStatusPending,
+		Keyword: "direct_a@example.com",
+	}, 0, 20)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), kwTotal)
+	assert.Equal(t, int64(2), kwPendingCount)
+	require.Len(t, kwRows, 1)
+	assert.Equal(t, appA.ID, kwRows[0].ID)
+
+	// 4. Approve appA -> pending_applications_count drops from 2 to 1 and total agents becomes 2.
+	approveRec := performAppJSON(
+		newAgentApplicationTestEngine(f.rootUser),
+		http.MethodPost,
+		fmt.Sprintf("/api/admin/agent-applications/%d/approve", appA.ID),
+		"new.28.al",
+		map[string]any{
+			"name":                    "Alpha Cloud",
+			"subdomain_prefix":        "alphacloud",
+			"brand_name":              "Alpha Brand",
+			"default_wholesale_ratio": "0.85",
+		},
+	)
+	require.Equal(t, http.StatusOK, approveRec.Code)
+
+	resp1 := fetchAdminAgents("/api/admin/agents?p=1&page_size=20")
+	assert.Equal(t, int64(2), resp1.Data.Total)
+	assert.Equal(t, int64(1), resp1.Data.PendingApplicationsCount)
+
+	// Verify ListAdminAgentApplications with status="" and status="all" returns total=2, pendingCount=1.
+	for _, statusFilter := range []string{"", "all"} {
+		allRows, allTotal, allPending, listErr := model.ListAdminAgentApplications(model.AgentApplicationListFilter{
+			Status: statusFilter,
+		}, 0, 20)
+		require.NoError(t, listErr)
+		assert.Equal(t, int64(2), allTotal)
+		assert.Equal(t, int64(1), allPending)
+		assert.Len(t, allRows, 2)
+	}
+
+	// Verify status=pending with keyword="" returns total=1, pendingCount=1.
+	pRowsAfterApprove, pTotalAfterApprove, pCountAfterApprove, err := model.ListAdminAgentApplications(model.AgentApplicationListFilter{
+		Status: model.AgentApplicationStatusPending,
+	}, 0, 20)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), pTotalAfterApprove)
+	assert.Equal(t, int64(1), pCountAfterApprove)
+	require.Len(t, pRowsAfterApprove, 1)
+	assert.Equal(t, appB.ID, pRowsAfterApprove[0].ID)
+
+	// 5. Reject appB -> pending_applications_count drops from 1 to 0.
+	rejectRec := performAppJSON(
+		newAgentApplicationTestEngine(f.rootUser),
+		http.MethodPost,
+		fmt.Sprintf("/api/admin/agent-applications/%d/reject", appB.ID),
+		"new.28.al",
+		map[string]any{"review_remark": "Insufficient info"},
+	)
+	require.Equal(t, http.StatusOK, rejectRec.Code)
+
+	respFinal := fetchAdminAgents("/api/admin/agents?p=1&page_size=20")
+	assert.Equal(t, int64(2), respFinal.Data.Total)
+	assert.Equal(t, int64(0), respFinal.Data.PendingApplicationsCount)
+
+	// 6. P2-1 graceful degradation: if CountPendingAgentApplications fails, GET /api/admin/agents
+	// still returns HTTP 200 with agents items and omits pending_applications_count so frontend fallback triggers.
+	require.NoError(t, f.db.Migrator().DropTable(&model.AgentApplication{}))
+	degradedRec := performAppJSON(newAgentApplicationTestEngine(f.adminUser), http.MethodGet, "/api/admin/agents?p=1&page_size=20", "new.28.al", nil)
+	require.Equal(t, http.StatusOK, degradedRec.Code)
+	var degradedRaw struct {
+		Success bool           `json:"success"`
+		Data    map[string]any `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(degradedRec.Body.Bytes(), &degradedRaw))
+	require.True(t, degradedRaw.Success)
+	assert.Equal(t, float64(2), degradedRaw.Data["total"])
+	_, hasPendingKey := degradedRaw.Data["pending_applications_count"]
+	assert.False(t, hasPendingKey, "pending_applications_count should be omitted on secondary count error")
 }

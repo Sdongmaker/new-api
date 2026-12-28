@@ -41,7 +41,7 @@ import {
   AGENT_STATUS_META,
   type AgentConsoleTab,
 } from '../constants'
-import { isSafeHttpsUrl } from '../lib/helpers'
+import { isSafeHttpsUrl, shouldRetryAgentReadQuery } from '../lib/helpers'
 import { AgentAuditLogsTab } from './audit-logs-tab'
 import { AgentLedgerTab } from './ledger-tab'
 import { AgentOverviewTab } from './overview-tab'
@@ -72,6 +72,7 @@ export function AgentConsole(props: AgentConsoleProps) {
     queryFn: getAgentOverview,
     enabled: Boolean(agentInfo?.is_agent) && agentLevel < AGENT_LEVEL.L3,
     staleTime: 30 * 1000,
+    retry: shouldRetryAgentReadQuery,
   })
   const directSubAgentCount = overviewQuery.data?.direct_sub_agent_count ?? 0
 

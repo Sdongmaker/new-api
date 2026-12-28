@@ -36,6 +36,30 @@ const SUBDOMAIN_PREFIX_REGEX = /^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/
 const DIGITS_ONLY_REGEX = /^\d+$/
 const STRICT_DECIMAL_REGEX = /^\d+(?:\.\d+)?$/
 
+export const AGENT_READ_QUERY_MAX_RETRIES = 1
+
+/**
+ * Bounded fail-fast retry policy for Agent read queries (at most 1 retry).
+ * Skips retries for deterministic 4xx client errors (except 408/429),
+ * unavailable agent portals, and Vitest test runs while preventing weak
+ * networks from spinning across 4+ retries.
+ */
+export function shouldRetryAgentReadQuery(
+  failureCount: number,
+  error: unknown
+): boolean {
+  if (isAgentSiteUnavailableError(error)) return false
+  const mode: string = import.meta.env.MODE
+  if (mode === 'test' || failureCount >= AGENT_READ_QUERY_MAX_RETRIES) {
+    return false
+  }
+  const status = getServerErrorStatus(error) ?? 0
+  if (status >= 400 && status < 500 && status !== 408 && status !== 429) {
+    return false
+  }
+  return true
+}
+
 export function generateIdempotencyKey(prefix = 'ag'): string {
   const cleanPrefix =
     prefix.replaceAll(/[^a-zA-Z0-9_-]/g, '').slice(0, 16) || 'ag'

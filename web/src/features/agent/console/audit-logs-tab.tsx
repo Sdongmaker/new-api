@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQuery } from '@tanstack/react-query'
+import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { Eye, RefreshCw } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -48,6 +48,7 @@ import {
   formatAuditActionLabel,
   formatAuditActorRole,
   formatAuditTargetLabel,
+  shouldRetryAgentReadQuery,
 } from '../lib/helpers'
 import type { AgentAuditLog } from '../types'
 
@@ -86,6 +87,8 @@ export function AgentAuditLogsTab() {
   const auditQuery = useQuery({
     queryKey: AGENT_QUERY_KEYS.auditLogs(queryParams),
     queryFn: () => listAgentAuditLogs(queryParams),
+    placeholderData: keepPreviousData,
+    retry: shouldRetryAgentReadQuery,
   })
 
   const columns = useMemo<StaticDataTableColumn<AgentAuditLog>[]>(
@@ -222,7 +225,13 @@ export function AgentAuditLogsTab() {
           <ErrorState onRetry={() => void auditQuery.refetch()} />
         )}
         {!auditQuery.isLoading && !auditQuery.isError && (
-          <>
+          <div
+            className={
+              auditQuery.isPlaceholderData
+                ? 'space-y-4 opacity-60 transition-opacity'
+                : 'space-y-4'
+            }
+          >
             <StaticDataTable
               columns={columns}
               data={auditQuery.data?.items ?? []}
@@ -236,7 +245,7 @@ export function AgentAuditLogsTab() {
               onPageChange={setPage}
               onPageSizeChange={setPageSize}
             />
-          </>
+          </div>
         )}
       </div>
 

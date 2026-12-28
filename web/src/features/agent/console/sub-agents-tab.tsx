@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQuery } from '@tanstack/react-query'
+import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import {
   ArrowDownLeft,
   ArrowUpRight,
@@ -82,6 +82,7 @@ import {
 import {
   extractRootDomainFromSubdomainUrl,
   isSafeHttpsUrl,
+  shouldRetryAgentReadQuery,
 } from '../lib/helpers'
 import { formatRatioNumber } from '../lib/pricing'
 import type { SubAgentRow } from '../types'
@@ -151,12 +152,15 @@ export function AgentSubAgentsTab(props: AgentSubAgentsTabProps) {
   const subAgentsQuery = useQuery({
     queryKey: AGENT_QUERY_KEYS.subAgents(queryParams),
     queryFn: () => listSubAgents(queryParams),
+    placeholderData: keepPreviousData,
+    retry: shouldRetryAgentReadQuery,
   })
 
   const reconcileQuery = useQuery({
     queryKey: AGENT_QUERY_KEYS.subAgentReconcile(reconcileTarget?.id ?? 0),
     queryFn: () => getSubAgentReconcile(reconcileTarget?.id ?? 0),
     enabled: Boolean(reconcileTarget && reconcileTarget.id > 0),
+    retry: shouldRetryAgentReadQuery,
   })
 
   const currentCount =
@@ -489,7 +493,13 @@ export function AgentSubAgentsTab(props: AgentSubAgentsTabProps) {
           <ErrorState onRetry={() => void subAgentsQuery.refetch()} />
         )}
         {!subAgentsQuery.isLoading && !subAgentsQuery.isError && (
-          <>
+          <div
+            className={
+              subAgentsQuery.isPlaceholderData
+                ? 'space-y-4 opacity-60 transition-opacity'
+                : 'space-y-4'
+            }
+          >
             <p className='text-muted-foreground text-xs md:hidden'>
               {t('Swipe horizontally to view wallet balances and sub-agent actions')}
             </p>
@@ -506,7 +516,7 @@ export function AgentSubAgentsTab(props: AgentSubAgentsTabProps) {
               onPageChange={setPage}
               onPageSizeChange={setPageSize}
             />
-          </>
+          </div>
         )}
       </div>
 

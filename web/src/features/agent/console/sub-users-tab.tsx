@@ -16,7 +16,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  keepPreviousData,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query'
 import {
   ArrowDownLeft,
   ArrowUpRight,
@@ -68,7 +73,10 @@ import {
   SUB_USER_STATUS,
   SUB_USER_STATUS_META,
 } from '../constants'
-import { formatTemplateDisplayName } from '../lib/helpers'
+import {
+  formatTemplateDisplayName,
+  shouldRetryAgentReadQuery,
+} from '../lib/helpers'
 import type { AgentSubUserRow } from '../types'
 import {
   SubUserFormDialog,
@@ -106,6 +114,7 @@ export function AgentSubUsersTab(props: AgentSubUsersTabProps) {
   const { data: templates = [] } = useQuery({
     queryKey: AGENT_QUERY_KEYS.pricingTemplates,
     queryFn: listAgentPricingTemplates,
+    retry: shouldRetryAgentReadQuery,
   })
 
   const templateNameMap = useMemo(() => {
@@ -145,6 +154,8 @@ export function AgentSubUsersTab(props: AgentSubUsersTabProps) {
   const subUsersQuery = useQuery({
     queryKey: AGENT_QUERY_KEYS.subUsers(queryParams),
     queryFn: () => listAgentSubUsers(queryParams),
+    placeholderData: keepPreviousData,
+    retry: shouldRetryAgentReadQuery,
   })
 
   const toggleStatusMutation = useMutation({
@@ -450,7 +461,13 @@ export function AgentSubUsersTab(props: AgentSubUsersTabProps) {
           <ErrorState onRetry={() => void subUsersQuery.refetch()} />
         )}
         {!subUsersQuery.isLoading && !subUsersQuery.isError && (
-          <>
+          <div
+            className={
+              subUsersQuery.isPlaceholderData
+                ? 'space-y-4 opacity-60 transition-opacity'
+                : 'space-y-4'
+            }
+          >
             <p className='text-muted-foreground text-xs md:hidden'>
               {t('Swipe horizontally to view limits and customer actions')}
             </p>
@@ -467,7 +484,7 @@ export function AgentSubUsersTab(props: AgentSubUsersTabProps) {
               onPageChange={setPage}
               onPageSizeChange={setPageSize}
             />
-          </>
+          </div>
         )}
       </div>
 

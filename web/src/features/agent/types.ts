@@ -897,3 +897,8 @@ export interface AdminAgentApplicationsPageResponse
   extends AgentPageResponse<AgentApplicationRow> {
   pending_count: number
 }
+
+export interface AdminAgentsPageResponse
+  extends AgentPageResponse<AdminAgentSummary> {
+  pending_applications_count?: number
+}

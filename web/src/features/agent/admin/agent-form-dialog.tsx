@@ -51,6 +51,7 @@ import {
 import { AGENT_LEVEL, AGENT_QUERY_KEYS, AGENT_STATUS } from '../constants'
 import {
   extractAgentServerConflict,
+  shouldRetryAgentReadQuery,
   validateHttpsLogoUrl,
   validateSubdomainPrefix,
 } from '../lib/helpers'
@@ -168,6 +169,7 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
     queryFn: getAdminReservedPrefixes,
     enabled: props.open,
     staleTime: 5 * 60 * 1000,
+    retry: shouldRetryAgentReadQuery,
   })
 
   const { data: platformModels = [] } = useQuery({
@@ -175,6 +177,7 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
     queryFn: listPlatformPricingModels,
     enabled: props.open,
     staleTime: 5 * 60 * 1000,
+    retry: shouldRetryAgentReadQuery,
   })
 
   const { data: platformGroups = [] } = useQuery({
@@ -182,6 +185,7 @@ function AgentFormDialogContent(props: AgentFormDialogProps) {
     queryFn: listAdminPlatformGroups,
     enabled: props.open,
     staleTime: 5 * 60 * 1000,
+    retry: shouldRetryAgentReadQuery,
   })
 
   const modelOptions = useMemo<Option[]>(

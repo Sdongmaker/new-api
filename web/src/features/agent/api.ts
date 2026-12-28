@@ -22,6 +22,7 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 import type {
   AdminAgentApplicationsPageResponse,
   AdminAgentReconcileResponse,
+  AdminAgentsPageResponse,
   AdminAgentSummary,
   AdminApproveAgentApplicationPayload,
   AdminApproveAgentApplicationResponse,
@@ -70,6 +71,10 @@ import type {
   SubmitAgentApplicationPayload,
 } from './types'
 
+export const AGENT_READ_TIMEOUT_MS = 15_000
+
+const AGENT_READ_CONFIG = { timeout: AGENT_READ_TIMEOUT_MS } as const
+
 function unwrapData<T>(payload: {
   success?: boolean
   message?: string
@@ -102,13 +107,23 @@ export async function listAdminAgents(params: {
   parent_agent_id?: number
   root_agent_id?: number
   keyword?: string
-}): Promise<AgentPageResponse<AdminAgentSummary>> {
-  const res = await api.get('/api/admin/agents', { params })
-  return normalizePage(unwrapData<AgentPageResponse<AdminAgentSummary>>(res.data))
+}): Promise<AdminAgentsPageResponse> {
+  const res = await api.get('/api/admin/agents', {
+    params,
+    timeout: AGENT_READ_TIMEOUT_MS,
+  })
+  const raw = unwrapData<Partial<AdminAgentsPageResponse>>(res.data)
+  return {
+    ...normalizePage(raw),
+    pending_applications_count:
+      typeof raw?.pending_applications_count === 'number'
+        ? raw.pending_applications_count
+        : undefined,
+  }
 }
 
 export async function getAdminAgent(id: number): Promise<AdminAgentSummary> {
-  const res = await api.get(`/api/admin/agents/${id}`)
+  const res = await api.get(`/api/admin/agents/${id}`, AGENT_READ_CONFIG)
   return unwrapData<AdminAgentSummary>(res.data)
 }
 
@@ -138,7 +153,10 @@ export async function fundAdminAgent(
 export async function getAdminWholesaleRules(
   id: number
 ): Promise<AdminWholesaleRulesResponse> {
-  const res = await api.get(`/api/admin/agents/${id}/wholesale-rules`)
+  const res = await api.get(
+    `/api/admin/agents/${id}/wholesale-rules`,
+    AGENT_READ_CONFIG
+  )
   const data = unwrapData<AdminWholesaleRulesResponse>(res.data)
   return {
     agent_id: data.agent_id,
@@ -164,7 +182,10 @@ export async function updateAdminWholesaleRules(
 export async function getAdminAgentReconcile(
   id: number
 ): Promise<AdminAgentReconcileResponse> {
-  const res = await api.get(`/api/admin/agents/${id}/reconcile`)
+  const res = await api.get(
+    `/api/admin/agents/${id}/reconcile`,
+    AGENT_READ_CONFIG
+  )
   const data = unwrapData<AdminAgentReconcileResponse>(res.data)
   return {
     reconcile: data.reconcile,
@@ -177,7 +198,10 @@ export async function getAdminAgentReconcile(
 export async function getAdminAgentTreeReconcile(
   id: number
 ): Promise<AgentTreeReconcileReport> {
-  const res = await api.get(`/api/admin/agents/${id}/reconcile-tree`)
+  const res = await api.get(
+    `/api/admin/agents/${id}/reconcile-tree`,
+    AGENT_READ_CONFIG
+  )
   const data = unwrapData<AgentTreeReconcileReport>(res.data)
   return {
     ...data,
@@ -193,7 +217,10 @@ export async function settleAdminAgentProfitNow(
 }
 
 export async function getAdminReservedPrefixes(): Promise<ReservedPrefixesResponse> {
-  const res = await api.get('/api/admin/agents/reserved-prefixes')
+  const res = await api.get(
+    '/api/admin/agents/reserved-prefixes',
+    AGENT_READ_CONFIG
+  )
   const data = unwrapData<ReservedPrefixesResponse>(res.data)
   return {
     root_domain: data.root_domain ?? '',
@@ -214,14 +241,17 @@ export async function listAdminAgentAuditLogs(params: {
   start_timestamp?: number
   end_timestamp?: number
 }): Promise<AgentPageResponse<AgentAuditLog>> {
-  const res = await api.get('/api/admin/agents/audit-logs', { params })
+  const res = await api.get('/api/admin/agents/audit-logs', {
+    params,
+    timeout: AGENT_READ_TIMEOUT_MS,
+  })
   return normalizePage(unwrapData<AgentPageResponse<AgentAuditLog>>(res.data))
 }
 
 export async function listPlatformPricingModels(): Promise<
   PlatformPricingModelOption[]
 > {
-  const res = await api.get('/api/pricing')
+  const res = await api.get('/api/pricing', AGENT_READ_CONFIG)
   const checked = requireServerSuccess(res.data)
   const items = checked?.data
   if (!Array.isArray(items)) return []
@@ -239,7 +269,7 @@ export async function listPlatformPricingModels(): Promise<
 }
 
 export async function listAdminPlatformGroups(): Promise<string[]> {
-  const res = await api.get('/api/group/')
+  const res = await api.get('/api/group/', AGENT_READ_CONFIG)
   const checked = requireServerSuccess(res.data)
   const data = checked?.data
   if (Array.isArray(data)) {
@@ -249,7 +279,7 @@ export async function listAdminPlatformGroups(): Promise<string[]> {
 }
 
 export async function listAgentUsableGroups(): Promise<string[]> {
-  const res = await api.get('/api/user/self/groups')
+  const res = await api.get('/api/user/self/groups', AGENT_READ_CONFIG)
   const checked = requireServerSuccess(res.data)
   const data = checked?.data
   if (data && typeof data === 'object' && !Array.isArray(data)) {
@@ -266,12 +296,12 @@ export async function listAgentUsableGroups(): Promise<string[]> {
 // ============================================================================
 
 export async function getAgentOverview(): Promise<AgentOverviewStats> {
-  const res = await api.get('/api/agent/overview')
+  const res = await api.get('/api/agent/overview', AGENT_READ_CONFIG)
   return unwrapData<AgentOverviewStats>(res.data)
 }
 
 export async function getAgentReconcile(): Promise<AgentReconcileReport> {
-  const res = await api.get('/api/agent/reconcile')
+  const res = await api.get('/api/agent/reconcile', AGENT_READ_CONFIG)
   return unwrapData<AgentReconcileReport>(res.data)
 }
 
@@ -282,7 +312,10 @@ export async function listAgentSubUsers(params: {
   pricing_template_id?: number
   keyword?: string
 }): Promise<AgentPageResponse<AgentSubUserRow>> {
-  const res = await api.get('/api/agent/sub-users', { params })
+  const res = await api.get('/api/agent/sub-users', {
+    params,
+    timeout: AGENT_READ_TIMEOUT_MS,
+  })
   return normalizePage(unwrapData<AgentPageResponse<AgentSubUserRow>>(res.data))
 }
 
@@ -343,14 +376,17 @@ export async function listAgentSubUserLogs(
     end_timestamp?: number
   }
 ): Promise<AgentPageResponse<AgentSubUserLogEntry>> {
-  const res = await api.get(`/api/agent/sub-users/${userId}/logs`, { params })
+  const res = await api.get(`/api/agent/sub-users/${userId}/logs`, {
+    params,
+    timeout: AGENT_READ_TIMEOUT_MS,
+  })
   return normalizePage(
     unwrapData<AgentPageResponse<AgentSubUserLogEntry>>(res.data)
   )
 }
 
 export async function getAgentPricingCatalog(): Promise<AgentPricingCatalogResponse> {
-  const res = await api.get('/api/agent/pricing/catalog')
+  const res = await api.get('/api/agent/pricing/catalog', AGENT_READ_CONFIG)
   const data = unwrapData<AgentPricingCatalogResponse>(res.data)
   return {
     default_wholesale_ratio: data.default_wholesale_ratio ?? '1.000000',
@@ -369,7 +405,10 @@ export async function listSubAgents(params: {
   status?: number
   keyword?: string
 }): Promise<AgentPageResponse<SubAgentRow>> {
-  const res = await api.get('/api/agent/sub-agents', { params })
+  const res = await api.get('/api/agent/sub-agents', {
+    params,
+    timeout: AGENT_READ_TIMEOUT_MS,
+  })
   return normalizePage(unwrapData<AgentPageResponse<SubAgentRow>>(res.data))
 }
 
@@ -398,7 +437,10 @@ export async function updateSubAgent(
 export async function getSubAgentWholesaleRules(
   id: number
 ): Promise<SubAgentWholesaleRulesResponse> {
-  const res = await api.get(`/api/agent/sub-agents/${id}/wholesale-rules`)
+  const res = await api.get(
+    `/api/agent/sub-agents/${id}/wholesale-rules`,
+    AGENT_READ_CONFIG
+  )
   const data = unwrapData<SubAgentWholesaleRulesResponse>(res.data)
   return {
     agent_id: data.agent_id,
@@ -444,14 +486,17 @@ export async function recallSubAgentQuota(
 export async function getSubAgentReconcile(
   id: number
 ): Promise<AgentReconcileReport> {
-  const res = await api.get(`/api/agent/sub-agents/${id}/reconcile`)
+  const res = await api.get(
+    `/api/agent/sub-agents/${id}/reconcile`,
+    AGENT_READ_CONFIG
+  )
   return unwrapData<AgentReconcileReport>(res.data)
 }
 
 export async function listAgentPricingTemplates(): Promise<
   AgentPricingTemplateItem[]
 > {
-  const res = await api.get('/api/agent/pricing/templates')
+  const res = await api.get('/api/agent/pricing/templates', AGENT_READ_CONFIG)
   const data = unwrapData<AgentPricingTemplateItem[]>(res.data)
   return Array.isArray(data) ? data : []
 }
@@ -480,7 +525,10 @@ export async function getAgentPricingTemplateRules(id: number): Promise<{
   template: AgentPricingTemplate
   rules: AgentPriceRule[]
 }> {
-  const res = await api.get(`/api/agent/pricing/templates/${id}/rules`)
+  const res = await api.get(
+    `/api/agent/pricing/templates/${id}/rules`,
+    AGENT_READ_CONFIG
+  )
   const data = unwrapData<{
     template: AgentPricingTemplate
     rules: AgentPriceRule[]
@@ -522,7 +570,10 @@ export async function listAgentLedger(params: {
   start_timestamp?: number
   end_timestamp?: number
 }): Promise<AgentPageResponse<AgentLedger>> {
-  const res = await api.get('/api/agent/ledger', { params })
+  const res = await api.get('/api/agent/ledger', {
+    params,
+    timeout: AGENT_READ_TIMEOUT_MS,
+  })
   return normalizePage(unwrapData<AgentPageResponse<AgentLedger>>(res.data))
 }
 
@@ -535,14 +586,17 @@ export async function listAgentProfits(params: {
   start_timestamp?: number
   end_timestamp?: number
 }): Promise<AgentPageResponse<AgentProfitRecord>> {
-  const res = await api.get('/api/agent/profits', { params })
+  const res = await api.get('/api/agent/profits', {
+    params,
+    timeout: AGENT_READ_TIMEOUT_MS,
+  })
   return normalizePage(
     unwrapData<AgentPageResponse<AgentProfitRecord>>(res.data)
   )
 }
 
 export async function getAgentSiteConfig(): Promise<AgentSiteConfig> {
-  const res = await api.get('/api/agent/site-config')
+  const res = await api.get('/api/agent/site-config', AGENT_READ_CONFIG)
   return unwrapData<AgentSiteConfig>(res.data)
 }
 
@@ -560,7 +614,10 @@ export async function listAgentAuditLogs(params: {
   start_timestamp?: number
   end_timestamp?: number
 }): Promise<AgentPageResponse<AgentAuditLog>> {
-  const res = await api.get('/api/agent/audit-logs', { params })
+  const res = await api.get('/api/agent/audit-logs', {
+    params,
+    timeout: AGENT_READ_TIMEOUT_MS,
+  })
   return normalizePage(unwrapData<AgentPageResponse<AgentAuditLog>>(res.data))
 }
 
@@ -569,7 +626,10 @@ export async function listAgentAuditLogs(params: {
 // ============================================================================
 
 export async function getAgentApplicationEligibility(): Promise<AgentApplicationEligibility> {
-  const res = await api.get('/api/agent/application/eligibility')
+  const res = await api.get(
+    '/api/agent/application/eligibility',
+    AGENT_READ_CONFIG
+  )
   const data = unwrapData<AgentApplicationEligibility>(res.data)
   return {
     ...data,
@@ -594,6 +654,7 @@ export async function checkAgentApplicationAvailability(
   const res = await api.get('/api/agent/application/check-availability', {
     params: query,
     signal,
+    timeout: AGENT_READ_TIMEOUT_MS,
   })
   return unwrapData<AgentApplicationAvailability>(res.data) ?? {}
 }
@@ -601,7 +662,7 @@ export async function checkAgentApplicationAvailability(
 export async function listMyAgentApplications(): Promise<
   AgentApplicationRow[]
 > {
-  const res = await api.get('/api/agent/application/mine')
+  const res = await api.get('/api/agent/application/mine', AGENT_READ_CONFIG)
   const data = unwrapData<{ items?: AgentApplicationRow[] }>(res.data)
   return Array.isArray(data?.items) ? data.items : []
 }
@@ -626,7 +687,10 @@ export async function listAdminAgentApplications(params: {
   status?: string
   keyword?: string
 }): Promise<AdminAgentApplicationsPageResponse> {
-  const res = await api.get('/api/admin/agent-applications', { params })
+  const res = await api.get('/api/admin/agent-applications', {
+    params,
+    timeout: AGENT_READ_TIMEOUT_MS,
+  })
   const raw = unwrapData<Partial<AdminAgentApplicationsPageResponse>>(res.data)
   return {
     ...normalizePage(raw),
