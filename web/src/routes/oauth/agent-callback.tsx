@@ -44,7 +44,11 @@ import type { LoginResult } from '@/features/auth/secure-verification/types'
 import type { ApiResponse } from '@/features/auth/types'
 import { handleServerError } from '@/lib/handle-server-error'
 import { AuthOperationError } from '@/lib/secure-verification'
-import { getServerErrorMessageKey } from '@/lib/server-error-message'
+import {
+  getServerErrorMessage,
+  getServerErrorMessageKey,
+  getServerMessage,
+} from '@/lib/server-error-message'
 
 function resolveInitialTicket(searchTicket: unknown): string {
   if (typeof searchTicket === 'string' && searchTicket.trim().length > 0) {
@@ -176,7 +180,7 @@ export function AgentOAuthCallbackPage() {
           exchangeRef.current = {
             ticket: initialTicket,
             request: exchangeAgentOAuthTicket<LoginResult>(initialTicket, {
-              skipAuthRefresh: true,
+              authenticated: false,
             }),
           }
         }
@@ -197,7 +201,7 @@ export function AgentOAuthCallbackPage() {
         const messageKey = getServerErrorMessageKey(response)
         const displayMessage = messageKey
           ? i18next.t(messageKey)
-          : response?.message || i18next.t('OAuth failed')
+          : getServerMessage(response) || i18next.t('OAuth failed')
         setErrorMessage(displayMessage)
         handleServerError(response, displayMessage)
       } catch (error: unknown) {
@@ -206,7 +210,9 @@ export function AgentOAuthCallbackPage() {
           error,
           i18next.t('OAuth failed')
         )
-        setErrorMessage(i18next.t(authErr.message))
+        setErrorMessage(
+          getServerErrorMessage(authErr, i18next.t('OAuth failed'))
+        )
         handleServerError(authErr)
       }
     })()

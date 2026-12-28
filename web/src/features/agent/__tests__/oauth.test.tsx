@@ -27,7 +27,9 @@ import { UserAuthForm } from '@/features/auth/sign-in/components/user-auth-form'
 import { SignUpForm } from '@/features/auth/sign-up/components/sign-up-form'
 import type { SystemStatus } from '@/features/auth/types'
 import { STATUS_QUERY_KEY } from '@/lib/status-query'
+import { api } from '@/lib/api'
 import { AgentOAuthCallbackPage } from '@/routes/oauth/agent-callback'
+import { useAuthStore } from '@/stores/auth-store'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import * as agentApi from '../api'
@@ -243,7 +245,7 @@ describe('AgentOAuthCallbackPage (/oauth/agent-callback)', () => {
 
     await waitFor(() => {
       expect(exchangeSpy).toHaveBeenCalledWith('opaque-ticket-123', {
-        skipAuthRefresh: true,
+        authenticated: false,
       })
     })
     expect(replaceSpy).toHaveBeenCalledWith({}, '', '/oauth/agent-callback')
@@ -254,22 +256,23 @@ describe('AgentOAuthCallbackPage (/oauth/agent-callback)', () => {
     )
   })
 
-  test('renders clean error state with Back to sign in button when exchange fails', async () => {
+  test('renders translated message_key + message_params error state with Back to sign in button when exchange fails', async () => {
     window.history.replaceState({}, '', '/oauth/agent-callback?ticket=bad-tk')
     mockRouteSearch = { ticket: 'bad-tk' }
 
     vi.spyOn(agentOAuth, 'exchangeAgentOAuthTicket').mockResolvedValue({
       success: false,
-      message:
-        'This third-party account is linked to another site and cannot sign in here',
-    })
+      message: 'Failed to get token from Google, please check settings',
+      message_key: 'Failed to get token from {{provider}}, please check settings',
+      message_params: { provider: 'Google' },
+    } as never)
 
     render(<AgentOAuthCallbackPage />, {
       wrapper: createWrapper(baseAgentStatus),
     })
 
     const alert = await screen.findByRole('alert')
-    expect(alert.textContent).toContain('another site')
+    expect(alert.textContent).toContain('Google')
     expect(
       screen.getByRole('button', { name: /Back to sign in/i })
     ).toBeInTheDocument()
@@ -422,5 +425,66 @@ describe('Step-up OAuth verification routing on agent subdomains', () => {
       controller.signal
     )
     expect(proof).toEqual(expectedProof)
+  })
+})
+
+describe('P0-2 & P2-3: Real Axios http-client interceptor for anonymous exchange & popup marker cleanup', () => {
+  test('anonymous exchangeAgentOAuthTicket dispatches POST /api/agent/oauth/exchange with withCredentials=true without calling /api/user/auth/refresh', async () => {
+    useAuthStore.getState().auth.reset()
+
+    const calledUrls: string[] = []
+    const originalAdapter = api.defaults.adapter
+    api.defaults.adapter = async (config) => {
+      calledUrls.push(`${config.method?.toUpperCase()} ${config.url}`)
+      expect(config.withCredentials).toBe(true)
+      expect(config.singleUseAuthorization).toBeUndefined()
+      expect(config.skipAuthRefresh).toBe(true)
+      return {
+        data: {
+          success: true,
+          message: '',
+          data: {
+            access_token: 'anon-exchange-token',
+            token_type: 'Bearer',
+            access_expires_at: Math.floor(Date.now() / 1000) + 900,
+            session: {
+              sid: 'sid-anon',
+              login_method: 'oauth:google',
+              created_at: 1,
+              expires_at: 9999999999,
+              current: true,
+            },
+            user: { id: 99, username: 'google_99', role: 1 },
+          },
+        },
+        status: 200,
+        statusText: 'OK',
+        headers: {},
+        config,
+      }
+    }
+
+    try {
+      const res = await agentOAuth.exchangeAgentOAuthTicket('anon-ticket-1')
+      expect(res.success).toBe(true)
+      expect(calledUrls).toEqual(['POST /api/agent/oauth/exchange'])
+      expect(
+        calledUrls.some((u) => u.includes('/api/user/auth/refresh'))
+      ).toBe(false)
+    } finally {
+      api.defaults.adapter = originalAdapter
+    }
+  })
+
+  test('readAgentOAuthPopupMarker removes the stored marker on consumption', () => {
+    expect(
+      agentOAuth.markAgentOAuthPopup(window.sessionStorage, 'google', 'verify')
+    ).toBe(true)
+    expect(
+      agentOAuth.readAgentOAuthPopupMarker(window.sessionStorage)
+    ).toEqual({ provider: 'google', intent: 'verify' })
+    expect(
+      agentOAuth.readAgentOAuthPopupMarker(window.sessionStorage)
+    ).toBeNull()
   })
 })

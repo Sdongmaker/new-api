@@ -1,11 +1,11 @@
 package controller
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"html"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -32,9 +32,36 @@ type agentOAuthExchangeRequest struct {
 	Ticket string `json:"ticket"`
 }
 
+const agentOAuthNonceCookiePath = "/api/agent/oauth/exchange"
+
+func setAgentOAuthBrowserNonceCookie(c *gin.Context, nonce string) {
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     service.AgentOAuthBrowserNonceCookie,
+		Value:    nonce,
+		Path:     agentOAuthNonceCookiePath,
+		MaxAge:   int((service.AgentOAuthStartTTL + service.AgentOAuthTicketTTL).Seconds()),
+		HttpOnly: true,
+		Secure:   common.SessionCookieSecure,
+		SameSite: http.SameSiteStrictMode,
+	})
+}
+
+func clearAgentOAuthBrowserNonceCookie(c *gin.Context) {
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     service.AgentOAuthBrowserNonceCookie,
+		Value:    "",
+		Path:     agentOAuthNonceCookiePath,
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   common.SessionCookieSecure,
+		SameSite: http.SameSiteStrictMode,
+	})
+}
+
 // AgentOAuthStart initiates a brokered custom OAuth flow from an active agent
 // subdomain (POST /api/agent/oauth/start). The target host and agent ID are
-// derived strictly from server-side domain resolution.
+// derived strictly from server-side domain resolution, and a host-only HttpOnly
+// browser-binding nonce cookie binds the initiating browser to /exchange.
 func AgentOAuthStart(c *gin.Context) {
 	if !agent_setting.IsEnabled() || !agent_setting.OAuthEnabled() {
 		writeAccountStatusError(c, http.StatusForbidden, "Third-party login is disabled on this site")
@@ -138,8 +165,14 @@ func AgentOAuthStart(c *gin.Context) {
 		writeSecurityOperationError(c, err)
 		return
 	}
+	browserNonce, browserNonceHash, err := service.GenerateAgentOAuthBrowserNonce()
+	if err != nil {
+		writeSecurityOperationError(c, err)
+		return
+	}
 	flowPayload.CodeVerifier = codeVerifier
 	flowPayload.Nonce = nonce
+	flowPayload.BrowserNonceHash = browserNonceHash
 
 	payloadBytes, err := common.Marshal(flowPayload)
 	if err != nil {
@@ -167,6 +200,7 @@ func AgentOAuthStart(c *gin.Context) {
 		return
 	}
 	bindingStarted = req.Intent == model.AuthFlowIntentBind
+	setAgentOAuthBrowserNonceCookie(c, browserNonce)
 	setAuthNoStore(c)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -181,8 +215,10 @@ func AgentOAuthStart(c *gin.Context) {
 
 // AgentOAuthCallback handles the upstream OAuth provider redirect on the primary
 // domain only (GET /api/agent/oauth/callback/:provider), verifies the flow and
-// authoritative agent state from DB, executes login/bind/verify, and issues a
-// 60s single-use ticket redirecting via pure HTTP 302 to the agent subdomain.
+// authoritative agent state from DB, and issues a 60s single-use ticket redirecting
+// via pure HTTP 302 to the agent subdomain. For bind and verify intents, /callback
+// is strictly read-only; mutations happen only in /exchange after verifying the
+// live authenticated session and browser-binding cookie.
 func AgentOAuthCallback(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	c.Header("Pragma", "no-cache")
@@ -213,7 +249,7 @@ func AgentOAuthCallback(c *gin.Context) {
 	}
 
 	var startPayload service.AgentOAuthStartPayload
-	if err := common.UnmarshalJsonStr(flow.Payload, &startPayload); err != nil || startPayload.TargetAgentID <= 0 || startPayload.CodeVerifier == "" {
+	if err := common.UnmarshalJsonStr(flow.Payload, &startPayload); err != nil || startPayload.TargetAgentID <= 0 || startPayload.CodeVerifier == "" || startPayload.BrowserNonceHash == "" {
 		renderAgentOAuthErrorHTML(c, http.StatusBadRequest, "授权状态异常", "Invalid authorization state", "授权上下文无效，请返回原站点重新发起。", "Invalid authorization context. Please return to your site and try again.")
 		return
 	}
@@ -228,13 +264,14 @@ func AgentOAuthCallback(c *gin.Context) {
 	provider, err := service.LookupEnabledAgentOAuthProvider(providerSlug)
 	if err != nil {
 		redirectAgentOAuthTicket(c, dbHost, service.AgentOAuthTicketPayload{
-			TargetAgentID: targetAgent.ID,
-			TargetHost:    dbHost,
-			Intent:        flow.Intent,
-			ProviderSlug:  providerSlug,
-			ErrorCode:     "OAUTH_PROVIDER_DISABLED",
-			ErrorMessage:  "Unknown OAuth provider",
-			ErrorStatus:   http.StatusBadRequest,
+			TargetAgentID:    targetAgent.ID,
+			TargetHost:       dbHost,
+			BrowserNonceHash: startPayload.BrowserNonceHash,
+			Intent:           flow.Intent,
+			ProviderSlug:     providerSlug,
+			ErrorCode:        "OAUTH_PROVIDER_DISABLED",
+			ErrorMessage:     "Unknown OAuth provider",
+			ErrorStatus:      http.StatusBadRequest,
 		})
 		return
 	}
@@ -246,14 +283,16 @@ func AgentOAuthCallback(c *gin.Context) {
 			msg = "OAuth authorization failed"
 		}
 		redirectAgentOAuthTicket(c, dbHost, service.AgentOAuthTicketPayload{
-			TargetAgentID: targetAgent.ID,
-			TargetHost:    dbHost,
-			Intent:        flow.Intent,
-			ProviderSlug:  providerSlug,
-			ProviderName:  provider.GetName(),
-			ErrorCode:     "OAUTH_PROVIDER_ERROR",
-			ErrorMessage:  msg,
-			ErrorStatus:   http.StatusBadRequest,
+			TargetAgentID:    targetAgent.ID,
+			TargetHost:       dbHost,
+			BrowserNonceHash: startPayload.BrowserNonceHash,
+			Intent:           flow.Intent,
+			ProviderID:       provider.GetProviderId(),
+			ProviderSlug:     providerSlug,
+			ProviderName:     provider.GetName(),
+			ErrorCode:        "OAUTH_PROVIDER_ERROR",
+			ErrorMessage:     msg,
+			ErrorStatus:      http.StatusBadRequest,
 		})
 		return
 	}
@@ -261,14 +300,16 @@ func AgentOAuthCallback(c *gin.Context) {
 	code := strings.TrimSpace(c.Query("code"))
 	if code == "" {
 		redirectAgentOAuthTicket(c, dbHost, service.AgentOAuthTicketPayload{
-			TargetAgentID: targetAgent.ID,
-			TargetHost:    dbHost,
-			Intent:        flow.Intent,
-			ProviderSlug:  providerSlug,
-			ProviderName:  provider.GetName(),
-			ErrorCode:     "OAUTH_INVALID_CODE",
-			ErrorMessage:  "Invalid authorization code",
-			ErrorStatus:   http.StatusBadRequest,
+			TargetAgentID:    targetAgent.ID,
+			TargetHost:       dbHost,
+			BrowserNonceHash: startPayload.BrowserNonceHash,
+			Intent:           flow.Intent,
+			ProviderID:       provider.GetProviderId(),
+			ProviderSlug:     providerSlug,
+			ProviderName:     provider.GetName(),
+			ErrorCode:        "OAUTH_INVALID_CODE",
+			ErrorMessage:     "Invalid authorization code",
+			ErrorStatus:      http.StatusBadRequest,
 		})
 		return
 	}
@@ -276,17 +317,35 @@ func AgentOAuthCallback(c *gin.Context) {
 	callbackURI := service.BuildAgentOAuthCallbackURL(providerSlug)
 	token, err := service.ExchangeAgentOAuthToken(c.Request.Context(), provider, code, startPayload.CodeVerifier, callbackURI)
 	if err != nil {
-		errKey, errParams := extractAgentOAuthErrorMessage(err, "Failed to obtain token from {{provider}}", providerParams(provider.GetName()))
+		errKey, errParams := extractAgentOAuthErrorMessage(err, "Failed to get token from {{provider}}, please check settings", providerParams(provider.GetName()))
 		redirectAgentOAuthTicket(c, dbHost, service.AgentOAuthTicketPayload{
-			TargetAgentID: targetAgent.ID,
-			TargetHost:    dbHost,
-			Intent:        flow.Intent,
-			ProviderSlug:  providerSlug,
-			ProviderName:  provider.GetName(),
-			ErrorCode:     "OAUTH_TOKEN_EXCHANGE_FAILED",
-			ErrorMessage:  errKey,
-			ErrorParams:   errParams,
-			ErrorStatus:   http.StatusBadRequest,
+			TargetAgentID:    targetAgent.ID,
+			TargetHost:       dbHost,
+			BrowserNonceHash: startPayload.BrowserNonceHash,
+			Intent:           flow.Intent,
+			ProviderID:       provider.GetProviderId(),
+			ProviderSlug:     providerSlug,
+			ProviderName:     provider.GetName(),
+			ErrorCode:        "OAUTH_TOKEN_EXCHANGE_FAILED",
+			ErrorMessage:     errKey,
+			ErrorParams:      errParams,
+			ErrorStatus:      http.StatusBadRequest,
+		})
+		return
+	}
+
+	if err := service.VerifyAgentOAuthIDTokenNonce(token.IDToken, startPayload.Nonce); err != nil {
+		redirectAgentOAuthTicket(c, dbHost, service.AgentOAuthTicketPayload{
+			TargetAgentID:    targetAgent.ID,
+			TargetHost:       dbHost,
+			BrowserNonceHash: startPayload.BrowserNonceHash,
+			Intent:           flow.Intent,
+			ProviderID:       provider.GetProviderId(),
+			ProviderSlug:     providerSlug,
+			ProviderName:     provider.GetName(),
+			ErrorCode:        "OAUTH_NONCE_MISMATCH",
+			ErrorMessage:     "OAuth authorization failed",
+			ErrorStatus:      http.StatusForbidden,
 		})
 		return
 	}
@@ -295,15 +354,17 @@ func AgentOAuthCallback(c *gin.Context) {
 	if err != nil {
 		errKey, errParams := extractAgentOAuthErrorMessage(err, "Failed to get user information", nil)
 		redirectAgentOAuthTicket(c, dbHost, service.AgentOAuthTicketPayload{
-			TargetAgentID: targetAgent.ID,
-			TargetHost:    dbHost,
-			Intent:        flow.Intent,
-			ProviderSlug:  providerSlug,
-			ProviderName:  provider.GetName(),
-			ErrorCode:     "OAUTH_USERINFO_FAILED",
-			ErrorMessage:  errKey,
-			ErrorParams:   errParams,
-			ErrorStatus:   http.StatusForbidden,
+			TargetAgentID:    targetAgent.ID,
+			TargetHost:       dbHost,
+			BrowserNonceHash: startPayload.BrowserNonceHash,
+			Intent:           flow.Intent,
+			ProviderID:       provider.GetProviderId(),
+			ProviderSlug:     providerSlug,
+			ProviderName:     provider.GetName(),
+			ErrorCode:        "OAUTH_USERINFO_FAILED",
+			ErrorMessage:     errKey,
+			ErrorParams:      errParams,
+			ErrorStatus:      http.StatusForbidden,
 		})
 		return
 	}
@@ -319,23 +380,25 @@ func AgentOAuthCallback(c *gin.Context) {
 
 	switch flow.Intent {
 	case model.AuthFlowIntentLogin:
-		ticket := handleAgentOAuthCallbackLogin(c, targetAgent, targetDomainCtx, provider, oauthUser, token)
+		ticket := handleAgentOAuthCallbackLogin(c, targetAgent, targetDomainCtx, provider, oauthUser, token, startPayload.BrowserNonceHash)
 		redirectAgentOAuthTicket(c, dbHost, ticket)
 	case model.AuthFlowIntentBind:
-		ticket := handleAgentOAuthCallbackBind(c, targetAgent, targetDomainCtx, provider, oauthUser, flow, &startPayload)
+		ticket := handleAgentOAuthCallbackBind(targetAgent, targetDomainCtx, provider, oauthUser, flow, &startPayload)
 		redirectAgentOAuthTicket(c, dbHost, ticket)
 	case model.AuthFlowIntentVerify:
 		ticket := handleAgentOAuthCallbackVerify(targetAgent, targetDomainCtx, provider, oauthUser, flow, &startPayload)
 		redirectAgentOAuthTicket(c, dbHost, ticket)
 	default:
 		redirectAgentOAuthTicket(c, dbHost, service.AgentOAuthTicketPayload{
-			TargetAgentID: targetAgent.ID,
-			TargetHost:    dbHost,
-			Intent:        flow.Intent,
-			ProviderSlug:  providerSlug,
-			ErrorCode:     "OAUTH_INVALID_INTENT",
-			ErrorMessage:  "Invalid parameters",
-			ErrorStatus:   http.StatusBadRequest,
+			TargetAgentID:    targetAgent.ID,
+			TargetHost:       dbHost,
+			BrowserNonceHash: startPayload.BrowserNonceHash,
+			Intent:           flow.Intent,
+			ProviderID:       provider.GetProviderId(),
+			ProviderSlug:     providerSlug,
+			ErrorCode:        "OAUTH_INVALID_INTENT",
+			ErrorMessage:     "Invalid parameters",
+			ErrorStatus:      http.StatusBadRequest,
 		})
 	}
 }
@@ -347,13 +410,16 @@ func handleAgentOAuthCallbackLogin(
 	provider *oauth.GenericOAuthProvider,
 	oauthUser *oauth.OAuthUser,
 	token *oauth.OAuthToken,
+	browserNonceHash string,
 ) service.AgentOAuthTicketPayload {
 	baseTicket := service.AgentOAuthTicketPayload{
-		TargetAgentID: targetAgent.ID,
-		TargetHost:    targetDomainCtx.Host,
-		Intent:        model.AuthFlowIntentLogin,
-		ProviderSlug:  provider.GetConfig().Slug,
-		ProviderName:  provider.GetName(),
+		TargetAgentID:    targetAgent.ID,
+		TargetHost:       targetDomainCtx.Host,
+		BrowserNonceHash: browserNonceHash,
+		Intent:           model.AuthFlowIntentLogin,
+		ProviderID:       provider.GetProviderId(),
+		ProviderSlug:     provider.GetConfig().Slug,
+		ProviderName:     provider.GetName(),
 	}
 
 	// Case A: Existing global 1:1 OAuth binding.
@@ -407,9 +473,17 @@ func handleAgentOAuthCallbackLogin(
 	normalizedEmail := model.NormalizeEmail(oauthUser.Email)
 	if normalizedEmail != "" {
 		if err := service.VerifyAgentOAuthEmailVerified(c.Request.Context(), provider, token); err != nil {
-			baseTicket.ErrorCode = "OAUTH_EMAIL_UNVERIFIED"
-			baseTicket.ErrorMessage = service.ErrAgentOAuthEmailUnverified.Error()
-			baseTicket.ErrorStatus = http.StatusForbidden
+			if errors.Is(err, service.ErrAgentOAuthEmailUnverified) {
+				baseTicket.ErrorCode = "OAUTH_EMAIL_UNVERIFIED"
+				baseTicket.ErrorMessage = service.ErrAgentOAuthEmailUnverified.Error()
+				baseTicket.ErrorStatus = http.StatusForbidden
+				return baseTicket
+			}
+			errKey, errParams := extractAgentOAuthErrorMessage(err, "Failed to get user information", nil)
+			baseTicket.ErrorCode = "OAUTH_USERINFO_FAILED"
+			baseTicket.ErrorMessage = errKey
+			baseTicket.ErrorParams = errParams
+			baseTicket.ErrorStatus = http.StatusBadGateway
 			return baseTicket
 		}
 	}
@@ -435,6 +509,10 @@ func handleAgentOAuthCallbackLogin(
 			baseTicket.ErrorCode = "EMAIL_ALREADY_TAKEN"
 			baseTicket.ErrorMessage = "Email address is already in use"
 			baseTicket.ErrorStatus = http.StatusConflict
+		case errors.Is(err, model.ErrAgentSelfRegisterDisabled):
+			baseTicket.ErrorCode = "REGISTRATION_DISABLED"
+			baseTicket.ErrorMessage = "New user registration has been disabled by administrator"
+			baseTicket.ErrorStatus = http.StatusForbidden
 		case errors.Is(err, model.ErrAgentSubUserLimitExceeded):
 			baseTicket.ErrorCode = "AGENT_SUB_USER_LIMIT_EXCEEDED"
 			baseTicket.ErrorMessage = "Agent sub-user limit reached"
@@ -460,8 +538,10 @@ func handleAgentOAuthCallbackLogin(
 	return baseTicket
 }
 
+// handleAgentOAuthCallbackBind is strictly read-only: it validates the initiator
+// authorization and provider identity, then defers writing user_oauth_bindings
+// until AgentOAuthExchange verifies the live browser session and nonce cookie.
 func handleAgentOAuthCallbackBind(
-	c *gin.Context,
 	targetAgent *model.Agent,
 	targetDomainCtx *service.AgentDomainContext,
 	provider *oauth.GenericOAuthProvider,
@@ -471,11 +551,13 @@ func handleAgentOAuthCallbackBind(
 ) service.AgentOAuthTicketPayload {
 	providerSlug := provider.GetConfig().Slug
 	ticket := service.AgentOAuthTicketPayload{
-		TargetAgentID: targetAgent.ID,
-		TargetHost:    targetDomainCtx.Host,
-		Intent:        model.AuthFlowIntentBind,
-		ProviderSlug:  providerSlug,
-		ProviderName:  provider.GetName(),
+		TargetAgentID:    targetAgent.ID,
+		TargetHost:       targetDomainCtx.Host,
+		BrowserNonceHash: startPayload.BrowserNonceHash,
+		Intent:           model.AuthFlowIntentBind,
+		ProviderID:       provider.GetProviderId(),
+		ProviderSlug:     providerSlug,
+		ProviderName:     provider.GetName(),
 	}
 	if startPayload.SessionIdentity == nil || startPayload.Authorization == nil || flow.UserId != startPayload.SessionIdentity.UserID {
 		ticket.ErrorCode = "AUTH_FLOW_INVALID"
@@ -487,21 +569,6 @@ func handleAgentOAuthCallbackBind(
 	ticket.UserID = identity.UserID
 	ticket.SessionID = identity.SessionID
 	ticket.AuthVersion = identity.UserAuthVersion
-
-	bindSucceeded, notificationFailed := false, false
-	actorRole := common.RoleCommonUser
-	defer func() {
-		if c.GetInt("role") == 0 {
-			c.Set("role", actorRole)
-		}
-		recordUserSecurityAudit(c, identity.UserID, "user.binding_bind", map[string]any{
-			"provider":            providerSlug,
-			"agent_site":          true,
-			"target_agent_id":     targetAgent.ID,
-			"success":             bindSucceeded,
-			"notification_failed": notificationFailed,
-		})
-	}()
 
 	ctxBytes, err := common.Marshal(service.AccountBindingContext{Provider: providerSlug})
 	if err != nil {
@@ -527,7 +594,6 @@ func handleAgentOAuthCallbackBind(
 		ticket.ErrorStatus = http.StatusUnauthorized
 		return ticket
 	}
-	actorRole = user.Role
 	if err := service.ValidateAgentDomainForContext(targetDomainCtx, user.Id, user.Role); err != nil {
 		ticket.ErrorCode = "AGENT_OAUTH_DOMAIN_MISMATCH"
 		ticket.ErrorMessage = "Access denied on this agent site"
@@ -535,32 +601,8 @@ func handleAgentOAuthCallbackBind(
 		return ticket
 	}
 
-	if err := service.BindAgentOAuthAccountTx(identity, provider.GetProviderId(), oauthUser.ProviderUserID); err != nil {
-		switch {
-		case errors.Is(err, model.ErrExternalIdentityAlreadyClaimed):
-			ticket.ErrorCode = "ACCOUNT_ALREADY_BOUND"
-			ticket.ErrorMessage = "This external account is already bound."
-			ticket.ErrorStatus = http.StatusConflict
-		case errors.Is(err, service.ErrAgentOAuthAlreadyBoundSelf):
-			ticket.ErrorCode = "ACCOUNT_ALREADY_BOUND"
-			ticket.ErrorMessage = service.ErrAgentOAuthAlreadyBoundSelf.Error()
-			ticket.ErrorStatus = http.StatusConflict
-		default:
-			ticket.ErrorCode = "ACCOUNT_SECURITY_STATE_CHANGED"
-			ticket.ErrorMessage = "Account bindings have changed. Start this operation again."
-			ticket.ErrorStatus = http.StatusConflict
-		}
-		return ticket
-	}
-
-	bindSucceeded = true
-	notificationFailed = service.NotifyAccountSecurityChange(
-		service.AccountMailLanguage(c, user.Id),
-		user.Email,
-		i18n.MsgSecurityEventLoginLinked,
-		map[string]any{"Provider": provider.GetName()},
-	) != nil
-	ticket.NotificationWarning = notificationFailed
+	ticket.Authorization = startPayload.Authorization
+	ticket.VerifiedProviderUserID = oauthUser.ProviderUserID
 	return ticket
 }
 
@@ -574,11 +616,13 @@ func handleAgentOAuthCallbackVerify(
 ) service.AgentOAuthTicketPayload {
 	providerSlug := provider.GetConfig().Slug
 	ticket := service.AgentOAuthTicketPayload{
-		TargetAgentID: targetAgent.ID,
-		TargetHost:    targetDomainCtx.Host,
-		Intent:        model.AuthFlowIntentVerify,
-		ProviderSlug:  providerSlug,
-		ProviderName:  provider.GetName(),
+		TargetAgentID:    targetAgent.ID,
+		TargetHost:       targetDomainCtx.Host,
+		BrowserNonceHash: startPayload.BrowserNonceHash,
+		Intent:           model.AuthFlowIntentVerify,
+		ProviderID:       provider.GetProviderId(),
+		ProviderSlug:     providerSlug,
+		ProviderName:     provider.GetName(),
 	}
 	if startPayload.SessionIdentity == nil || startPayload.Verification == nil || flow.UserId != startPayload.SessionIdentity.UserID {
 		ticket.ErrorCode = "AUTH_FLOW_INVALID"
@@ -625,9 +669,15 @@ func handleAgentOAuthCallbackVerify(
 }
 
 // AgentOAuthExchange consumes a 60s single-use broker ticket on the exact target
-// agent subdomain (POST /api/agent/oauth/exchange, guarded by SessionCookieOriginGuard).
+// agent subdomain (POST /api/agent/oauth/exchange, guarded by SessionCookieOriginGuard
+// and the host-only HttpOnly browser-binding nonce cookie).
 func AgentOAuthExchange(c *gin.Context) {
 	setAuthNoStore(c)
+	// Read the browser-binding nonce cookie and immediately queue its deletion
+	// before any response headers are flushed.
+	browserNonce, cookieErr := c.Cookie(service.AgentOAuthBrowserNonceCookie)
+	clearAgentOAuthBrowserNonceCookie(c)
+
 	if !agent_setting.IsEnabled() || !agent_setting.OAuthEnabled() {
 		writeAccountStatusError(c, http.StatusForbidden, "Third-party login is disabled on this site")
 		return
@@ -671,6 +721,17 @@ func AgentOAuthExchange(c *gin.Context) {
 		return
 	}
 
+	// Strictly bind ticket to the browser that initiated /start (prevents OAuth Login/Bind CSRF).
+	if cookieErr != nil || browserNonce == "" || ticket.BrowserNonceHash == "" {
+		writeAccountStatusError(c, http.StatusForbidden, "Invalid or expired authorization ticket")
+		return
+	}
+	gotHash := service.HashAgentOAuthBrowserNonce(browserNonce)
+	if subtle.ConstantTimeCompare([]byte(gotHash), []byte(ticket.BrowserNonceHash)) != 1 {
+		writeAccountStatusError(c, http.StatusForbidden, "Invalid or expired authorization ticket")
+		return
+	}
+
 	// Fail-Close if the target agent was disabled or turned off OAuth mid-flight.
 	if _, _, dbHost, err := service.ResolveActiveAgentForOAuth(domainCtx.AgentID); err != nil || !strings.EqualFold(dbHost, domainCtx.Host) {
 		writeAccountStatusError(c, http.StatusForbidden, "Third-party login is disabled on this site")
@@ -703,7 +764,7 @@ func AgentOAuthExchange(c *gin.Context) {
 			writeAccountStatusError(c, http.StatusForbidden, "User has been banned")
 			return
 		}
-		if ticket.AuthVersion > 0 && user.AuthVersion != ticket.AuthVersion {
+		if ticket.AuthVersion <= 0 || user.AuthVersion != ticket.AuthVersion {
 			writeAccountStatusError(c, http.StatusForbidden, "Invalid or expired authorization ticket")
 			return
 		}
@@ -716,20 +777,69 @@ func AgentOAuthExchange(c *gin.Context) {
 
 	case model.AuthFlowIntentBind:
 		identity, ok := middleware.GetSessionAuthIdentity(c)
-		if !ok || identity.UserID != ticket.UserID || identity.SessionID != ticket.SessionID || identity.UserAuthVersion != ticket.AuthVersion {
+		if !ok || identity.UserID != ticket.UserID || identity.SessionID != ticket.SessionID || ticket.AuthVersion <= 0 || identity.UserAuthVersion != ticket.AuthVersion {
 			writeAccountStatusError(c, http.StatusForbidden, "Invalid or expired authorization ticket")
 			return
+		}
+		bindSucceeded, notificationFailed := false, false
+		defer func() {
+			recordUserSecurityAudit(c, identity.UserID, "user.binding_bind", map[string]any{
+				"provider":            ticket.ProviderSlug,
+				"agent_site":          true,
+				"target_agent_id":     domainCtx.AgentID,
+				"success":             bindSucceeded,
+				"notification_failed": notificationFailed,
+			})
+		}()
+		ctxBytes, err := common.Marshal(service.AccountBindingContext{Provider: ticket.ProviderSlug})
+		if err != nil {
+			writeSecurityOperationError(c, err)
+			return
+		}
+		if err := service.ValidateFlowAuthorization(identity, service.VerificationOperation{
+			Scope:   service.VerificationScopeAccountBind,
+			Context: ctxBytes,
+		}, ticket.Authorization); err != nil {
+			writeSecurityOperationError(c, err)
+			return
+		}
+		if err := service.BindAgentOAuthAccountTx(identity, ticket.ProviderID, ticket.VerifiedProviderUserID); err != nil {
+			switch {
+			case errors.Is(err, model.ErrExternalIdentityAlreadyClaimed):
+				common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("This external account is already bound."), gin.H{"code": "ACCOUNT_ALREADY_BOUND"})
+			case errors.Is(err, service.ErrAgentOAuthAlreadyBoundSelf):
+				common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage(service.ErrAgentOAuthAlreadyBoundSelf.Error()), gin.H{"code": "ACCOUNT_ALREADY_BOUND"})
+			default:
+				writeSecurityOperationError(c, err)
+			}
+			return
+		}
+		bindSucceeded = true
+		user, err := model.GetUserById(identity.UserID, false)
+		if err != nil {
+			notificationFailed = true
+		} else {
+			providerName := ticket.ProviderName
+			if providerName == "" {
+				providerName = ticket.ProviderSlug
+			}
+			notificationFailed = service.NotifyAccountSecurityChange(
+				service.AccountMailLanguage(c, user.Id),
+				user.Email,
+				i18n.MsgSecurityEventLoginLinked,
+				map[string]any{"Provider": providerName},
+			) != nil
 		}
 		common.ApiSuccessT(c, "Binding successful", gin.H{
 			"intent":               model.AuthFlowIntentBind,
 			"provider":             ticket.ProviderSlug,
 			"bound":                true,
-			"notification_warning": ticket.NotificationWarning,
+			"notification_warning": notificationFailed,
 		})
 
 	case model.AuthFlowIntentVerify:
 		identity, ok := middleware.GetSessionAuthIdentity(c)
-		if !ok || identity.UserID != ticket.UserID || identity.SessionID != ticket.SessionID || identity.UserAuthVersion != ticket.AuthVersion {
+		if !ok || identity.UserID != ticket.UserID || identity.SessionID != ticket.SessionID || ticket.AuthVersion <= 0 || identity.UserAuthVersion != ticket.AuthVersion {
 			writeAccountStatusError(c, http.StatusForbidden, "Invalid or expired authorization ticket")
 			return
 		}
@@ -774,7 +884,7 @@ func redirectAgentOAuthTicket(c *gin.Context, dbHost string, ticket service.Agen
 		renderAgentOAuthErrorHTML(c, http.StatusInternalServerError, "授权处理失败", "Authorization failed", "无法签发登录票据，请稍后重试。", "Unable to issue login ticket. Please try again later.")
 		return
 	}
-	target := "https://" + dbHost + "/oauth/agent-callback?ticket=" + url.QueryEscape(opaqueTicket)
+	target := service.BuildAgentOAuthCallbackRedirectURL(dbHost, opaqueTicket)
 	c.Header("Cache-Control", "no-store")
 	c.Header("Pragma", "no-cache")
 	c.Header("Referrer-Policy", "no-referrer")

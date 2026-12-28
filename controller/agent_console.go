@@ -533,6 +533,7 @@ func AgentUpdateSiteConfig(c *gin.Context) {
 		"default_template_id":        after.DefaultTemplateID,
 		"register_welcome_quota":     after.RegisterWelcomeQuota,
 		"enforce_api_host_isolation": after.EnforceAPIHostIsolation,
+		"agent_oauth_enabled":        agent_setting.OAuthEnabled(),
 		"portal_config":              model.AgentPortalConfig(after.PortalConfig).WithDefaults(),
 	})
 }

@@ -133,12 +133,16 @@ export function markAgentOAuthPopup(
 }
 
 export function readAgentOAuthPopupMarker(
-  storage: OAuthModeStorage | null | undefined
+  storage:
+    | (OAuthModeStorage & { removeItem?: (key: string) => void })
+    | null
+    | undefined
 ): AgentOAuthPopupMarker | null {
   if (!storage) return null
   try {
     const raw = storage.getItem(AGENT_OAUTH_POPUP_STORAGE_KEY)
     if (!raw) return null
+    storage.removeItem?.(AGENT_OAUTH_POPUP_STORAGE_KEY)
     const parsed: unknown = JSON.parse(raw)
     if (
       !parsed ||
@@ -181,11 +185,12 @@ export async function startAgentOAuth(
       ...(payload.context ? { context: payload.context } : {}),
     },
     {
+      withCredentials: true,
       skipAuthRefresh: payload.intent === 'login',
       ...(options?.proofToken
         ? { headers: { 'X-Security-Proof': options.proofToken } }
         : {}),
-      singleUseAuthorization: payload.intent === 'bind',
+      ...(payload.intent === 'bind' ? { singleUseAuthorization: true } : {}),
       signal: options?.signal,
       skipBusinessError: true,
       skipErrorHandler: true,
@@ -214,17 +219,21 @@ export async function exchangeAgentOAuthTicket<T = LoginResult>(
   ticket: string,
   options?: {
     signal?: AbortSignal
+    authenticated?: boolean
     skipAuthRefresh?: boolean
   }
 ): Promise<ApiResponse<T>> {
+  const authenticated = options?.authenticated === true
   const res = await api.post<ApiResponse<T>>(
     '/api/agent/oauth/exchange',
     { ticket },
     {
       ...authRequestOptions,
-      singleUseAuthorization: true,
+      withCredentials: true,
       disableDuplicate: true,
-      skipAuthRefresh: options?.skipAuthRefresh,
+      ...(authenticated
+        ? { singleUseAuthorization: true }
+        : { skipAuthRefresh: options?.skipAuthRefresh ?? true }),
       signal: options?.signal,
     }
   )
@@ -383,6 +392,7 @@ export async function completeAgentOAuthBindPopup(
         { ticket: exchange.ticket },
         {
           ...authRequestOptions,
+          withCredentials: true,
           singleUseAuthorization: true,
           disableDuplicate: true,
           signal: exchange.signal,
@@ -430,6 +440,7 @@ export async function verifyAgentOAuth(
         { ticket: exchange.ticket },
         {
           ...authRequestOptions,
+          withCredentials: true,
           singleUseAuthorization: true,
           disableDuplicate: true,
           signal: exchange.signal,

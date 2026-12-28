@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -24,47 +26,56 @@ import (
 )
 
 const (
-	AgentOAuthFlowPurposeStart  = "agent_oauth_start"
-	AgentOAuthFlowPurposeTicket = "agent_oauth_ticket"
-	AgentOAuthStartTTL          = 10 * time.Minute
-	AgentOAuthTicketTTL         = 60 * time.Second
+	AgentOAuthFlowPurposeStart   = "agent_oauth_start"
+	AgentOAuthFlowPurposeTicket  = "agent_oauth_ticket"
+	AgentOAuthBrowserNonceCookie = "new_api_agent_oauth_nonce"
+	AgentOAuthStartTTL           = 10 * time.Minute
+	AgentOAuthTicketTTL          = 60 * time.Second
+	agentOAuthTokenFailedKey     = "Failed to get token from {{provider}}, please check settings"
+	agentOAuthConnectFailedKey   = "Unable to connect to {{provider}} server, please try again later"
+	agentOAuthUserInfoFailedKey  = "Failed to get user information"
+	agentOAuthInvalidAuthCodeKey = "Invalid authorization code"
 )
 
 var (
 	ErrAgentOAuthDisabled          = errors.New("Third-party login is disabled on this site")
 	ErrAgentOAuthProviderInvalid   = errors.New("Unknown OAuth provider")
 	ErrAgentOAuthEmailUnverified   = errors.New("Your OAuth account email is not verified")
+	ErrAgentOAuthNonceMismatch     = errors.New("OAuth authorization failed")
 	ErrAgentOAuthAlreadyBoundSelf  = errors.New("This provider is already bound to your account")
 	ErrAgentOAuthDomainMismatch    = errors.New("This third-party account is linked to another site and cannot sign in here")
 	ErrAgentOAuthTargetUnavailable = errors.New("Agent site is unavailable")
 )
 
 type AgentOAuthStartPayload struct {
-	TargetAgentID   int64                        `json:"target_agent_id"`
-	TargetHost      string                       `json:"target_host"`
-	CodeVerifier    string                       `json:"code_verifier"`
-	Nonce           string                       `json:"nonce"`
-	SessionIdentity *AuthIdentity                `json:"session_identity,omitempty"`
-	Authorization   *model.AuthFlowAuthorization `json:"authorization,omitempty"`
-	Verification    *OAuthVerificationFlow       `json:"verification,omitempty"`
+	TargetAgentID    int64                        `json:"target_agent_id"`
+	TargetHost       string                       `json:"target_host"`
+	CodeVerifier     string                       `json:"code_verifier"`
+	Nonce            string                       `json:"nonce"`
+	BrowserNonceHash string                       `json:"browser_nonce_hash"`
+	SessionIdentity  *AuthIdentity                `json:"session_identity,omitempty"`
+	Authorization    *model.AuthFlowAuthorization `json:"authorization,omitempty"`
+	Verification     *OAuthVerificationFlow       `json:"verification,omitempty"`
 }
 
 type AgentOAuthTicketPayload struct {
-	TargetAgentID          int64                  `json:"target_agent_id"`
-	TargetHost             string                 `json:"target_host"`
-	Intent                 string                 `json:"intent"`
-	UserID                 int                    `json:"user_id,omitempty"`
-	SessionID              string                 `json:"session_id,omitempty"`
-	AuthVersion            int64                  `json:"auth_version,omitempty"`
-	ProviderSlug           string                 `json:"provider_slug"`
-	ProviderName           string                 `json:"provider_name,omitempty"`
-	Verification           *OAuthVerificationFlow `json:"verification,omitempty"`
-	VerifiedProviderUserID string                 `json:"verified_provider_user_id,omitempty"`
-	NotificationWarning    bool                   `json:"notification_warning,omitempty"`
-	ErrorCode              string                 `json:"error_code,omitempty"`
-	ErrorMessage           string                 `json:"error_message,omitempty"`
-	ErrorParams            map[string]any         `json:"error_params,omitempty"`
-	ErrorStatus            int                    `json:"error_status,omitempty"`
+	TargetAgentID          int64                        `json:"target_agent_id"`
+	TargetHost             string                       `json:"target_host"`
+	BrowserNonceHash       string                       `json:"browser_nonce_hash"`
+	Intent                 string                       `json:"intent"`
+	UserID                 int                          `json:"user_id,omitempty"`
+	SessionID              string                       `json:"session_id,omitempty"`
+	AuthVersion            int64                        `json:"auth_version,omitempty"`
+	ProviderID             int                          `json:"provider_id,omitempty"`
+	ProviderSlug           string                       `json:"provider_slug"`
+	ProviderName           string                       `json:"provider_name,omitempty"`
+	Authorization          *model.AuthFlowAuthorization `json:"authorization,omitempty"`
+	Verification           *OAuthVerificationFlow       `json:"verification,omitempty"`
+	VerifiedProviderUserID string                       `json:"verified_provider_user_id,omitempty"`
+	ErrorCode              string                       `json:"error_code,omitempty"`
+	ErrorMessage           string                       `json:"error_message,omitempty"`
+	ErrorParams            map[string]any               `json:"error_params,omitempty"`
+	ErrorStatus            int                          `json:"error_status,omitempty"`
 }
 
 // LookupEnabledAgentOAuthProvider returns the enabled custom generic OAuth provider
@@ -124,6 +135,45 @@ func BuildAgentOAuthCallbackURL(slug string) string {
 	return fmt.Sprintf("%s/api/agent/oauth/callback/%s", base, url.PathEscape(slug))
 }
 
+// BuildAgentOAuthCallbackRedirectURL builds the 302 redirect URL back to the
+// authoritative agent subdomain, deriving scheme and non-default port from
+// system_setting.ServerAddress while strictly using the DB-authoritative dbHost.
+func BuildAgentOAuthCallbackRedirectURL(dbHost, opaqueTicket string) string {
+	scheme := "https"
+	portSuffix := ""
+	if raw := strings.TrimSpace(system_setting.ServerAddress); raw != "" {
+		if u, err := url.Parse(raw); err == nil {
+			if strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https") {
+				scheme = strings.ToLower(u.Scheme)
+			}
+			if port := u.Port(); port != "" {
+				isDefault := (scheme == "https" && port == "443") || (scheme == "http" && port == "80")
+				if !isDefault {
+					portSuffix = ":" + port
+				}
+			}
+		}
+	}
+	return fmt.Sprintf("%s://%s%s/oauth/agent-callback?ticket=%s", scheme, dbHost, portSuffix, url.QueryEscape(opaqueTicket))
+}
+
+// GenerateAgentOAuthBrowserNonce generates a 32-byte crypto-random browser-binding
+// nonce and its SHA-256 hex digest to prevent OAuth Login/Bind CSRF across browsers.
+func GenerateAgentOAuthBrowserNonce() (nonce string, nonceHash string, err error) {
+	raw := make([]byte, 32)
+	if _, err = rand.Read(raw); err != nil {
+		return "", "", fmt.Errorf("generate oauth browser nonce: %w", err)
+	}
+	nonce = base64.RawURLEncoding.EncodeToString(raw)
+	return nonce, HashAgentOAuthBrowserNonce(nonce), nil
+}
+
+// HashAgentOAuthBrowserNonce returns the hex SHA-256 digest of a browser nonce.
+func HashAgentOAuthBrowserNonce(nonce string) string {
+	sum := sha256.Sum256([]byte(nonce))
+	return hex.EncodeToString(sum[:])
+}
+
 // GenerateAgentOAuthPKCE generates an RFC 7636 S256 code verifier, challenge, and OIDC nonce.
 func GenerateAgentOAuthPKCE() (verifier string, challenge string, nonce string, err error) {
 	verifierBytes := make([]byte, 32)
@@ -173,7 +223,7 @@ func BuildAgentOAuthAuthorizationURL(provider *oauth.GenericOAuthProvider, state
 // token endpoint with PKCE code_verifier and the exact primary broker redirect_uri.
 func ExchangeAgentOAuthToken(ctx context.Context, provider *oauth.GenericOAuthProvider, code, codeVerifier, redirectURI string) (*oauth.OAuthToken, error) {
 	if strings.TrimSpace(code) == "" {
-		return nil, oauth.NewOAuthError(common.NewMessage("Invalid authorization code"))
+		return nil, oauth.NewOAuthError(common.NewMessage(agentOAuthInvalidAuthCodeKey))
 	}
 	cfg := provider.GetConfig()
 	if cfg == nil || strings.TrimSpace(cfg.TokenEndpoint) == "" {
@@ -212,7 +262,7 @@ func ExchangeAgentOAuthToken(ctx context.Context, provider *oauth.GenericOAuthPr
 	res, err := client.Do(req)
 	if err != nil {
 		logger.LogError(ctx, common.LogText("[AgentOAuth-%s] token exchange failed: %s", cfg.Slug, err.Error()))
-		return nil, oauth.NewOAuthError(common.NewMessage("Unable to connect to {{provider}} server, please try again later", map[string]any{"provider": cfg.Name}))
+		return nil, oauth.NewOAuthError(common.NewMessage(agentOAuthConnectFailedKey, map[string]any{"provider": cfg.Name}))
 	}
 	defer res.Body.Close()
 
@@ -234,7 +284,7 @@ func ExchangeAgentOAuthToken(ctx context.Context, provider *oauth.GenericOAuthPr
 	if err := common.Unmarshal(body, &tokenResponse); err != nil {
 		parsedValues, parseErr := url.ParseQuery(string(body))
 		if parseErr != nil {
-			return nil, oauth.NewOAuthError(common.NewMessage("Failed to obtain token from {{provider}}", map[string]any{"provider": cfg.Name}))
+			return nil, oauth.NewOAuthError(common.NewMessage(agentOAuthTokenFailedKey, map[string]any{"provider": cfg.Name}))
 		}
 		tokenResponse.AccessToken = parsedValues.Get("access_token")
 		tokenResponse.TokenType = parsedValues.Get("token_type")
@@ -245,7 +295,7 @@ func ExchangeAgentOAuthToken(ctx context.Context, provider *oauth.GenericOAuthPr
 
 	if tokenResponse.Error != "" || tokenResponse.AccessToken == "" {
 		logger.LogWarn(ctx, common.LogText("[AgentOAuth-%s] token endpoint rejected exchange: status=%d error=%s", cfg.Slug, res.StatusCode, tokenResponse.Error))
-		return nil, oauth.NewOAuthError(common.NewMessage("Failed to obtain token from {{provider}}", map[string]any{"provider": cfg.Name}))
+		return nil, oauth.NewOAuthError(common.NewMessage(agentOAuthTokenFailedKey, map[string]any{"provider": cfg.Name}))
 	}
 
 	return &oauth.OAuthToken{
@@ -258,15 +308,45 @@ func ExchangeAgentOAuthToken(ctx context.Context, provider *oauth.GenericOAuthPr
 	}, nil
 }
 
+// VerifyAgentOAuthIDTokenNonce validates that if an OIDC id_token is returned
+// and carries a nonce claim, it matches expectedNonce in constant time.
+func VerifyAgentOAuthIDTokenNonce(idToken string, expectedNonce string) error {
+	idToken = strings.TrimSpace(idToken)
+	if idToken == "" || expectedNonce == "" {
+		return nil
+	}
+	payload, ok := decodeJWTPayload(idToken)
+	if !ok {
+		return ErrAgentOAuthNonceMismatch
+	}
+	nonceClaim := gjson.GetBytes(payload, "nonce")
+	if !nonceClaim.Exists() {
+		return nil
+	}
+	if subtle.ConstantTimeCompare([]byte(nonceClaim.String()), []byte(expectedNonce)) != 1 {
+		return ErrAgentOAuthNonceMismatch
+	}
+	return nil
+}
+
 // VerifyAgentOAuthEmailVerified ensures that when a provider supplies an email
-// address for new sub-user registration, email_verified is not explicitly false
-// in either the ID token payload or the userinfo response.
+// address for new sub-user registration, email_verified is not explicitly false.
+// When the OIDC id_token already carries an email_verified claim, it avoids an
+// extra round-trip to UserInfoEndpoint.
 func VerifyAgentOAuthEmailVerified(ctx context.Context, provider *oauth.GenericOAuthProvider, token *oauth.OAuthToken) error {
 	if token == nil {
 		return nil
 	}
-	if token.IDToken != "" && isIDTokenEmailExplicitlyUnverified(token.IDToken) {
-		return ErrAgentOAuthEmailUnverified
+	if token.IDToken != "" {
+		if payload, ok := decodeJWTPayload(token.IDToken); ok {
+			claim := gjson.GetBytes(payload, "email_verified")
+			if claim.Exists() {
+				if isEmailVerifiedResultFalse(claim) {
+					return ErrAgentOAuthEmailUnverified
+				}
+				return nil
+			}
+		}
 	}
 	cfg := provider.GetConfig()
 	if cfg == nil || strings.TrimSpace(cfg.UserInfoEndpoint) == "" {
@@ -290,35 +370,31 @@ func VerifyAgentOAuthEmailVerified(ctx context.Context, provider *oauth.GenericO
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return oauth.NewOAuthError(common.NewMessage("Failed to get user information"))
+		return oauth.NewOAuthError(common.NewMessage(agentOAuthUserInfoFailedKey))
 	}
 	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if err != nil {
 		return err
 	}
-	if isJSONEmailExplicitlyUnverified(body) {
+	if claim := gjson.GetBytes(body, "email_verified"); claim.Exists() && isEmailVerifiedResultFalse(claim) {
 		return ErrAgentOAuthEmailUnverified
 	}
 	return nil
 }
 
-func isIDTokenEmailExplicitlyUnverified(idToken string) bool {
-	parts := strings.Split(idToken, ".")
-	if len(parts) < 2 {
-		return false
+func decodeJWTPayload(jwtToken string) ([]byte, bool) {
+	parts := strings.Split(jwtToken, ".")
+	if len(parts) < 2 || parts[1] == "" {
+		return nil, false
 	}
 	decoded, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return false
+	if err != nil || len(decoded) == 0 {
+		return nil, false
 	}
-	return isJSONEmailExplicitlyUnverified(decoded)
+	return decoded, true
 }
 
-func isJSONEmailExplicitlyUnverified(raw []byte) bool {
-	res := gjson.GetBytes(raw, "email_verified")
-	if !res.Exists() {
-		return false
-	}
+func isEmailVerifiedResultFalse(res gjson.Result) bool {
 	if res.Type == gjson.False {
 		return true
 	}

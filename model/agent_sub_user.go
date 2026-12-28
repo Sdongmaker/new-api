@@ -194,9 +194,13 @@ type CreateAgentSubUserParams struct {
 	OperatorUserID       int
 	OperatorRole         string
 	OAuthBinding         *UserOAuthBinding
+	RequireSelfRegister  bool
 }
 
-var errAgentSubUserUsernameTaken = errors.New("username already exists or has been deleted")
+var (
+	errAgentSubUserUsernameTaken = errors.New("username already exists or has been deleted")
+	ErrAgentSelfRegisterDisabled = errors.New("agent self-registration is disabled")
+)
 
 // CreateAgentSubUserTx atomically creates a zero-platform-bonus user and binds
 // it to agent_sub_users, optionally binding a custom OAuth identity and
@@ -267,6 +271,9 @@ func CreateAgentSubUserTx(params CreateAgentSubUserParams) (*User, *AgentSubUser
 		}
 		if ResolveEffectiveAgentStatus(chain) != AgentStatusActive {
 			return ErrAgentInactive
+		}
+		if params.RequireSelfRegister && agent.AllowSelfRegister == 0 {
+			return ErrAgentSelfRegisterDisabled
 		}
 		agentUserID = agent.UserID
 
@@ -480,8 +487,8 @@ func CreateAgentOAuthSubUserTx(params CreateAgentOAuthSubUserParams) (*User, *Ag
 		}
 		displayName = name + " User"
 	}
-	if len(displayName) > 64 {
-		displayName = displayName[:64]
+	if runes := []rune(displayName); len(runes) > 20 {
+		displayName = string(runes[:20])
 	}
 
 	idemDigest := common.GenerateHMACWithKey([]byte("agent-oauth-reg"), fmt.Sprintf("%d:%s", params.ProviderID, params.ProviderUserID))
@@ -499,6 +506,7 @@ func CreateAgentOAuthSubUserTx(params CreateAgentOAuthSubUserParams) (*User, *Ag
 			DisplayName:          displayName,
 			Password:             "",
 			AllowEmptyPassword:   true,
+			RequireSelfRegister:  true,
 			Email:                params.Email,
 			Source:               AgentSubUserSourceSelfRegister,
 			PricingTemplateID:    params.PricingTemplateID,
