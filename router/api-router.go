@@ -459,4 +459,6 @@ func SetApiRouter(router *gin.Engine) {
 		// FORK-MOUNT: agent
 		registerAgentRoutes(apiRouter)
 	}
+	// FORK-MOUNT: agent-bot-internal
+	registerBotInternalRoutes(router)
 }

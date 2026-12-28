@@ -81,6 +81,10 @@ func AgentDomainResolver() gin.HandlerFunc {
 			return
 		}
 		path := c.Request.URL.Path
+		if path == "/api/internal/bot" || strings.HasPrefix(path, "/api/internal/bot/") {
+			c.Next()
+			return
+		}
 		if strings.HasPrefix(path, "/api/") {
 			c.Writer = &varyHostWriter{ResponseWriter: c.Writer}
 		}

@@ -201,3 +201,99 @@ func TestSessionCookieOriginGuardWithAgentSubdomain(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentDomainResolverBotInternalHostBypass(t *testing.T) {
+	setupAgentMiddlewareTestDB(t)
+	gin.SetMode(gin.TestMode)
+
+	_, _, err := model.CreateAgentTx(model.CreateAgentParams{
+		Username:              "alice_bot_host",
+		Password:              "StrongPass123!",
+		Name:                  "Alice Bot Host",
+		SubdomainPrefix:       "alice",
+		DefaultWholesaleRatio: decimal.RequireFromString("0.8"),
+	})
+	require.NoError(t, err)
+
+	suspendedAgent, _, err := model.CreateAgentTx(model.CreateAgentParams{
+		Username:              "suspended_bot_host",
+		Password:              "StrongPass123!",
+		Name:                  "Suspended Bot Host",
+		SubdomainPrefix:       "suspended",
+		DefaultWholesaleRatio: decimal.RequireFromString("0.8"),
+	})
+	require.NoError(t, err)
+	suspendedStatus := model.AgentStatusSuspended
+	_, _, err = model.UpdateAgentTx(suspendedAgent.ID, model.UpdateAgentParams{Status: &suspendedStatus})
+	require.NoError(t, err)
+	_ = service.InvalidateAgentDomainCache(t.Context())
+
+	engine := gin.New()
+	engine.Use(AgentDomainResolver())
+	botHandler := func(c *gin.Context) {
+		_, hasDomainCtx := c.Get("agent_domain_ctx")
+		c.JSON(http.StatusOK, gin.H{"ok": true, "has_domain_ctx": hasDomainCtx})
+	}
+	engine.GET("/api/internal/bot", botHandler)
+	engine.GET("/api/internal/bot/users/lookup", botHandler)
+	engine.POST("/api/internal/bot/wallet/adjust", botHandler)
+	engine.POST("/api/internal/bot/grant-quota", botHandler)
+	engine.GET("/api/internal/bot-evil/ping", botHandler)
+	engine.GET("/api/ping", botHandler)
+
+	hosts := []struct {
+		host            string
+		expectOtherCode int
+	}{
+		{"127.0.0.1:3000", http.StatusOK},
+		{"localhost:3000", http.StatusOK},
+		{"new-api:3000", http.StatusNotFound},
+		{"new.28.al", http.StatusOK},
+		{"alice.28.al", http.StatusOK},
+		{"suspended.28.al", http.StatusNotFound},
+		{"unregistered.28.al", http.StatusNotFound},
+	}
+
+	botRequests := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/internal/bot"},
+		{http.MethodGet, "/api/internal/bot/users/lookup?keyword=alice"},
+		{http.MethodPost, "/api/internal/bot/wallet/adjust"},
+		{http.MethodPost, "/api/internal/bot/grant-quota"},
+	}
+
+	for _, h := range hosts {
+		for _, br := range botRequests {
+			t.Run("bypass_"+h.host+"_"+br.path, func(t *testing.T) {
+				req := httptest.NewRequest(br.method, br.path, nil)
+				req.Host = h.host
+				rec := httptest.NewRecorder()
+				engine.ServeHTTP(rec, req)
+				assert.Equal(t, http.StatusOK, rec.Code)
+				assert.Empty(t, rec.Header().Get("Vary"), "bot internal route should not add Vary: Host")
+				assert.Contains(t, rec.Body.String(), `"has_domain_ctx":false`)
+			})
+		}
+
+		t.Run("non_bot_"+h.host, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/ping", nil)
+			req.Host = h.host
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, req)
+			assert.Equal(t, h.expectOtherCode, rec.Code)
+			if h.expectOtherCode == http.StatusNotFound {
+				assert.Contains(t, rec.Body.String(), `"AGENT_SITE_UNAVAILABLE"`)
+			}
+		})
+	}
+
+	// Ensure prefix matching requires exact /api/internal/bot or /api/internal/bot/ boundary.
+	req := httptest.NewRequest(http.MethodGet, "/api/internal/bot-evil/ping", nil)
+	req.Host = "unregistered.28.al"
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+	assert.Contains(t, rec.Body.String(), `"AGENT_SITE_UNAVAILABLE"`)
+}
