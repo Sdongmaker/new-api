@@ -16,12 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import {
-  keepPreviousData,
-  useMutation,
-  useQuery,
-  useQueryClient,
-} from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -938,7 +933,8 @@ export function SubUserLogsDrawer(props: SubUserLogsDrawerProps) {
     queryKey: AGENT_QUERY_KEYS.subUserLogs(userId, params),
     queryFn: () => listAgentSubUserLogs(userId, params),
     enabled: props.open && userId > 0,
-    placeholderData: keepPreviousData,
+    placeholderData: (prevData, prevQuery) =>
+      prevQuery?.queryKey[3] === userId ? prevData : undefined,
     retry: shouldRetryAgentReadQuery,
   })
 

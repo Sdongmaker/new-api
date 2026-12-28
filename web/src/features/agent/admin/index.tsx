@@ -181,10 +181,21 @@ export function AdminAgentsPage() {
     enabled: needsFallbackPendingBadge,
     retry: shouldRetryAgentReadQuery,
   })
-  const pendingApplicationsCount =
-    activeTab === 'agents' && piggybackedPendingCount !== undefined
-      ? piggybackedPendingCount
-      : (pendingBadgeQuery.data?.pending_count ?? piggybackedPendingCount ?? 0)
+
+  const fallbackPendingCount = pendingBadgeQuery.data?.pending_count
+  let pendingApplicationsCount = 0
+  if (
+    piggybackedPendingCount !== undefined &&
+    fallbackPendingCount !== undefined
+  ) {
+    pendingApplicationsCount =
+      pendingBadgeQuery.dataUpdatedAt > listQuery.dataUpdatedAt
+        ? fallbackPendingCount
+        : piggybackedPendingCount
+  } else {
+    pendingApplicationsCount =
+      piggybackedPendingCount ?? fallbackPendingCount ?? 0
+  }
 
   const statusFilterItems = useMemo<Record<string, string>>(
     () => ({

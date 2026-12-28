@@ -40,9 +40,9 @@ export const AGENT_READ_QUERY_MAX_RETRIES = 1
 
 /**
  * Bounded fail-fast retry policy for Agent read queries (at most 1 retry).
- * Preserves non-retry rules for auth errors (401/403), unavailable agent
- * portals, and Vitest test runs while preventing weak networks from spinning
- * across 4+ retries.
+ * Skips retries for deterministic 4xx client errors (except 408/429),
+ * unavailable agent portals, and Vitest test runs while preventing weak
+ * networks from spinning across 4+ retries.
  */
 export function shouldRetryAgentReadQuery(
   failureCount: number,
@@ -54,7 +54,10 @@ export function shouldRetryAgentReadQuery(
     return false
   }
   const status = getServerErrorStatus(error) ?? 0
-  return status !== 401 && status !== 403
+  if (status >= 400 && status < 500 && status !== 408 && status !== 429) {
+    return false
+  }
+  return true
 }
 
 export function generateIdempotencyKey(prefix = 'ag'): string {

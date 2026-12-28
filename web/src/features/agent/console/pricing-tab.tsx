@@ -1192,7 +1192,13 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
         {!subUsersForBindQuery.isLoading &&
           !subUsersForBindQuery.isError &&
           (subUsersForBindQuery.data?.items ?? []).length > 0 && (
-            <>
+            <div
+              className={
+                subUsersForBindQuery.isPlaceholderData
+                  ? 'space-y-3 opacity-60 transition-opacity'
+                  : 'space-y-3'
+              }
+            >
               <div className='space-y-2'>
                 {(subUsersForBindQuery.data?.items ?? []).map((sub) => {
                   const checked = selectedSubUserIds.includes(sub.user_id)
@@ -1239,7 +1245,7 @@ export function AgentPricingTab(props: AgentPricingTabProps) {
                 onPageChange={setBindPage}
                 onPageSizeChange={setBindPageSize}
               />
-            </>
+            </div>
           )}
       </Dialog>
 

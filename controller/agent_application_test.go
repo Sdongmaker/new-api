@@ -1604,4 +1604,19 @@ func TestAdminListAgentsPendingCountAndApplicationListOptimization(t *testing.T)
 	respFinal := fetchAdminAgents("/api/admin/agents?p=1&page_size=20")
 	assert.Equal(t, int64(2), respFinal.Data.Total)
 	assert.Equal(t, int64(0), respFinal.Data.PendingApplicationsCount)
+
+	// 6. P2-1 graceful degradation: if CountPendingAgentApplications fails, GET /api/admin/agents
+	// still returns HTTP 200 with agents items and omits pending_applications_count so frontend fallback triggers.
+	require.NoError(t, f.db.Migrator().DropTable(&model.AgentApplication{}))
+	degradedRec := performAppJSON(newAgentApplicationTestEngine(f.adminUser), http.MethodGet, "/api/admin/agents?p=1&page_size=20", "new.28.al", nil)
+	require.Equal(t, http.StatusOK, degradedRec.Code)
+	var degradedRaw struct {
+		Success bool           `json:"success"`
+		Data    map[string]any `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(degradedRec.Body.Bytes(), &degradedRaw))
+	require.True(t, degradedRaw.Success)
+	assert.Equal(t, float64(2), degradedRaw.Data["total"])
+	_, hasPendingKey := degradedRaw.Data["pending_applications_count"]
+	assert.False(t, hasPendingKey, "pending_applications_count should be omitted on secondary count error")
 }

@@ -17,7 +17,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import {
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 
@@ -27,11 +33,18 @@ import { useAuthStore } from '@/stores/auth-store'
 
 import { AdminAgentsPage } from '../admin/index'
 import * as agentApi from '../api'
+import { SubUserLogsDrawer } from '../console/sub-user-dialogs'
 import {
   AGENT_READ_QUERY_MAX_RETRIES,
   shouldRetryAgentReadQuery,
 } from '../lib/helpers'
-import type { AdminAgentSummary, AdminAgentsPageResponse } from '../types'
+import type {
+  AdminAgentSummary,
+  AdminAgentsPageResponse,
+  AgentPageResponse,
+  AgentSubUserLogEntry,
+  AgentSubUserRow,
+} from '../types'
 
 afterEach(() => {
   cleanup()
@@ -305,26 +318,222 @@ describe('Agent weak-network loading resilience & piggybacked pending count', ()
     expect(await screen.findByText('Bob Cloud')).toBeVisible()
   })
 
-  test('shouldRetryAgentReadQuery enforces bounded max 1 retry in production and skips 401/403/unavailable errors', () => {
-    vi.stubEnv('MODE', 'production')
+  test('AdminAgentsPage preserves fresher pending badge count across tab switches without reverting to stale cache', async () => {
+    const user = userEvent.setup()
+    let now = 1_700_000_000_000
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
 
-    const timeoutErr = Object.assign(new Error('timeout of 15000ms exceeded'), {
-      code: 'ECONNABORTED',
+    vi.spyOn(agentApi, 'listAdminAgents').mockResolvedValue({
+      page: 1,
+      page_size: 20,
+      total: 1,
+      items: [sampleAgentA],
+      pending_applications_count: 3,
     })
-    expect(AGENT_READ_QUERY_MAX_RETRIES).toBe(1)
-    expect(shouldRetryAgentReadQuery(0, timeoutErr)).toBe(true)
-    expect(shouldRetryAgentReadQuery(1, timeoutErr)).toBe(false)
+    vi.spyOn(agentApi, 'listAdminAgentApplications').mockResolvedValue({
+      page: 1,
+      page_size: 1,
+      total: 1,
+      pending_count: 1,
+      items: [],
+    })
 
-    const auth401 = { response: { status: 401 } }
-    const auth403 = { response: { status: 403 } }
+    useAuthStore.getState().auth.setUser({
+      id: 1,
+      username: 'root',
+      role: ROLE.SUPER_ADMIN,
+    })
+
+    const qc = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false, staleTime: 60_000 },
+        mutations: { retry: false },
+      },
+    })
+
+    render(
+      <QueryClientProvider client={qc}>
+        <AdminAgentsPage />
+      </QueryClientProvider>
+    )
+
+    expect(await screen.findByText('Alice Studio')).toBeVisible()
+    const applicationsTab = screen.getByRole('tab', { name: /Applications/i })
+    expect(within(applicationsTab).getByText('3')).toBeVisible()
+
+    // Advance clock deterministically so pendingBadgeQuery has a newer dataUpdatedAt than listQuery.
+    now += 5_000
+    await user.click(applicationsTab)
+    expect(await within(applicationsTab).findByText('1')).toBeVisible()
+
+    // Switching back to Agents tab while listQuery serves cached data keeps fresher count (1), never reverting to 3.
+    await user.click(screen.getByRole('tab', { name: /^Agents$/i }))
+    expect(await screen.findByText('Alice Studio')).toBeVisible()
+    expect(within(applicationsTab).getByText('1')).toBeVisible()
+    expect(within(applicationsTab).queryByText('3')).toBeNull()
+  })
+
+  test('SubUserLogsDrawer never leaks Customer A logs under Customer B while loading', async () => {
+    const customerA: AgentSubUserRow = {
+      id: 1,
+      agent_id: 1,
+      user_id: 101,
+      status: 1,
+      source: 'manual',
+      pricing_template_id: 0,
+      allowed_models: [],
+      allowed_groups: ['default'],
+      daily_quota_limit: 0,
+      total_quota_limit: 0,
+      remark: '',
+      created_at: 1700000000,
+      updated_at: 1700000000,
+      username: 'customer_a',
+      display_name: 'Customer A',
+      email: 'a@example.com',
+      user_status: 1,
+      group: 'default',
+      quota: 500000,
+      used_quota: 10000,
+      request_count: 5,
+    }
+    const customerB: AgentSubUserRow = {
+      ...customerA,
+      id: 2,
+      user_id: 202,
+      username: 'customer_b',
+      display_name: 'Customer B',
+      email: 'b@example.com',
+    }
+
+    const logA: AgentSubUserLogEntry = {
+      id: 11,
+      user_id: 101,
+      created_at: 1700000100,
+      type: 2,
+      content: 'Customer A private log',
+      username: 'customer_a',
+      token_name: 'tok-a',
+      model_name: 'gpt-4o-customer-a',
+      quota: 1000,
+      prompt_tokens: 100,
+      completion_tokens: 50,
+      use_time: 1,
+      is_stream: false,
+      group: 'default',
+    }
+    const logB: AgentSubUserLogEntry = {
+      ...logA,
+      id: 22,
+      user_id: 202,
+      content: 'Customer B private log',
+      username: 'customer_b',
+      token_name: 'tok-b',
+      model_name: 'claude-customer-b',
+    }
+
+    const deferredB: {
+      resolve?: (value: AgentPageResponse<AgentSubUserLogEntry>) => void
+    } = {}
+
+    const logsSpy = vi
+      .spyOn(agentApi, 'listAgentSubUserLogs')
+      .mockResolvedValueOnce({
+        page: 1,
+        page_size: 20,
+        total: 1,
+        items: [logA],
+      })
+      .mockImplementationOnce(
+        () =>
+          new Promise<AgentPageResponse<AgentSubUserLogEntry>>((resolve) => {
+            deferredB.resolve = resolve
+          })
+      )
+
+    const qc = createQueryClient()
+    const { rerender } = render(
+      <QueryClientProvider client={qc}>
+        <SubUserLogsDrawer
+          open
+          onOpenChange={() => undefined}
+          subUser={customerA}
+        />
+      </QueryClientProvider>
+    )
+
+    expect(await screen.findByText('gpt-4o-customer-a')).toBeVisible()
+    expect(screen.getByText('Customer A private log')).toBeVisible()
+
+    // Close drawer for Customer A.
+    rerender(
+      <QueryClientProvider client={qc}>
+        <SubUserLogsDrawer
+          open={false}
+          onOpenChange={() => undefined}
+          subUser={null}
+        />
+      </QueryClientProvider>
+    )
+
+    // Re-open permanently mounted drawer for Customer B while Customer B's request is in flight.
+    rerender(
+      <QueryClientProvider client={qc}>
+        <SubUserLogsDrawer
+          open
+          onOpenChange={() => undefined}
+          subUser={customerB}
+        />
+      </QueryClientProvider>
+    )
+
+    await waitFor(() => expect(logsSpy).toHaveBeenCalledTimes(2))
+    expect(screen.getByText(/@customer_b/)).toBeVisible()
+    // Customer A's rows MUST NEVER bleed under Customer B's header.
+    expect(screen.queryByText('gpt-4o-customer-a')).toBeNull()
+    expect(screen.queryByText('Customer A private log')).toBeNull()
+
+    deferredB.resolve?.({
+      page: 1,
+      page_size: 20,
+      total: 1,
+      items: [logB],
+    })
+
+    expect(await screen.findByText('claude-customer-b')).toBeVisible()
+    expect(screen.queryByText('gpt-4o-customer-a')).toBeNull()
+  })
+
+  test('shouldRetryAgentReadQuery skips deterministic 4xx and retries transient errors at most once in production', () => {
+    vi.stubEnv('MODE', 'production')
+    expect(AGENT_READ_QUERY_MAX_RETRIES).toBe(1)
+
+    const nonRetryableStatuses = [400, 401, 403, 404, 409, 422]
+    for (const status of nonRetryableStatuses) {
+      expect(shouldRetryAgentReadQuery(0, { response: { status } })).toBe(false)
+    }
+
     const siteUnavailable = {
       response: {
         status: 404,
         data: { code: 'AGENT_SITE_UNAVAILABLE' },
       },
     }
-    expect(shouldRetryAgentReadQuery(0, auth401)).toBe(false)
-    expect(shouldRetryAgentReadQuery(0, auth403)).toBe(false)
     expect(shouldRetryAgentReadQuery(0, siteUnavailable)).toBe(false)
+
+    const retryableErrors: unknown[] = [
+      { response: { status: 408 } },
+      { response: { status: 429 } },
+      { response: { status: 500 } },
+      { response: { status: 503 } },
+      Object.assign(new Error('timeout of 15000ms exceeded'), {
+        code: 'ECONNABORTED',
+      }),
+      new Error('Network Error'),
+    ]
+    for (const err of retryableErrors) {
+      expect(shouldRetryAgentReadQuery(0, err)).toBe(true)
+      expect(shouldRetryAgentReadQuery(1, err)).toBe(false)
+    }
   })
 })
