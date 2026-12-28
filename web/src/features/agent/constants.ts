@@ -197,6 +197,7 @@ export const AUDIT_ACTION_LABEL_KEYS: Record<string, string> = {
   'agent.deduct': 'Deduct Agent',
   'agent_application.submit': 'Submit Application',
   'agent_application.withdraw': 'Withdraw Application',
+  'agent_application.abandon_pending_orders': 'Abandon Unpaid Orders',
   'agent_application.approve': 'Approve Application',
   'agent_application.reject': 'Reject Application',
   'domain.update': 'Update Portal & Domain',
@@ -226,6 +227,7 @@ export const ADMIN_AUDIT_ACTION_KEYS = [
   'agent.deduct',
   'agent_application.submit',
   'agent_application.withdraw',
+  'agent_application.abandon_pending_orders',
   'agent_application.approve',
   'agent_application.reject',
   'pricing.wholesale_update',
@@ -273,6 +275,7 @@ export const AGENT_AUDIT_ACTION_KEYS = [
 export const AUDIT_TARGET_TYPE_LABEL_KEYS: Record<string, string> = {
   agent: 'Agent',
   agent_application: 'Application',
+  user: 'User',
   sub_user: 'Customer',
   sub_agent: 'Sub-Agent',
   domain: 'Portal & Domain',

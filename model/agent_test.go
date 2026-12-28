@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -262,17 +263,18 @@ func TestAgentCreationGuardsSubsetWhitelistAndDisableRevokesSessions(t *testing.
 	_, _, err = CreateAgentTx(CreateAgentParams{UserID: subUser.Id, Name: "Sub", SubdomainPrefix: "subag"})
 	assert.ErrorIs(t, err, ErrAgentUserHasActiveSubscription)
 
-	// P0-5: reject user with pending top-up order.
+	// P0-5: reject user with active in-window pending top-up order.
+	nowGuard := common.GetTimestamp()
 	topUser := &User{Username: "pending_top_u", Password: "h", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Quota: 100, AffCode: "TOP1", AuthVersion: 1}
 	require.NoError(t, db.Create(topUser).Error)
-	require.NoError(t, db.Create(&TopUp{UserId: topUser.Id, TradeNo: "PEND-001", Status: common.TopUpStatusPending}).Error)
+	require.NoError(t, db.Create(&TopUp{UserId: topUser.Id, TradeNo: "PEND-001", PaymentProvider: PaymentProviderEpay, CreateTime: nowGuard, Status: common.TopUpStatusPending}).Error)
 	_, _, err = CreateAgentTx(CreateAgentParams{UserID: topUser.Id, Name: "Top", SubdomainPrefix: "topag"})
 	assert.ErrorIs(t, err, ErrAgentUserHasPendingTopUp)
 
-	// P0-5: reject user with pending subscription order.
+	// P0-5: reject user with active in-window pending subscription order.
 	subOrderUser := &User{Username: "pending_sub_order_u", Password: "h", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Quota: 100, AffCode: "SO1", AuthVersion: 1}
 	require.NoError(t, db.Create(subOrderUser).Error)
-	require.NoError(t, db.Create(&SubscriptionOrder{UserId: subOrderUser.Id, PlanId: 1, TradeNo: "SUB-PEND-001", Status: common.TopUpStatusPending}).Error)
+	require.NoError(t, db.Create(&SubscriptionOrder{UserId: subOrderUser.Id, PlanId: 1, TradeNo: "SUB-PEND-001", PaymentProvider: PaymentProviderStripe, CreateTime: nowGuard, Status: common.TopUpStatusPending}).Error)
 	_, _, err = CreateAgentTx(CreateAgentParams{UserID: subOrderUser.Id, Name: "SubOrd", SubdomainPrefix: "subordag"})
 	assert.ErrorIs(t, err, ErrAgentUserHasPendingSubscriptionOrder)
 
@@ -1288,4 +1290,385 @@ func TestAgent3LevelReviewRegressionGuardrails(t *testing.T) {
 	require.NoError(t, db.Where("id = ?", l2User.Id).First(&l2After).Error)
 	assert.Equal(t, 1_000_000, l1After.Quota)
 	assert.Equal(t, 0, l2After.Quota)
+}
+
+func TestAgentPendingOrderTTLWindowAndStaleCleanupOnCreate(t *testing.T) {
+	for _, tc := range []struct {
+		provider string
+		wantTTL  int64
+	}{
+		{"epay", 7200},
+		{" EPAY ", 7200},
+		{"waffo", 7200},
+		{"waffo_pancake", 7200},
+		{"", 7200},
+		{"stripe", 86400},
+		{"STRIPE", 86400},
+		{"creem", 86400},
+		{"future_gateway", 86400},
+	} {
+		assert.Equal(t, tc.wantTTL, AgentPendingOrderTTLSeconds(tc.provider), "provider=%q", tc.provider)
+	}
+
+	db := setupAgentTestDB(t)
+	require.NoError(t, db.AutoMigrate(&UserSubscription{}, &TopUp{}, &SubscriptionOrder{}, &Task{}, &Midjourney{}))
+	prev := agent_setting.GetConfig()
+	t.Cleanup(func() { agent_setting.SetConfig(prev) })
+	agent_setting.SetConfig(agent_setting.Config{Enabled: true, RootDomain: "28.al", PrimaryDomain: "new.28.al"})
+
+	now := common.GetTimestamp()
+
+	// 1. User with a 3h-old Stripe pending top-up (within 24h TTL) is blocked,
+	//    and an unknown provider 3h-old is also fail-closed blocked.
+	stripeUser := &User{Username: "stripe_active_u", Password: "h", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Quota: 100, AffCode: "ST1", AuthVersion: 1}
+	require.NoError(t, db.Create(stripeUser).Error)
+	activeStripe := &TopUp{UserId: stripeUser.Id, TradeNo: "ST-ACTIVE-1", PaymentProvider: PaymentProviderStripe, CreateTime: now - 3*3600, Status: common.TopUpStatusPending}
+	require.NoError(t, db.Create(activeStripe).Error)
+	_, _, err := CreateAgentTx(CreateAgentParams{UserID: stripeUser.Id, Name: "StripeBlocked", SubdomainPrefix: "stripeblk"})
+	assert.ErrorIs(t, err, ErrAgentUserHasPendingTopUp)
+
+	unknownUser := &User{Username: "unknown_active_u", Password: "h", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Quota: 100, AffCode: "UN1", AuthVersion: 1}
+	require.NoError(t, db.Create(unknownUser).Error)
+	require.NoError(t, db.Create(&TopUp{UserId: unknownUser.Id, TradeNo: "UN-ACTIVE-1", PaymentProvider: "new_provider_x", CreateTime: now - 3*3600, Status: common.TopUpStatusPending}).Error)
+	_, _, err = CreateAgentTx(CreateAgentParams{UserID: unknownUser.Id, Name: "UnknownBlocked", SubdomainPrefix: "unkblk"})
+	assert.ErrorIs(t, err, ErrAgentUserHasPendingTopUp)
+
+	// 2. Non-pending blocker (in-progress async task) takes precedence over active pending top-up.
+	taskAndOrderUser := &User{Username: "task_order_u", Password: "h", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Quota: 100, AffCode: "TO1", AuthVersion: 1}
+	require.NoError(t, db.Create(taskAndOrderUser).Error)
+	require.NoError(t, db.Create(&TopUp{UserId: taskAndOrderUser.Id, TradeNo: "TO-PEND-1", PaymentProvider: PaymentProviderEpay, CreateTime: now - 60, Status: common.TopUpStatusPending}).Error)
+	require.NoError(t, db.Create(&Task{TaskID: "task-blocking-1", UserId: taskAndOrderUser.Id, Status: TaskStatusInProgress}).Error)
+	_, _, err = CreateAgentTx(CreateAgentParams{UserID: taskAndOrderUser.Id, Name: "TaskFirst", SubdomainPrefix: "taskfirst"})
+	assert.ErrorIs(t, err, ErrAgentUserHasPendingTask)
+
+	// 3. User with ONLY stale & malformed pending orders succeeds on CreateAgentTx,
+	//    and stale pending orders are atomically marked expired without touching
+	//    non-pending rows or other users' rows.
+	staleUser := &User{Username: "stale_orders_u", Password: "h", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Quota: 200, AffCode: "SL1", AuthVersion: 1}
+	otherUser := &User{Username: "other_orders_u", Password: "h", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Quota: 200, AffCode: "OT1", AuthVersion: 1}
+	require.NoError(t, db.Create(staleUser).Error)
+	require.NoError(t, db.Create(otherUser).Error)
+
+	staleEpay := &TopUp{UserId: staleUser.Id, TradeNo: "STALE-EPAY-1", PaymentProvider: PaymentProviderEpay, CreateTime: now - 7200 - 10, Status: common.TopUpStatusPending}
+	staleLegacy := &TopUp{UserId: staleUser.Id, TradeNo: "STALE-LEGACY-1", PaymentProvider: "", CreateTime: now - 7200 - 60, Status: common.TopUpStatusPending}
+	malformedTopUp := &TopUp{UserId: staleUser.Id, TradeNo: "STALE-ZERO-1", PaymentProvider: PaymentProviderStripe, CreateTime: 0, Status: common.TopUpStatusPending}
+	paidTopUp := &TopUp{UserId: staleUser.Id, TradeNo: "PAID-KEEP-1", PaymentProvider: PaymentProviderEpay, CreateTime: now - 10000, Status: common.TopUpStatusSuccess}
+	otherUserStale := &TopUp{UserId: otherUser.Id, TradeNo: "OTHER-STALE-1", PaymentProvider: PaymentProviderEpay, CreateTime: now - 10000, Status: common.TopUpStatusPending}
+	staleSubOrder := &SubscriptionOrder{UserId: staleUser.Id, PlanId: 1, TradeNo: "STALE-SUB-1", PaymentProvider: PaymentProviderStripe, CreateTime: now - 86400 - 10, Status: common.TopUpStatusPending}
+	otherUserSubOrder := &SubscriptionOrder{UserId: otherUser.Id, PlanId: 1, TradeNo: "OTHER-SUB-1", PaymentProvider: PaymentProviderEpay, CreateTime: now - 10000, Status: common.TopUpStatusPending}
+	for _, rec := range []any{staleEpay, staleLegacy, malformedTopUp, paidTopUp, otherUserStale, staleSubOrder, otherUserSubOrder} {
+		require.NoError(t, db.Create(rec).Error)
+	}
+
+	createdAgent, _, err := CreateAgentTx(CreateAgentParams{
+		UserID:                staleUser.Id,
+		Name:                  "Stale Cleared Agent",
+		SubdomainPrefix:       "staleclear",
+		DefaultWholesaleRatio: decimal.RequireFromString("0.9"),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, createdAgent)
+
+	// Verify staleUser's stale pending orders became expired, paid order unchanged, otherUser untouched, stripeUser active untouched.
+	var gotTopUps []TopUp
+	require.NoError(t, db.Where("trade_no IN ?", []string{"STALE-EPAY-1", "STALE-LEGACY-1", "STALE-ZERO-1", "PAID-KEEP-1", "OTHER-STALE-1", "ST-ACTIVE-1"}).Find(&gotTopUps).Error)
+	statusByTradeNo := make(map[string]string, len(gotTopUps))
+	for _, row := range gotTopUps {
+		statusByTradeNo[row.TradeNo] = row.Status
+	}
+	assert.Equal(t, common.TopUpStatusExpired, statusByTradeNo["STALE-EPAY-1"])
+	assert.Equal(t, common.TopUpStatusExpired, statusByTradeNo["STALE-LEGACY-1"])
+	assert.Equal(t, common.TopUpStatusExpired, statusByTradeNo["STALE-ZERO-1"])
+	assert.Equal(t, common.TopUpStatusSuccess, statusByTradeNo["PAID-KEEP-1"])
+	assert.Equal(t, common.TopUpStatusPending, statusByTradeNo["OTHER-STALE-1"])
+	assert.Equal(t, common.TopUpStatusPending, statusByTradeNo["ST-ACTIVE-1"])
+
+	var gotSubOrders []SubscriptionOrder
+	require.NoError(t, db.Where("trade_no IN ?", []string{"STALE-SUB-1", "OTHER-SUB-1"}).Find(&gotSubOrders).Error)
+	subStatusByTradeNo := make(map[string]string, len(gotSubOrders))
+	for _, row := range gotSubOrders {
+		subStatusByTradeNo[row.TradeNo] = row.Status
+	}
+	assert.Equal(t, common.TopUpStatusExpired, subStatusByTradeNo["STALE-SUB-1"])
+	assert.Equal(t, common.TopUpStatusPending, subStatusByTradeNo["OTHER-SUB-1"])
+
+	// 4. Concurrency race (SQLite): AbandonAgentApplicationPendingOrdersTx vs concurrent RechargeEpay webhooks.
+	require.NoError(t, db.AutoMigrate(&Log{}))
+	agent_setting.SetConfig(agent_setting.Config{
+		Enabled:          true,
+		RootDomain:       "28.al",
+		PrimaryDomain:    "new.28.al",
+		SelfApplyEnabled: true,
+	})
+	raceUserSQLite := &User{Username: "race_abandon_sqlite", Password: "h", Email: "racesq@28.al", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Quota: 100_000, AffCode: "RSQ1", AuthVersion: 1}
+	require.NoError(t, db.Create(raceUserSQLite).Error)
+	runAbandonVsWebhookConcurrencySuite(t, db, raceUserSQLite.Id, 100_000, "SQLITE-RACE")
+
+	if pgDSN := strings.TrimSpace(os.Getenv("TEST_POSTGRES_DSN")); pgDSN != "" {
+		t.Run("postgres_simple_protocol", func(t *testing.T) {
+			pgDB, err := gorm.Open(postgres.New(postgres.Config{
+				DSN:                  pgDSN,
+				PreferSimpleProtocol: true,
+			}), &gorm.Config{})
+			require.NoError(t, err)
+			sqlDB, err := pgDB.DB()
+			require.NoError(t, err)
+			sqlDB.SetMaxOpenConns(25)
+			t.Cleanup(func() { _ = sqlDB.Close() })
+
+			oldDB := DB
+			oldLogDB := LOG_DB
+			oldCfg := agent_setting.GetConfig()
+			DB = pgDB
+			LOG_DB = pgDB
+			common.SetDatabaseTypes(common.DatabaseTypePostgreSQL, common.DatabaseTypePostgreSQL)
+			agent_setting.SetConfig(agent_setting.Config{
+				Enabled:          true,
+				RootDomain:       "28.al",
+				PrimaryDomain:    "new.28.al",
+				SelfApplyEnabled: true,
+			})
+			t.Cleanup(func() {
+				DB = oldDB
+				LOG_DB = oldLogDB
+				common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+				agent_setting.SetConfig(oldCfg)
+			})
+
+			require.NoError(t, pgDB.AutoMigrate(
+				&User{},
+				&Log{},
+				&SystemTask{},
+				&UserSubscription{},
+				&TopUp{},
+				&SubscriptionOrder{},
+				&Task{},
+				&Midjourney{},
+				&Agent{},
+				&AgentSubUser{},
+				&AgentPricingTemplate{},
+				&AgentPriceRule{},
+				&AgentLedger{},
+				&AgentProfitRecord{},
+				&AgentAuditLog{},
+				&AgentApplication{},
+			))
+
+			pgNow := common.GetTimestamp()
+			createPGUser := func(username, aff string) *User {
+				u := &User{Username: username, Password: "h", Email: username + "@28.al", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Quota: 1000, AffCode: aff, AuthVersion: 1}
+				require.NoError(t, pgDB.Create(u).Error)
+				return u
+			}
+
+			// A: CreateAgentTx clears stale orders on PG.
+			uCreate := createPGUser("pg_stale_create", "PGC1")
+			uOther := createPGUser("pg_other_keep", "PGO1")
+			require.NoError(t, pgDB.Create(&TopUp{UserId: uCreate.Id, TradeNo: "PG-STALE-TU-1", PaymentProvider: PaymentProviderEpay, CreateTime: pgNow - 7260, Status: common.TopUpStatusPending}).Error)
+			require.NoError(t, pgDB.Create(&SubscriptionOrder{UserId: uCreate.Id, PlanId: 1, TradeNo: "PG-STALE-SO-1", PaymentProvider: PaymentProviderStripe, CreateTime: pgNow - 86460, Status: common.TopUpStatusPending}).Error)
+			require.NoError(t, pgDB.Create(&TopUp{UserId: uOther.Id, TradeNo: "PG-OTHER-TU-1", PaymentProvider: PaymentProviderEpay, CreateTime: pgNow - 7260, Status: common.TopUpStatusPending}).Error)
+
+			agCreate, _, err := CreateAgentTx(CreateAgentParams{
+				UserID:                uCreate.Id,
+				Name:                  "PG Create Agent",
+				SubdomainPrefix:       "pgcreateag",
+				DefaultWholesaleRatio: decimal.RequireFromString("0.9"),
+			})
+			require.NoError(t, err)
+			require.NotNil(t, agCreate)
+
+			var tuPG TopUp
+			require.NoError(t, pgDB.Where("trade_no = ?", "PG-STALE-TU-1").First(&tuPG).Error)
+			assert.Equal(t, common.TopUpStatusExpired, tuPG.Status)
+			var soPG SubscriptionOrder
+			require.NoError(t, pgDB.Where("trade_no = ?", "PG-STALE-SO-1").First(&soPG).Error)
+			assert.Equal(t, common.TopUpStatusExpired, soPG.Status)
+			var otherPG TopUp
+			require.NoError(t, pgDB.Where("trade_no = ?", "PG-OTHER-TU-1").First(&otherPG).Error)
+			assert.Equal(t, common.TopUpStatusPending, otherPG.Status)
+
+			// B: ApproveAgentApplicationTx clears stale orders on PG.
+			uApprove := createPGUser("pg_stale_approve", "PGA1")
+			require.NoError(t, pgDB.Create(&TopUp{UserId: uApprove.Id, TradeNo: "PG-APP-STALE-1", PaymentProvider: PaymentProviderWaffo, CreateTime: pgNow - 7300, Status: common.TopUpStatusPending}).Error)
+			appPG, err := SubmitAgentApplicationTx(SubmitAgentApplicationParams{
+				UserID:        uApprove.Id,
+				DesiredName:   "PG Approve Studio",
+				DesiredPrefix: "pgapproveag",
+				ContactInfo:   "tg:@pg",
+			})
+			require.NoError(t, err)
+			_, err = ApproveAgentApplicationTx(ApproveAgentApplicationParams{
+				ApplicationID:         appPG.ID,
+				Name:                  "PG Approve Studio",
+				SubdomainPrefix:       "pgapproveag",
+				DefaultWholesaleRatio: decimal.RequireFromString("0.9"),
+				ReviewerUserID:        1,
+				ReviewerRole:          "root",
+			})
+			require.NoError(t, err)
+			var appStalePG TopUp
+			require.NoError(t, pgDB.Where("trade_no = ?", "PG-APP-STALE-1").First(&appStalePG).Error)
+			assert.Equal(t, common.TopUpStatusExpired, appStalePG.Status)
+
+			// C: Active pending orders block eligibility on PG, and AbandonAgentApplicationPendingOrdersTx atomically expires them.
+			uAbandon := createPGUser("pg_abandon_u", "PGB1")
+			require.NoError(t, pgDB.Create(&TopUp{UserId: uAbandon.Id, TradeNo: "PG-AB-ACTIVE-1", PaymentProvider: PaymentProviderEpay, CreateTime: pgNow - 120, Status: common.TopUpStatusPending}).Error)
+			require.NoError(t, pgDB.Create(&SubscriptionOrder{UserId: uAbandon.Id, PlanId: 1, TradeNo: "PG-AB-SUB-1", PaymentProvider: PaymentProviderStripe, CreateTime: pgNow - 300, Status: common.TopUpStatusPending}).Error)
+			require.NoError(t, pgDB.Create(&TopUp{UserId: uAbandon.Id, TradeNo: "PG-AB-PAID-1", PaymentProvider: PaymentProviderEpay, CreateTime: pgNow - 60, Status: common.TopUpStatusSuccess}).Error)
+
+			eligPG, err := CheckAgentApplicationEligibility(uAbandon.Id)
+			require.NoError(t, err)
+			assert.False(t, eligPG.Eligible)
+			assert.Equal(t, "PENDING_TOP_UP", eligPG.ReasonCode)
+			assert.Equal(t, 1, eligPG.PendingTopUpCount)
+			assert.Equal(t, 1, eligPG.PendingSubscriptionOrderCount)
+			assert.True(t, eligPG.CanAbandonPendingOrders)
+
+			abRes, err := AbandonAgentApplicationPendingOrdersTx(uAbandon.Id)
+			require.NoError(t, err)
+			assert.Equal(t, int64(1), abRes.ExpiredTopUps)
+			assert.Equal(t, int64(1), abRes.ExpiredSubscriptionOrders)
+			assert.Equal(t, []string{"PG-AB-ACTIVE-1"}, abRes.TopUpTradeNos)
+			assert.Equal(t, []string{"PG-AB-SUB-1"}, abRes.SubscriptionOrderTradeNos)
+
+			var paidPG TopUp
+			require.NoError(t, pgDB.Where("trade_no = ?", "PG-AB-PAID-1").First(&paidPG).Error)
+			assert.Equal(t, common.TopUpStatusSuccess, paidPG.Status)
+
+			eligPGAfter, err := CheckAgentApplicationEligibility(uAbandon.Id)
+			require.NoError(t, err)
+			assert.True(t, eligPGAfter.Eligible)
+
+			// D: Real PostgreSQL 16.9 concurrency race — 20 goroutines racing RechargeEpay webhooks vs AbandonAgentApplicationPendingOrdersTx.
+			uRacePG := createPGUser("pg_race_abandon", "PGR1")
+			runAbandonVsWebhookConcurrencySuite(t, pgDB, uRacePG.Id, 1000, "PG-RACE")
+		})
+	}
+}
+
+// runAbandonVsWebhookConcurrencySuite races 10 concurrent RechargeEpay webhooks
+// against 10 concurrent AbandonAgentApplicationPendingOrdersTx calls (20 goroutines total)
+// on the same user's pending orders and verifies:
+//   - 0 deadlocks / unexpected DB errors
+//   - exact conservation: every order ends strictly 'success' (credited once) OR 'expired' (uncredited)
+//   - audited TopUpTradeNos strictly equals the exact set of expired orders (zero paid trade_no leakage)
+func runAbandonVsWebhookConcurrencySuite(t *testing.T, db *gorm.DB, userID int, initialQuota int, prefix string) {
+	t.Helper()
+	oldQuotaPerUnit := common.QuotaPerUnit
+	common.QuotaPerUnit = 500_000
+	t.Cleanup(func() { common.QuotaPerUnit = oldQuotaPerUnit })
+
+	const totalOrders = 20
+	const webhookWorkers = 10
+	const abandonWorkers = 10
+
+	now := common.GetTimestamp()
+	allTradeNos := make([]string, totalOrders)
+	for i := range totalOrders {
+		tradeNo := fmt.Sprintf("%s-%02d", prefix, i)
+		allTradeNos[i] = tradeNo
+		require.NoError(t, db.Create(&TopUp{
+			UserId:          userID,
+			Amount:          1,
+			Money:           1.0,
+			TradeNo:         tradeNo,
+			PaymentMethod:   "alipay",
+			PaymentProvider: PaymentProviderEpay,
+			CreateTime:      now - 30,
+			Status:          common.TopUpStatusPending,
+		}).Error)
+	}
+
+	startCh := make(chan struct{})
+	var (
+		wg                   sync.WaitGroup
+		mu                   sync.Mutex
+		unexpectedErrs       []error
+		webhookSuccessOrders = make(map[string]int)
+		abandonedTradeNos    = make(map[string]int)
+		totalAbandonedCount  int64
+	)
+
+	// 10 webhook goroutines each attempt to complete a distinct pending order (top_ups FOR UPDATE -> users UPDATE).
+	for i := range webhookWorkers {
+		tradeNo := allTradeNos[i*2]
+		wg.Go(func() {
+			<-startCh
+			alreadyDone, err := RechargeEpay(tradeNo, "alipay", "127.0.0.1")
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				if !errors.Is(err, ErrTopUpStatusInvalid) {
+					unexpectedErrs = append(unexpectedErrs, fmt.Errorf("webhook %s: %w", tradeNo, err))
+				}
+				return
+			}
+			if !alreadyDone {
+				webhookSuccessOrders[tradeNo]++
+			}
+		})
+	}
+
+	// 10 abandon goroutines concurrently expire pending orders for the same user.
+	for range abandonWorkers {
+		wg.Go(func() {
+			<-startCh
+			res, err := AbandonAgentApplicationPendingOrdersTx(userID)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				unexpectedErrs = append(unexpectedErrs, fmt.Errorf("abandon: %w", err))
+				return
+			}
+			totalAbandonedCount += res.ExpiredTopUps
+			for _, tn := range res.TopUpTradeNos {
+				abandonedTradeNos[tn]++
+			}
+		})
+	}
+
+	close(startCh)
+	wg.Wait()
+
+	require.Empty(t, unexpectedErrs, "concurrent abandon vs webhook must have zero deadlocks or unexpected errors")
+
+	var rows []TopUp
+	require.NoError(t, db.Where("trade_no IN ?", allTradeNos).Find(&rows).Error)
+	require.Len(t, rows, totalOrders)
+
+	dbSuccessSet := make(map[string]bool)
+	dbExpiredSet := make(map[string]bool)
+	for _, r := range rows {
+		switch r.Status {
+		case common.TopUpStatusSuccess:
+			dbSuccessSet[r.TradeNo] = true
+		case common.TopUpStatusExpired:
+			dbExpiredSet[r.TradeNo] = true
+		default:
+			t.Fatalf("order %s ended in unexpected status %q", r.TradeNo, r.Status)
+		}
+	}
+
+	// Exact conservation of order statuses and counts.
+	assert.Equal(t, totalOrders, len(dbSuccessSet)+len(dbExpiredSet))
+	assert.Equal(t, len(dbSuccessSet), len(webhookSuccessOrders))
+	for tn, cnt := range webhookSuccessOrders {
+		assert.Equal(t, 1, cnt, "order %s must be credited at most once", tn)
+		assert.True(t, dbSuccessSet[tn], "webhook-credited order %s must have DB status=success", tn)
+	}
+
+	// Exact quota conservation on user wallet.
+	var userAfter User
+	require.NoError(t, db.Where("id = ?", userID).First(&userAfter).Error)
+	expectedQuota := initialQuota + len(dbSuccessSet)*int(common.QuotaPerUnit)
+	assert.Equal(t, expectedQuota, userAfter.Quota, "user wallet quota must equal initial + exact credited orders")
+
+	// Exact audit trade_no fidelity (P2-1): abandonedTradeNos == dbExpiredSet, zero overlap with paid orders, zero duplicates.
+	assert.Equal(t, int64(len(dbExpiredSet)), totalAbandonedCount)
+	assert.Len(t, abandonedTradeNos, len(dbExpiredSet))
+	for tn, cnt := range abandonedTradeNos {
+		assert.Equal(t, 1, cnt, "expired order %s must appear in exactly one abandon audit result", tn)
+		assert.True(t, dbExpiredSet[tn], "audited trade_no %s must actually be expired in DB", tn)
+		assert.False(t, dbSuccessSet[tn], "paid trade_no %s must NEVER leak into abandoned audit list", tn)
+	}
 }

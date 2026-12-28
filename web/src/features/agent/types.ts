@@ -848,12 +848,21 @@ export interface AgentApplicationEligibility {
   reason?: string
   cooldown_until?: number
   pending_application_id?: number
+  pending_orders_blocking_until?: number
+  pending_top_up_count?: number
+  pending_subscription_order_count?: number
+  can_abandon_pending_orders?: boolean
   root_domain: string
   reserved_prefixes: string[]
   cooldown_hours: number
   min_quota: number
   min_used_quota: number
   require_email: boolean
+}
+
+export interface AbandonPendingOrdersResponse {
+  expired_top_ups: number
+  expired_subscription_orders: number
 }
 
 export interface SubmitAgentApplicationPayload {
@@ -900,7 +909,6 @@ export interface AdminAgentApplicationsPageResponse extends AgentPageResponse<Ag
   pending_count: number
 }
 
-export interface AdminAgentsPageResponse
-  extends AgentPageResponse<AdminAgentSummary> {
+export interface AdminAgentsPageResponse extends AgentPageResponse<AdminAgentSummary> {
   pending_applications_count?: number
 }

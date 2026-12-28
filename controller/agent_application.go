@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -308,6 +309,72 @@ func AgentWithdrawApplication(c *gin.Context) {
 		After:         after,
 	})
 	common.ApiSuccess(c, after)
+}
+
+func AgentAbandonPendingOrders(c *gin.Context) {
+	if !requirePrimaryDomainForApplication(c) {
+		return
+	}
+	if !agent_setting.IsSelfApplyEnabled() {
+		writeAgentModelError(c, model.ErrAgentApplicationDisabled)
+		return
+	}
+	if c.Request.Body == nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	var rawPayload map[string]common.RawMessage
+	if err := common.DecodeJsonBody(io.LimitReader(c.Request.Body, 4096), &rawPayload); err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	rawConfirm, ok := rawPayload["confirm_unpaid"]
+	if !ok || len(rawPayload) != 1 {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	var confirmUnpaid bool
+	if err := common.Unmarshal(rawConfirm, &confirmUnpaid); err != nil || !confirmUnpaid {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Confirmation that orders are unpaid is required"))
+		return
+	}
+
+	userID := c.GetInt("id")
+	if userID <= 0 || c.GetInt("role") != common.RoleCommonUser {
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Account is not eligible to apply"))
+		return
+	}
+
+	res, err := model.AbandonAgentApplicationPendingOrdersTx(userID)
+	if err != nil {
+		if errors.Is(err, model.ErrAgentAbandonOrdersNotAllowed) {
+			common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Account is not eligible to apply"))
+			return
+		}
+		writeAgentModelError(c, err)
+		return
+	}
+
+	model.RecordAgentAuditLog(c, model.RecordAgentAuditParams{
+		AgentID:       0,
+		ActorUserID:   userID,
+		ActorUsername: c.GetString("username"),
+		ActorRole:     "user",
+		Action:        "agent_application.abandon_pending_orders",
+		TargetType:    "user",
+		TargetID:      strconv.Itoa(userID),
+		After: gin.H{
+			"expired_top_ups":              res.ExpiredTopUps,
+			"expired_subscription_orders":  res.ExpiredSubscriptionOrders,
+			"top_up_trade_nos":             res.TopUpTradeNos,
+			"subscription_order_trade_nos": res.SubscriptionOrderTradeNos,
+		},
+	})
+
+	common.ApiSuccess(c, gin.H{
+		"expired_top_ups":             res.ExpiredTopUps,
+		"expired_subscription_orders": res.ExpiredSubscriptionOrders,
+	})
 }
 
 func AdminListAgentApplications(c *gin.Context) {
