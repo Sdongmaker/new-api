@@ -418,87 +418,201 @@ func TestBotInternalRedisDeltaSyncAndReminderRearm(t *testing.T) {
 }
 
 func TestBotInternalConcurrentApproveApplicationLinearization(t *testing.T) {
-	setupAgentTestDB(t)
-	prevCfg := agent_setting.GetConfig()
-	t.Cleanup(func() { agent_setting.SetConfig(prevCfg) })
-	agent_setting.SetConfig(agent_setting.Config{
-		Enabled:          true,
-		RootDomain:       "28.al",
-		PrimaryDomain:    "new.28.al",
-		SelfApplyEnabled: true,
+	runLinearization := func(t *testing.T, db *gorm.DB, dbType common.DatabaseType, rounds int) {
+		t.Helper()
+		oldDB := DB
+		oldRedis := common.RedisEnabled
+		oldMainType := common.MainDatabaseType()
+		oldCfg := agent_setting.GetConfig()
+		DB = db
+		common.RedisEnabled = false
+		common.SetMainDatabaseType(dbType)
+		initCol()
+		agent_setting.SetConfig(agent_setting.Config{
+			Enabled:          true,
+			RootDomain:       "28.al",
+			PrimaryDomain:    "new.28.al",
+			SelfApplyEnabled: true,
+		})
+		t.Cleanup(func() {
+			DB = oldDB
+			common.RedisEnabled = oldRedis
+			common.SetMainDatabaseType(oldMainType)
+			initCol()
+			agent_setting.SetConfig(oldCfg)
+		})
+
+		require.NoError(t, db.AutoMigrate(&User{}, &UserSession{}, &SystemTask{}))
+		require.NoError(t, migrateAgentTables())
+
+		tag := strings.ToLower(common.GetRandomString(5))
+		for round := range rounds {
+			applicant := User{
+				Username: fmt.Sprintf("bot_lin_%s_%d", tag, round),
+				Password: "StrongPass123!",
+				Email:    fmt.Sprintf("bot_lin_%s_%d@example.com", tag, round),
+				Role:     common.RoleCommonUser,
+				Status:   common.UserStatusEnabled,
+				Group:    "default",
+				Quota:    500_000,
+				AffCode:  common.GetRandomString(6),
+			}
+			require.NoError(t, DB.Create(&applicant).Error)
+
+			app, err := SubmitAgentApplicationTx(SubmitAgentApplicationParams{
+				UserID:        applicant.Id,
+				DesiredName:   fmt.Sprintf("Lin Agent %s %d", tag, round),
+				DesiredPrefix: fmt.Sprintf("lin%s%d", tag, round),
+				ContactInfo:   "tg:@linagent",
+				ApplyReason:   "testing concurrent linearization",
+			})
+			require.NoError(t, err)
+
+			var wg sync.WaitGroup
+			var approveErr, botErr error
+			var approveRes *ApproveAgentApplicationResult
+			startCh := make(chan struct{})
+
+			wg.Go(func() {
+				<-startCh
+				approveRes, approveErr = ApproveAgentApplicationTx(ApproveAgentApplicationParams{
+					ApplicationID:         app.ID,
+					Name:                  fmt.Sprintf("Lin Agent %s %d", tag, round),
+					SubdomainPrefix:       fmt.Sprintf("lin%s%d", tag, round),
+					ReviewerUserID:        1,
+					ReviewerRole:          "root",
+					DefaultWholesaleRatio: decimal.RequireFromString("0.8"),
+					InitialFundQuota:      200_000,
+					IdempotencyKey:        fmt.Sprintf("approve_init_%s_%d", tag, round),
+				})
+			})
+			wg.Go(func() {
+				<-startCh
+				_, botErr = AdjustBotInternalWalletTx(BotInternalAdjustParams{
+					UserID:         applicant.Id,
+					Action:         BotWalletActionGrant,
+					Quota:          300_000,
+					IdempotencyKey: fmt.Sprintf("bot_lin_grant_%s_%d", tag, round),
+					Source:         "telegram",
+				})
+			})
+			close(startCh)
+			wg.Wait()
+
+			require.NoError(t, approveErr)
+			require.NoError(t, botErr)
+			require.NotNil(t, approveRes)
+			require.NotNil(t, approveRes.Agent)
+			approvedAgent := approveRes.Agent
+
+			var finalUser User
+			require.NoError(t, DB.First(&finalUser, applicant.Id).Error)
+			assert.Equal(t, 1_000_000, finalUser.Quota, "round %d total quota must equal 500k + 200k + 300k", round)
+
+			var ledgerNet int64
+			require.NoError(t, DB.Model(&AgentLedger{}).
+				Where("agent_id = ?", approvedAgent.ID).
+				Select(
+					"COALESCE(SUM(CASE WHEN type IN (?, ?) THEN amount ELSE 0 END), 0) - COALESCE(SUM(CASE WHEN type = ? THEN amount ELSE 0 END), 0)",
+					AgentLedgerTypeInitBalance, AgentLedgerTypePlatformFund, AgentLedgerTypePlatformDeduct,
+				).
+				Scan(&ledgerNet).Error)
+			assert.Equal(t, int64(finalUser.Quota), ledgerNet, "round %d agent ledger conservation Diff must be 0", round)
+		}
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		db := setupAgentTestDB(t)
+		runLinearization(t, db, common.DatabaseTypeSQLite, 5)
 	})
 
-	for round := range 5 {
-		applicant := User{
-			Username: fmt.Sprintf("bot_lin_user_%d", round),
-			Password: "StrongPass123!",
-			Email:    fmt.Sprintf("bot_lin_%d@example.com", round),
-			Role:     common.RoleCommonUser,
-			Status:   common.UserStatusEnabled,
-			Group:    "default",
-			Quota:    500_000,
-			AffCode:  common.GetRandomString(6),
-		}
-		require.NoError(t, DB.Create(&applicant).Error)
-
-		app, err := SubmitAgentApplicationTx(SubmitAgentApplicationParams{
-			UserID:        applicant.Id,
-			DesiredName:   fmt.Sprintf("Lin Agent %d", round),
-			DesiredPrefix: fmt.Sprintf("linagent%d", round),
-			ContactInfo:   "tg:@linagent",
-			ApplyReason:   "testing concurrent linearization",
+	if pgDSN := strings.TrimSpace(os.Getenv("TEST_POSTGRES_DSN")); pgDSN != "" {
+		t.Run("postgres_simple_protocol", func(t *testing.T) {
+			db, err := gorm.Open(postgres.New(postgres.Config{
+				DSN:                  pgDSN,
+				PreferSimpleProtocol: true,
+			}), &gorm.Config{})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = sqlDB.Close() })
+			runLinearization(t, db, common.DatabaseTypePostgreSQL, 8)
 		})
-		require.NoError(t, err)
-
-		var wg sync.WaitGroup
-		var approveErr, botErr error
-		var approveRes *ApproveAgentApplicationResult
-		startCh := make(chan struct{})
-
-		wg.Go(func() {
-			<-startCh
-			approveRes, approveErr = ApproveAgentApplicationTx(ApproveAgentApplicationParams{
-				ApplicationID:         app.ID,
-				Name:                  fmt.Sprintf("Lin Agent %d", round),
-				SubdomainPrefix:       fmt.Sprintf("linagent%d", round),
-				ReviewerUserID:        1,
-				ReviewerRole:          "root",
-				DefaultWholesaleRatio: decimal.RequireFromString("0.8"),
-				InitialFundQuota:      200_000,
-				IdempotencyKey:        fmt.Sprintf("approve_init_%d", round),
-			})
-		})
-		wg.Go(func() {
-			<-startCh
-			_, botErr = AdjustBotInternalWalletTx(BotInternalAdjustParams{
-				UserID:         applicant.Id,
-				Action:         BotWalletActionGrant,
-				Quota:          300_000,
-				IdempotencyKey: fmt.Sprintf("bot_lin_grant_%d", round),
-				Source:         "telegram",
-			})
-		})
-		close(startCh)
-		wg.Wait()
-
-		require.NoError(t, approveErr)
-		require.NoError(t, botErr)
-		require.NotNil(t, approveRes)
-		require.NotNil(t, approveRes.Agent)
-		approvedAgent := approveRes.Agent
-
-		var finalUser User
-		require.NoError(t, DB.First(&finalUser, applicant.Id).Error)
-		assert.Equal(t, 1_000_000, finalUser.Quota, "round %d total quota must equal 500k + 200k + 300k", round)
-
-		var ledgerNet int64
-		require.NoError(t, DB.Model(&AgentLedger{}).
-			Where("agent_id = ?", approvedAgent.ID).
-			Select(
-				"COALESCE(SUM(CASE WHEN type IN (?, ?) THEN amount ELSE 0 END), 0) - COALESCE(SUM(CASE WHEN type = ? THEN amount ELSE 0 END), 0)",
-				AgentLedgerTypeInitBalance, AgentLedgerTypePlatformFund, AgentLedgerTypePlatformDeduct,
-			).
-			Scan(&ledgerNet).Error)
-		assert.Equal(t, int64(finalUser.Quota), ledgerNet, "round %d agent ledger conservation Diff must be 0", round)
 	}
+}
+
+func TestBotInternalSoftDeletedReplayAndLedgerKeyDisjoint(t *testing.T) {
+	setupAgentTestDB(t)
+
+	// P2-1: botAgentLedgerIdemKey unconditionally hashes to 75-char "bot:sha256:<64-hex>"
+	k1 := botAgentLedgerIdemKey("order_0001")
+	k2 := botAgentLedgerIdemKey("sha256:order_0001")
+	assert.Len(t, k1, 75)
+	assert.True(t, strings.HasPrefix(k1, "bot:sha256:"))
+	assert.NotEqual(t, k1, k2)
+
+	// P2-1: soft-deleted user idempotent replay returns original committed result (200 replay),
+	// conflicting params return 409 IDEMPOTENCY_CONFLICT, and new key returns 404 USER_NOT_FOUND.
+	u := User{
+		Username: "softdel_replay_u",
+		Password: "StrongPass123!",
+		Role:     common.RoleCommonUser,
+		Status:   common.UserStatusEnabled,
+		Group:    "default",
+		Quota:    200_000,
+		AffCode:  common.GetRandomString(6),
+	}
+	require.NoError(t, DB.Create(&u).Error)
+
+	orig, err := AdjustBotInternalWalletTx(BotInternalAdjustParams{
+		UserID:         u.Id,
+		Action:         BotWalletActionGrant,
+		Quota:          100_000,
+		IdempotencyKey: "softdel_idem_key_01",
+		Source:         "telegram",
+	})
+	require.NoError(t, err)
+	assert.False(t, orig.IdempotentReplay)
+	assert.Equal(t, int64(300_000), orig.AfterQuota)
+
+	require.NoError(t, DB.Delete(&u).Error)
+
+	// Replay same key + same params after soft-delete -> 200 idempotent_replay: true.
+	replayed, err := AdjustBotInternalWalletTx(BotInternalAdjustParams{
+		UserID:         u.Id,
+		Action:         BotWalletActionGrant,
+		Quota:          100_000,
+		IdempotencyKey: "softdel_idem_key_01",
+		Source:         "telegram",
+	})
+	require.NoError(t, err)
+	assert.True(t, replayed.IdempotentReplay)
+	assert.Equal(t, orig.OperationID, replayed.OperationID)
+	assert.Equal(t, "softdel_replay_u", replayed.Username)
+
+	// Replay same key + different params after soft-delete -> 409 IDEMPOTENCY_CONFLICT.
+	_, err = AdjustBotInternalWalletTx(BotInternalAdjustParams{
+		UserID:         u.Id,
+		Action:         BotWalletActionGrant,
+		Quota:          999_999,
+		IdempotencyKey: "softdel_idem_key_01",
+		Source:         "telegram",
+	})
+	var conflictErr *BotInternalError
+	require.ErrorAs(t, err, &conflictErr)
+	assert.Equal(t, http.StatusConflict, conflictErr.HTTPStatus)
+	assert.Equal(t, BotCodeIdempotencyConflict, conflictErr.Code)
+
+	// New idempotency key for soft-deleted user -> 404 USER_NOT_FOUND.
+	_, err = AdjustBotInternalWalletTx(BotInternalAdjustParams{
+		UserID:         u.Id,
+		Action:         BotWalletActionGrant,
+		Quota:          50_000,
+		IdempotencyKey: "softdel_idem_key_02",
+		Source:         "telegram",
+	})
+	var notFoundErr *BotInternalError
+	require.ErrorAs(t, err, &notFoundErr)
+	assert.Equal(t, http.StatusNotFound, notFoundErr.HTTPStatus)
+	assert.Equal(t, BotCodeUserNotFound, notFoundErr.Code)
 }

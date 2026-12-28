@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -289,11 +290,53 @@ func TestAgentDomainResolverBotInternalHostBypass(t *testing.T) {
 		})
 	}
 
-	// Ensure prefix matching requires exact /api/internal/bot or /api/internal/bot/ boundary.
-	req := httptest.NewRequest(http.MethodGet, "/api/internal/bot-evil/ping", nil)
-	req.Host = "unregistered.28.al"
-	rec := httptest.NewRecorder()
-	engine.ServeHTTP(rec, req)
-	assert.Equal(t, http.StatusNotFound, rec.Code)
-	assert.Contains(t, rec.Body.String(), `"AGENT_SITE_UNAVAILABLE"`)
+	// Ensure prefix matching requires exact /api/internal/bot or /api/internal/bot/ boundary
+	// and rejects path-traversal attempts on unregistered subdomains.
+	traversalPaths := []string{
+		"/api/internal/bot-evil/ping",
+		"/api/internal/bot/../../",
+		"/api/internal/bot/../../api/ping",
+		"/api/internal/bot/users/../users/lookup",
+	}
+	for _, p := range traversalPaths {
+		t.Run("reject_traversal_"+p, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, p, nil)
+			req.Host = "unregistered.28.al"
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusNotFound, rec.Code)
+			assert.Contains(t, rec.Body.String(), `"AGENT_SITE_UNAVAILABLE"`)
+		})
+	}
+}
+
+func TestBotFixedWindowStoreBoundedAndTimeNow(t *testing.T) {
+	var store botFixedWindowStore
+	baseTime := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	// Verify map size remains strictly bounded under >20,000 distinct IPs.
+	for i := range 22_000 {
+		key := fmt.Sprintf("10.%d.%d.%d", (i>>16)&0xff, (i>>8)&0xff, i&0xff)
+		store.increment(key, 900, baseTime)
+		if i%2000 == 0 {
+			assert.LessOrEqual(t, store.len(), botMaxInMemoryBuckets)
+		}
+	}
+	assert.LessOrEqual(t, store.len(), botMaxInMemoryBuckets)
+
+	// Verify isExceeded computes remaining seconds relative to passed now (not wall-clock time.Now).
+	store.reset()
+	fixedNow := time.Date(2040, 6, 15, 0, 0, 0, 0, time.UTC)
+	for range 3 {
+		store.increment("192.0.2.1", 900, fixedNow)
+	}
+	locked, rem := store.isExceeded("192.0.2.1", 3, fixedNow.Add(100*time.Second))
+	assert.True(t, locked)
+	assert.Equal(t, int64(800), rem)
+
+	// Once now reaches expiresAt, entry expires cleanly.
+	lockedAfter, remAfter := store.isExceeded("192.0.2.1", 3, fixedNow.Add(900*time.Second))
+	assert.False(t, lockedAfter)
+	assert.Zero(t, remAfter)
+	assert.Zero(t, store.len())
 }

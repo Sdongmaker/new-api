@@ -1,6 +1,7 @@
 package model
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
@@ -528,42 +529,57 @@ func AdjustBotInternalWalletTx(params BotInternalAdjustParams) (*BotInternalAdju
 	var result *BotInternalAdjustResult
 	now := common.GetTimestamp()
 
-	for attempt := range 2 {
+	// Lightweight non-locking pre-check outside DB.Transaction avoids acquiring
+	// a MySQL InnoDB gap lock on missing uk_agents_user_id rows for main_user
+	// (preventing AB-BA Error 1213 deadlocks with concurrent ApproveAgentApplicationTx
+	// / CreateAgentTx) while preserving strict agents -> users lock order for agents.
+	var precheckAgentCount int64
+	if err := DB.Model(&Agent{}).Where("user_id = ?", params.UserID).Count(&precheckAgentCount).Error; err != nil {
+		return nil, err
+	}
+	lockAgentFirst := precheckAgentCount > 0
+
+	const maxAttempts = 3
+	for attempt := range maxAttempts {
 		err := DB.Transaction(func(tx *gorm.DB) error {
-			// Fixed global lock order: 1. agents (if present) -> 2. users
 			var agent Agent
 			var agentPtr *Agent
-			if err := lockForUpdate(tx).Where("user_id = ?", params.UserID).First(&agent).Error; err == nil {
-				agentPtr = &agent
-			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-				return err
-			}
-
-			var user User
-			if err := lockForUpdate(tx).Where("id = ?", params.UserID).First(&user).Error; err != nil {
-				if errors.Is(err, gorm.ErrRecordNotFound) {
-					return newBotInternalError(http.StatusNotFound, BotCodeUserNotFound, "用户不存在或已被删除", nil)
-				}
-				return err
-			}
-
-			// Linearization guard: if an agent row appeared concurrently (e.g.
-			// ApproveAgentApplicationTx committed after Step 1), roll back and
-			// retry once under strict agents -> users lock order.
-			if agentPtr == nil {
-				var concurrentAgent Agent
-				if err := tx.Where("user_id = ?", params.UserID).First(&concurrentAgent).Error; err == nil {
-					if attempt == 0 {
-						return errBotRetryWithAgentLock
-					}
-					agent = concurrentAgent
+			if lockAgentFirst {
+				// Agent lock order: 1. agents (FOR UPDATE) -> 2. users (FOR UPDATE)
+				if err := lockForUpdate(tx).Where("user_id = ?", params.UserID).First(&agent).Error; err == nil {
 					agentPtr = &agent
 				} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 					return err
 				}
 			}
 
-			// Check idempotency under row lock before checking mutable status/balance
+			// Lock user with Unscoped() so idempotent replays for a later-soft-deleted
+			// user still return the original committed outcome consistently.
+			var user User
+			userFound := true
+			if err := lockForUpdate(tx).Unscoped().Where("id = ?", params.UserID).First(&user).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					userFound = false
+				} else {
+					return err
+				}
+			}
+
+			// Linearization guard for main_user fast path: this first non-locking SELECT
+			// inside tx establishes a MySQL REPEATABLE READ snapshot AFTER holding the
+			// users row lock, so any concurrently committed agent upgrade is visible.
+			// Never proceed with an unlocked agent row — roll back and retry under
+			// strict agents -> users lock order.
+			if agentPtr == nil && userFound {
+				var concurrentAgent Agent
+				if err := tx.Where("user_id = ?", params.UserID).First(&concurrentAgent).Error; err == nil {
+					return errBotRetryWithAgentLock
+				} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+					return err
+				}
+			}
+
+			// Check idempotency under row lock BEFORE soft-delete / mutable status checks
 			// so a replay always returns the original committed outcome.
 			var existing BotInternalQuotaOp
 			if err := tx.Where("idempotency_key = ?", idemKey).First(&existing).Error; err == nil {
@@ -574,6 +590,10 @@ func AdjustBotInternalWalletTx(params BotInternalAdjustParams) (*BotInternalAdju
 				return newBotInternalError(http.StatusConflict, BotCodeIdempotencyConflict, "幂等键已用于其他请求参数", nil)
 			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 				return err
+			}
+
+			if !userFound || user.DeletedAt.Valid {
+				return newBotInternalError(http.StatusNotFound, BotCodeUserNotFound, "用户不存在或已被删除", nil)
 			}
 
 			var subCount int64
@@ -716,6 +736,10 @@ func AdjustBotInternalWalletTx(params BotInternalAdjustParams) (*BotInternalAdju
 			return nil
 		})
 		if errors.Is(err, errBotRetryWithAgentLock) {
+			lockAgentFirst = true
+			if attempt == maxAttempts-1 {
+				return nil, newBotInternalError(http.StatusConflict, BotCodeQuotaMismatch, "账户状态正在变更，请稍后重试", nil)
+			}
 			continue
 		}
 		if err != nil {
@@ -782,11 +806,8 @@ func buildBotAdjustResult(op *BotInternalQuotaOp, username string, replayed bool
 }
 
 func botAgentLedgerIdemKey(idemKey string) string {
-	prefixed := "bot:" + idemKey
-	if len(prefixed) <= 128 {
-		return prefixed
-	}
-	return fmt.Sprintf("bot:sha256:%x", common.Sha256Raw([]byte(idemKey))[:16])
+	sum := sha256.Sum256([]byte(idemKey))
+	return fmt.Sprintf("bot:sha256:%x", sum)
 }
 
 func syncBotWalletQuotaCacheDelta(userID int, delta int64) {

@@ -2,12 +2,43 @@ package controller
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
+	"regexp"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
+)
+
+var (
+	botStrictIntTokenRe = regexp.MustCompile(`^-?(0|[1-9][0-9]*)$`)
+
+	botWalletAdjustAllowedFields = map[string]struct{}{
+		"user_id":         {},
+		"action":          {},
+		"quota":           {},
+		"expected_quota":  {},
+		"idempotency_key": {},
+		"remark":          {},
+		"source":          {},
+	}
+
+	botGrantQuotaAllowedFields = map[string]struct{}{
+		"user_id":         {},
+		"quota":           {},
+		"idempotency_key": {},
+		"remark":          {},
+		"source":          {},
+	}
+
+	botIntegerFields = map[string]bool{
+		"user_id":        false,
+		"quota":          false,
+		"expected_quota": true, // nullable when omitted/null
+	}
 )
 
 type botWalletAdjustRequest struct {
@@ -48,7 +79,7 @@ func BotInternalLookupUsers(c *gin.Context) {
 // BotInternalAdjustWallet handles POST /api/internal/bot/wallet/adjust.
 func BotInternalAdjustWallet(c *gin.Context) {
 	var req botWalletAdjustRequest
-	if err := decodeBotInternalJSON(c, &req); err != nil {
+	if err := decodeBotInternalJSON(c, &req, botWalletAdjustAllowedFields); err != nil {
 		writeBotInternalError(c, err)
 		return
 	}
@@ -59,7 +90,7 @@ func BotInternalAdjustWallet(c *gin.Context) {
 // convenience alias delegating to action="grant".
 func BotInternalGrantQuota(c *gin.Context) {
 	var req botGrantQuotaRequest
-	if err := decodeBotInternalJSON(c, &req); err != nil {
+	if err := decodeBotInternalJSON(c, &req, botGrantQuotaAllowedFields); err != nil {
 		writeBotInternalError(c, err)
 		return
 	}
@@ -175,27 +206,33 @@ func recordBotWalletAudit(c *gin.Context, result *model.BotInternalAdjustResult)
 		content := auditContentEN(auditAction, params)
 		operation := model.AuditOperation{Action: auditAction, Params: params}
 		model.RecordLogWithAdminInfo(result.UserID, model.LogTypeTopup, content, adminInfo, &operation, c)
-		model.RecordOperationAuditLog(
-			result.UserID,
-			common.RoleRootUser,
-			content,
-			c.ClientIP(),
-			auditAction,
-			params,
-			adminInfo,
-			&model.AuditRequestInfo{
-				Method:  c.Request.Method,
-				Route:   c.FullPath(),
-				Path:    c.FullPath(),
-				Status:  http.StatusOK,
-				Success: true,
+		model.RecordAuditLog(c, model.AuditLog{
+			UserId:     0,
+			Username:   actorUsername,
+			ActorRole:  common.RoleRootUser,
+			Category:   model.AuditCategoryOperation,
+			Action:     auditAction,
+			AuthMethod: "bot_secret",
+			Ip:         c.ClientIP(),
+			Status:     http.StatusOK,
+			Success:    true,
+			Content:    content,
+			Other: model.AuditOther{
+				Op:        &operation,
+				AdminInfo: adminInfo,
+				AuditInfo: &model.AuditRequestInfo{
+					Method:  c.Request.Method,
+					Route:   c.FullPath(),
+					Path:    c.FullPath(),
+					Status:  http.StatusOK,
+					Success: true,
+				},
 			},
-			c,
-		)
+		})
 	}
 }
 
-func decodeBotInternalJSON(c *gin.Context, dst any) error {
+func decodeBotInternalJSON(c *gin.Context, dst any, allowedFields map[string]struct{}) error {
 	if c.Request.Body == nil {
 		return &model.BotInternalError{
 			HTTPStatus: http.StatusBadRequest,
@@ -203,7 +240,8 @@ func decodeBotInternalJSON(c *gin.Context, dst any) error {
 			Message:    "请求体不能为空",
 		}
 	}
-	if err := common.DecodeJson(c.Request.Body, dst); err != nil {
+	var rawBody common.RawMessage
+	if err := common.DecodeJsonBody(c.Request.Body, &rawBody); err != nil {
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
 			return &model.BotInternalError{
@@ -216,6 +254,57 @@ func decodeBotInternalJSON(c *gin.Context, dst any) error {
 			HTTPStatus: http.StatusBadRequest,
 			Code:       model.BotCodeInvalidParameters,
 			Message:    "参数不合法：请求体 JSON 格式错误",
+		}
+	}
+	if common.GetJsonType(rawBody) != "object" {
+		return &model.BotInternalError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       model.BotCodeInvalidParameters,
+			Message:    "参数不合法：请求体必须为 JSON 对象",
+		}
+	}
+	var rawFields map[string]common.RawMessage
+	if err := common.Unmarshal(rawBody, &rawFields); err != nil || rawFields == nil {
+		return &model.BotInternalError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       model.BotCodeInvalidParameters,
+			Message:    "参数不合法：请求体 JSON 格式错误",
+		}
+	}
+	for key, val := range rawFields {
+		if _, ok := allowedFields[key]; !ok {
+			return &model.BotInternalError{
+				HTTPStatus: http.StatusBadRequest,
+				Code:       model.BotCodeInvalidParameters,
+				Message:    fmt.Sprintf("参数不合法：包含不支持的字段 %s", key),
+			}
+		}
+		if nullable, isIntField := botIntegerFields[key]; isIntField {
+			trimmed := strings.TrimSpace(string(val))
+			if nullable && trimmed == "null" {
+				continue
+			}
+			if !botStrictIntTokenRe.MatchString(trimmed) {
+				return &model.BotInternalError{
+					HTTPStatus: http.StatusBadRequest,
+					Code:       model.BotCodeInvalidParameters,
+					Message:    fmt.Sprintf("参数不合法：%s 必须为整数", key),
+				}
+			}
+			if _, err := strconv.ParseInt(trimmed, 10, 64); err != nil {
+				return &model.BotInternalError{
+					HTTPStatus: http.StatusBadRequest,
+					Code:       model.BotCodeInvalidParameters,
+					Message:    fmt.Sprintf("参数不合法：%s 超出整数范围", key),
+				}
+			}
+		}
+	}
+	if err := common.Unmarshal(rawBody, dst); err != nil {
+		return &model.BotInternalError{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       model.BotCodeInvalidParameters,
+			Message:    "参数不合法：请求字段类型不匹配",
 		}
 	}
 	return nil

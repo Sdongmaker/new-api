@@ -708,11 +708,18 @@ func TestBotInternalWalletAdjustGrantAndConservation(t *testing.T) {
 	assert.Contains(t, topupLogs[0].Other, `"auth_method":"bot_secret"`)
 
 	var auditLogs []model.AuditLog
-	require.NoError(t, db.Where("user_id = ? AND action = ?", mainUser.Id, "user.quota_add").Find(&auditLogs).Error)
+	require.NoError(t, db.Where("action = ?", "user.quota_add").Find(&auditLogs).Error)
 	require.Len(t, auditLogs, 1)
+	assert.Equal(t, 0, auditLogs[0].UserId, "bot actor must not misattribute target customer user_id")
+	assert.Equal(t, "bot:telegram", auditLogs[0].Username)
+	assert.Equal(t, "bot_secret", auditLogs[0].AuthMethod)
+	assert.Equal(t, common.RoleRootUser, auditLogs[0].ActorRole)
 	require.NotNil(t, auditLogs[0].Other.AdminInfo)
 	assert.Equal(t, "bot:telegram", auditLogs[0].Other.AdminInfo.AdminUsername)
 	assert.Equal(t, "bot_secret", auditLogs[0].Other.AdminInfo.AuthMethod)
+	require.NotNil(t, auditLogs[0].Other.Op)
+	assert.Equal(t, fmt.Sprintf("%d", mainUser.Id), fmt.Sprintf("%s", auditLogs[0].Other.Op.Params["target_user_id"]))
+	assert.Equal(t, fmt.Sprintf("%q", mainUser.Username), fmt.Sprintf("%s", auditLogs[0].Other.Op.Params["target_username"]))
 
 	// Replay same /grant-quota -> 200 idempotent_replay: true, NO duplicate log rows!
 	recReplay, respReplay := postAdjust(t, "/api/internal/bot/grant-quota", map[string]any{
@@ -1169,4 +1176,95 @@ func TestBotInternalPostgresFullReconcileAndConcurrency(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, treeRep.Diff, "PG L1 tree reconcile Diff must be 0")
 	assert.True(t, treeRep.Balanced)
+}
+
+func TestBotInternalStrictJSONValidation(t *testing.T) {
+	engine, db := setupBotInternalControllerTest(t)
+	authHdr := map[string]string{"X-Bot-Secret": testBotSecret}
+
+	user := model.User{
+		Username: "strict_json_u", Password: "StrongPass123!",
+		Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default", Quota: 1_000_000, AffCode: common.GetRandomString(6),
+	}
+	require.NoError(t, db.Create(&user).Error)
+
+	cases := []struct {
+		name string
+		path string
+		raw  string
+	}{
+		{
+			name: "unknown_field_expectedQuota_typo_on_adjust",
+			path: "/api/internal/bot/wallet/adjust",
+			raw:  fmt.Sprintf(`{"user_id":%d,"action":"set","quota":500000,"expectedQuota":999,"idempotency_key":"strict_json_01"}`, user.Id),
+		},
+		{
+			name: "unknown_field_action_on_grant_quota",
+			path: "/api/internal/bot/grant-quota",
+			raw:  fmt.Sprintf(`{"user_id":%d,"action":"deduct","quota":500000,"idempotency_key":"strict_json_02"}`, user.Id),
+		},
+		{
+			name: "unknown_field_expected_quota_on_grant_quota",
+			path: "/api/internal/bot/grant-quota",
+			raw:  fmt.Sprintf(`{"user_id":%d,"quota":500000,"expected_quota":1000000,"idempotency_key":"strict_json_03"}`, user.Id),
+		},
+		{
+			name: "trailing_json_object",
+			path: "/api/internal/bot/wallet/adjust",
+			raw:  fmt.Sprintf(`{"user_id":%d,"action":"grant","quota":100,"idempotency_key":"strict_json_04"}{"extra":1}`, user.Id),
+		},
+		{
+			name: "non_object_null",
+			path: "/api/internal/bot/wallet/adjust",
+			raw:  `null`,
+		},
+		{
+			name: "non_object_array",
+			path: "/api/internal/bot/wallet/adjust",
+			raw:  `[1,2,3]`,
+		},
+		{
+			name: "non_object_number",
+			path: "/api/internal/bot/grant-quota",
+			raw:  `123`,
+		},
+		{
+			name: "float_quota_1_5",
+			path: "/api/internal/bot/wallet/adjust",
+			raw:  fmt.Sprintf(`{"user_id":%d,"action":"grant","quota":1.5,"idempotency_key":"strict_json_05"}`, user.Id),
+		},
+		{
+			name: "float_quota_1_0",
+			path: "/api/internal/bot/wallet/adjust",
+			raw:  fmt.Sprintf(`{"user_id":%d,"action":"grant","quota":1.0,"idempotency_key":"strict_json_06"}`, user.Id),
+		},
+		{
+			name: "scientific_notation_quota",
+			path: "/api/internal/bot/wallet/adjust",
+			raw:  fmt.Sprintf(`{"user_id":%d,"action":"grant","quota":1e5,"idempotency_key":"strict_json_07"}`, user.Id),
+		},
+		{
+			name: "int64_overflow_quota",
+			path: "/api/internal/bot/wallet/adjust",
+			raw:  fmt.Sprintf(`{"user_id":%d,"action":"grant","quota":99999999999999999999999,"idempotency_key":"strict_json_08"}`, user.Id),
+		},
+		{
+			name: "float_expected_quota",
+			path: "/api/internal/bot/wallet/adjust",
+			raw:  fmt.Sprintf(`{"user_id":%d,"action":"set","quota":500,"expected_quota":1000000.0,"idempotency_key":"strict_json_09"}`, user.Id),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doBotRequest(t, engine, http.MethodPost, tc.path, tc.raw, authHdr, "")
+			assert.Equal(t, http.StatusBadRequest, rec.Code, "body: %s", rec.Body.String())
+			assert.Equal(t, model.BotCodeInvalidParameters, decodeJSONMap(t, rec)["code"])
+		})
+	}
+
+	// Ensure none of the rejected requests modified user balance.
+	var reloaded model.User
+	require.NoError(t, db.First(&reloaded, user.Id).Error)
+	assert.Equal(t, 1_000_000, reloaded.Quota)
 }

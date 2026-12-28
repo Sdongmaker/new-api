@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"net/http"
+	"path"
 	"strings"
 
 	"github.com/QuantumNous/new-api/service"
@@ -80,19 +81,20 @@ func AgentDomainResolver() gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		path := c.Request.URL.Path
-		if path == "/api/internal/bot" || strings.HasPrefix(path, "/api/internal/bot/") {
+		reqPath := c.Request.URL.Path
+		cleanPath := path.Clean(reqPath)
+		if !strings.Contains(reqPath, "..") && (cleanPath == "/api/internal/bot" || strings.HasPrefix(cleanPath, "/api/internal/bot/")) {
 			c.Next()
 			return
 		}
-		if strings.HasPrefix(path, "/api/") {
+		if strings.HasPrefix(reqPath, "/api/") {
 			c.Writer = &varyHostWriter{ResponseWriter: c.Writer}
 		}
 		domainCtx := service.ResolveAgentHost(c.Request.Host)
 		service.SetAgentDomainContext(c, domainCtx)
 
 		if domainCtx.Kind == service.DomainKindUnavailable || domainCtx.Kind == service.DomainKindUnknown {
-			if strings.HasPrefix(path, "/api") || strings.HasPrefix(path, "/v1") || strings.HasPrefix(path, "/pg") || strings.HasPrefix(path, "/mj") {
+			if strings.HasPrefix(reqPath, "/api") || strings.HasPrefix(reqPath, "/v1") || strings.HasPrefix(reqPath, "/pg") || strings.HasPrefix(reqPath, "/mj") {
 				c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
 					"success": false,
 					"code":    "AGENT_SITE_UNAVAILABLE",

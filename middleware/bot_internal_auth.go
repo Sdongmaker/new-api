@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -22,22 +23,35 @@ const (
 	botInternalSecretHeader        = "X-Bot-Secret"
 	botInternalAuthFailMark        = "BI_AF"
 	botInternalRateLimitMark       = "BI_RL"
+	botMaxInMemoryBuckets          = 16384
+	botInMemorySweepInterval       = 30 * time.Second
 )
 
 type botFixedWindowBucket struct {
+	key       string
 	count     int
 	expiresAt time.Time
 }
 
 type botFixedWindowStore struct {
-	mu      sync.Mutex
-	buckets map[string]*botFixedWindowBucket
+	mu        sync.Mutex
+	buckets   map[string]*list.Element
+	order     *list.List
+	lastSweep time.Time
 }
 
 func (s *botFixedWindowStore) reset() {
 	s.mu.Lock()
-	s.buckets = make(map[string]*botFixedWindowBucket)
+	s.buckets = make(map[string]*list.Element)
+	s.order = list.New()
+	s.lastSweep = time.Time{}
 	s.mu.Unlock()
+}
+
+func (s *botFixedWindowStore) len() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.buckets)
 }
 
 func (s *botFixedWindowStore) isExceeded(key string, limit int, now time.Time) (bool, int64) {
@@ -46,16 +60,18 @@ func (s *botFixedWindowStore) isExceeded(key string, limit int, now time.Time) (
 	if s.buckets == nil {
 		return false, 0
 	}
-	b, ok := s.buckets[key]
+	elem, ok := s.buckets[key]
 	if !ok {
 		return false, 0
 	}
+	b := elem.Value.(*botFixedWindowBucket)
 	if !now.Before(b.expiresAt) {
+		s.order.Remove(elem)
 		delete(s.buckets, key)
 		return false, 0
 	}
 	if b.count >= limit {
-		rem := int64(time.Until(b.expiresAt).Seconds())
+		rem := int64(b.expiresAt.Sub(now).Seconds())
 		if rem < 1 {
 			rem = 1
 		}
@@ -64,34 +80,70 @@ func (s *botFixedWindowStore) isExceeded(key string, limit int, now time.Time) (
 	return false, 0
 }
 
+func (s *botFixedWindowStore) sweepExpiredLocked(now time.Time) {
+	if s.order == nil {
+		return
+	}
+	for elem := s.order.Front(); elem != nil; {
+		next := elem.Next()
+		b := elem.Value.(*botFixedWindowBucket)
+		if !now.Before(b.expiresAt) {
+			s.order.Remove(elem)
+			delete(s.buckets, b.key)
+		}
+		elem = next
+	}
+	s.lastSweep = now
+}
+
 func (s *botFixedWindowStore) increment(key string, windowSeconds int64, now time.Time) (int, int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.buckets == nil {
-		s.buckets = make(map[string]*botFixedWindowBucket)
+		s.buckets = make(map[string]*list.Element)
+		s.order = list.New()
 	}
-	if len(s.buckets) > 4096 {
-		for k, b := range s.buckets {
-			if !now.Before(b.expiresAt) {
-				delete(s.buckets, k)
+
+	if elem, ok := s.buckets[key]; ok {
+		b := elem.Value.(*botFixedWindowBucket)
+		if !now.Before(b.expiresAt) {
+			b.count = 1
+			b.expiresAt = now.Add(time.Duration(windowSeconds) * time.Second)
+			s.order.MoveToBack(elem)
+			return b.count, windowSeconds
+		}
+		b.count++
+		s.order.MoveToBack(elem)
+		rem := int64(b.expiresAt.Sub(now).Seconds())
+		if rem < 1 {
+			rem = 1
+		}
+		return b.count, rem
+	}
+
+	if len(s.buckets) >= botMaxInMemoryBuckets {
+		if s.lastSweep.IsZero() || now.Sub(s.lastSweep) >= botInMemorySweepInterval {
+			s.sweepExpiredLocked(now)
+		}
+		for len(s.buckets) >= botMaxInMemoryBuckets {
+			oldest := s.order.Front()
+			if oldest == nil {
+				break
 			}
+			b := oldest.Value.(*botFixedWindowBucket)
+			s.order.Remove(oldest)
+			delete(s.buckets, b.key)
 		}
 	}
-	b, ok := s.buckets[key]
-	if !ok || !now.Before(b.expiresAt) {
-		b = &botFixedWindowBucket{
-			count:     1,
-			expiresAt: now.Add(time.Duration(windowSeconds) * time.Second),
-		}
-		s.buckets[key] = b
-		return b.count, windowSeconds
+
+	b := &botFixedWindowBucket{
+		key:       key,
+		count:     1,
+		expiresAt: now.Add(time.Duration(windowSeconds) * time.Second),
 	}
-	b.count++
-	rem := int64(b.expiresAt.Sub(now).Seconds())
-	if rem < 1 {
-		rem = 1
-	}
-	return b.count, rem
+	elem := s.order.PushBack(b)
+	s.buckets[key] = elem
+	return b.count, windowSeconds
 }
 
 var (
