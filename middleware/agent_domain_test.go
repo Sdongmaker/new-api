@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -200,4 +201,142 @@ func TestSessionCookieOriginGuardWithAgentSubdomain(t *testing.T) {
 			assert.Equal(t, tc.wantStatus, rec.Code)
 		})
 	}
+}
+
+func TestAgentDomainResolverBotInternalHostBypass(t *testing.T) {
+	setupAgentMiddlewareTestDB(t)
+	gin.SetMode(gin.TestMode)
+
+	_, _, err := model.CreateAgentTx(model.CreateAgentParams{
+		Username:              "alice_bot_host",
+		Password:              "StrongPass123!",
+		Name:                  "Alice Bot Host",
+		SubdomainPrefix:       "alice",
+		DefaultWholesaleRatio: decimal.RequireFromString("0.8"),
+	})
+	require.NoError(t, err)
+
+	suspendedAgent, _, err := model.CreateAgentTx(model.CreateAgentParams{
+		Username:              "suspended_bot_host",
+		Password:              "StrongPass123!",
+		Name:                  "Suspended Bot Host",
+		SubdomainPrefix:       "suspended",
+		DefaultWholesaleRatio: decimal.RequireFromString("0.8"),
+	})
+	require.NoError(t, err)
+	suspendedStatus := model.AgentStatusSuspended
+	_, _, err = model.UpdateAgentTx(suspendedAgent.ID, model.UpdateAgentParams{Status: &suspendedStatus})
+	require.NoError(t, err)
+	_ = service.InvalidateAgentDomainCache(t.Context())
+
+	engine := gin.New()
+	engine.Use(AgentDomainResolver())
+	botHandler := func(c *gin.Context) {
+		_, hasDomainCtx := c.Get("agent_domain_ctx")
+		c.JSON(http.StatusOK, gin.H{"ok": true, "has_domain_ctx": hasDomainCtx})
+	}
+	engine.GET("/api/internal/bot", botHandler)
+	engine.GET("/api/internal/bot/users/lookup", botHandler)
+	engine.POST("/api/internal/bot/wallet/adjust", botHandler)
+	engine.POST("/api/internal/bot/grant-quota", botHandler)
+	engine.GET("/api/internal/bot-evil/ping", botHandler)
+	engine.GET("/api/ping", botHandler)
+
+	hosts := []struct {
+		host            string
+		expectOtherCode int
+	}{
+		{"127.0.0.1:3000", http.StatusOK},
+		{"localhost:3000", http.StatusOK},
+		{"new-api:3000", http.StatusNotFound},
+		{"new.28.al", http.StatusOK},
+		{"alice.28.al", http.StatusOK},
+		{"suspended.28.al", http.StatusNotFound},
+		{"unregistered.28.al", http.StatusNotFound},
+	}
+
+	botRequests := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/internal/bot"},
+		{http.MethodGet, "/api/internal/bot/users/lookup?keyword=alice"},
+		{http.MethodPost, "/api/internal/bot/wallet/adjust"},
+		{http.MethodPost, "/api/internal/bot/grant-quota"},
+	}
+
+	for _, h := range hosts {
+		for _, br := range botRequests {
+			t.Run("bypass_"+h.host+"_"+br.path, func(t *testing.T) {
+				req := httptest.NewRequest(br.method, br.path, nil)
+				req.Host = h.host
+				rec := httptest.NewRecorder()
+				engine.ServeHTTP(rec, req)
+				assert.Equal(t, http.StatusOK, rec.Code)
+				assert.Empty(t, rec.Header().Get("Vary"), "bot internal route should not add Vary: Host")
+				assert.Contains(t, rec.Body.String(), `"has_domain_ctx":false`)
+			})
+		}
+
+		t.Run("non_bot_"+h.host, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/ping", nil)
+			req.Host = h.host
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, req)
+			assert.Equal(t, h.expectOtherCode, rec.Code)
+			if h.expectOtherCode == http.StatusNotFound {
+				assert.Contains(t, rec.Body.String(), `"AGENT_SITE_UNAVAILABLE"`)
+			}
+		})
+	}
+
+	// Ensure prefix matching requires exact /api/internal/bot or /api/internal/bot/ boundary
+	// and rejects path-traversal attempts on unregistered subdomains.
+	traversalPaths := []string{
+		"/api/internal/bot-evil/ping",
+		"/api/internal/bot/../../",
+		"/api/internal/bot/../../api/ping",
+		"/api/internal/bot/users/../users/lookup",
+	}
+	for _, p := range traversalPaths {
+		t.Run("reject_traversal_"+p, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, p, nil)
+			req.Host = "unregistered.28.al"
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusNotFound, rec.Code)
+			assert.Contains(t, rec.Body.String(), `"AGENT_SITE_UNAVAILABLE"`)
+		})
+	}
+}
+
+func TestBotFixedWindowStoreBoundedAndTimeNow(t *testing.T) {
+	var store botFixedWindowStore
+	baseTime := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	// Verify map size remains strictly bounded under >20,000 distinct IPs.
+	for i := range 22_000 {
+		key := fmt.Sprintf("10.%d.%d.%d", (i>>16)&0xff, (i>>8)&0xff, i&0xff)
+		store.increment(key, 900, baseTime)
+		if i%2000 == 0 {
+			assert.LessOrEqual(t, store.len(), botMaxInMemoryBuckets)
+		}
+	}
+	assert.LessOrEqual(t, store.len(), botMaxInMemoryBuckets)
+
+	// Verify isExceeded computes remaining seconds relative to passed now (not wall-clock time.Now).
+	store.reset()
+	fixedNow := time.Date(2040, 6, 15, 0, 0, 0, 0, time.UTC)
+	for range 3 {
+		store.increment("192.0.2.1", 900, fixedNow)
+	}
+	locked, rem := store.isExceeded("192.0.2.1", 3, fixedNow.Add(100*time.Second))
+	assert.True(t, locked)
+	assert.Equal(t, int64(800), rem)
+
+	// Once now reaches expiresAt, entry expires cleanly.
+	lockedAfter, remAfter := store.isExceeded("192.0.2.1", 3, fixedNow.Add(900*time.Second))
+	assert.False(t, lockedAfter)
+	assert.Zero(t, remAfter)
+	assert.Zero(t, store.len())
 }

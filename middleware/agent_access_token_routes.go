@@ -61,6 +61,11 @@ var agentAccessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/admin/agent-applications":              accessTokenSessionRule,
 	"POST /api/admin/agent-applications/:id/approve": accessTokenSessionRule,
 	"POST /api/admin/agent-applications/:id/reject":  accessTokenSessionRule,
+
+	// Bot internal contract API (static X-Bot-Secret only; never reachable by PAT)
+	"GET /api/internal/bot/users/lookup":   accessTokenSessionRule,
+	"POST /api/internal/bot/wallet/adjust": accessTokenSessionRule,
+	"POST /api/internal/bot/grant-quota":   accessTokenSessionRule,
 }
 
 func registerAgentAccessTokenRouteRules() {

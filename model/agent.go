@@ -370,6 +370,10 @@ func migrateAgentTables() error {
 		}
 	}
 
+	if err := migrateBotInternalTables(); err != nil {
+		return err
+	}
+
 	return nil
 }
 
