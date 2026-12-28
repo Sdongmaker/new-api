@@ -251,8 +251,7 @@ describe('Agent weak-network loading resilience & piggybacked pending count', ()
 
   test('AdminAgentsPage keeps previous rows visible without blank loading flash while filtering', async () => {
     const user = userEvent.setup()
-    let resolveNextPage: ((value: AdminAgentsPageResponse) => void) | null =
-      null
+    const deferred: { resolve?: (value: AdminAgentsPageResponse) => void } = {}
 
     const listAgentsSpy = vi
       .spyOn(agentApi, 'listAdminAgents')
@@ -266,7 +265,7 @@ describe('Agent weak-network loading resilience & piggybacked pending count', ()
       .mockImplementationOnce(
         () =>
           new Promise<AdminAgentsPageResponse>((resolve) => {
-            resolveNextPage = resolve
+            deferred.resolve = resolve
           })
       )
 
@@ -295,7 +294,7 @@ describe('Agent weak-network loading resilience & piggybacked pending count', ()
     expect(screen.getByText('Alice Studio')).toBeVisible()
     expect(screen.queryByText('Loading...')).toBeNull()
 
-    resolveNextPage?.({
+    deferred.resolve?.({
       page: 1,
       page_size: 20,
       total: 1,

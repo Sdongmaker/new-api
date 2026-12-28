@@ -49,10 +49,8 @@ export function shouldRetryAgentReadQuery(
   error: unknown
 ): boolean {
   if (isAgentSiteUnavailableError(error)) return false
-  if (
-    import.meta.env.MODE === 'test' ||
-    failureCount >= AGENT_READ_QUERY_MAX_RETRIES
-  ) {
+  const mode: string = import.meta.env.MODE
+  if (mode === 'test' || failureCount >= AGENT_READ_QUERY_MAX_RETRIES) {
     return false
   }
   const status = getServerErrorStatus(error) ?? 0
