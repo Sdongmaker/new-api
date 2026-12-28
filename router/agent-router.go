@@ -42,6 +42,15 @@ func registerAgentRoutes(apiRouter *gin.RouterGroup) {
 		agentAppRoute.POST("/:id/withdraw", middleware.UserCriticalRateLimit("agent_apply_withdraw"), controller.AgentWithdrawApplication)
 	}
 
+	agentOAuthRoute := apiRouter.Group("/agent/oauth")
+	agentOAuthRoute.Use(middleware.DisableCache())
+	{
+		anonymousBodyLimit := middleware.AnonymousRequestBodyLimit()
+		agentOAuthRoute.POST("/start", middleware.CriticalRateLimit(), middleware.TryUserAuth(), anonymousBodyLimit, controller.AgentOAuthStart)
+		agentOAuthRoute.GET("/callback/:provider", middleware.CriticalRateLimit(), controller.AgentOAuthCallback)
+		agentOAuthRoute.POST("/exchange", middleware.SessionCookieOriginGuard(), middleware.CriticalRateLimit(), middleware.TryUserAuth(), anonymousBodyLimit, controller.AgentOAuthExchange)
+	}
+
 	agentReadRoute := apiRouter.Group("/agent")
 	agentReadRoute.Use(middleware.DisableCache(), middleware.UserAuth(), middleware.AgentAuth(true))
 	{

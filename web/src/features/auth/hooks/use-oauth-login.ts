@@ -20,6 +20,11 @@ import { useState, useRef, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
+import {
+  isAgentSubdomainStatus,
+  rememberAgentOAuthLoginRedirect,
+  startAgentOAuth,
+} from '@/features/agent/lib/agent-oauth' // FORK-MOUNT: agent
 import { clearAuthentication } from '@/lib/api'
 import { handleServerError } from '@/lib/handle-server-error'
 import { AuthOperationError } from '@/lib/secure-verification'
@@ -201,6 +206,16 @@ export function useOAuthLogin(
     setIsLoading(true)
     try {
       await resetSession()
+      // FORK-MOUNT: agent — brokered custom OAuth on agent subdomains
+      if (isAgentSubdomainStatus(status)) {
+        rememberAgentOAuthLoginRedirect(redirectTo)
+        const authorization = await startAgentOAuth({
+          provider: provider.slug,
+          intent: 'login',
+        })
+        window.open(authorization.authorization_url, '_self')
+        return
+      }
       const state = await createOAuthFlow(provider.slug, 'login')
       rememberOAuthLoginRedirect(state, redirectTo)
 

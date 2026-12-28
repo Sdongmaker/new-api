@@ -62,6 +62,11 @@ var agentAccessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/admin/agent-applications/:id/approve": accessTokenSessionRule,
 	"POST /api/admin/agent-applications/:id/reject":  accessTokenSessionRule,
 
+	// Agent subdomain brokered OAuth (Session-only; never reachable by PAT)
+	"POST /api/agent/oauth/start":             accessTokenSessionRule,
+	"GET /api/agent/oauth/callback/:provider": accessTokenSessionRule,
+	"POST /api/agent/oauth/exchange":          accessTokenSessionRule,
+
 	// Bot internal contract API (static X-Bot-Secret only; never reachable by PAT)
 	"GET /api/internal/bot/users/lookup":   accessTokenSessionRule,
 	"POST /api/internal/bot/wallet/adjust": accessTokenSessionRule,

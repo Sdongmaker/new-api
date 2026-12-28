@@ -239,7 +239,11 @@ func ApplyAgentStatusOverrides(c *gin.Context, data gin.H) {
 	data["passkey_rp_ids"] = []string{}
 	data["checkin_enabled"] = false
 	data["demo_site_enabled"] = false
-	delete(data, "custom_oauth_providers")
+	allowAgentOAuth := agent_setting.OAuthEnabled() && snap.PortalConfig.EffectiveAllowOAuthLogin()
+	data["agent_oauth_enabled"] = allowAgentOAuth
+	if !allowAgentOAuth {
+		delete(data, "custom_oauth_providers")
+	}
 	applyAgentPortalStatusOverrides(c, data, snap, subdomainURL, safeFooter)
 }
 

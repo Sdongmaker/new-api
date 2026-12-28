@@ -88,8 +88,7 @@ export interface AgentPortalPublicContentConfig {
   highlights: AgentPortalHighlight[]
 }
 
-export interface AgentPortalContentConfig
-  extends AgentPortalPublicContentConfig {
+export interface AgentPortalContentConfig extends AgentPortalPublicContentConfig {
   notice_markdown: string
   about_text: string
 }
@@ -118,6 +117,7 @@ export interface AgentPublicPortalConfig {
   content: AgentPortalPublicContentConfig
   navigation: AgentPortalNavConfig
   api_guide: AgentPortalAPIGuideConfig
+  allow_oauth_login?: boolean
 }
 
 export interface AgentPortalConfig {
@@ -127,6 +127,7 @@ export interface AgentPortalConfig {
   content: AgentPortalContentConfig
   navigation: AgentPortalNavConfig
   api_guide: AgentPortalAPIGuideConfig
+  allow_oauth_login?: boolean
 }
 
 export interface AgentSiteInfo {
@@ -136,6 +137,7 @@ export interface AgentSiteInfo {
   footer_html: string
   contact_info: string
   allow_self_register: boolean
+  allow_oauth_login?: boolean
   allow_sub_online_topup?: boolean
   enforce_api_host_isolation: boolean
   portal_config?: AgentPublicPortalConfig
@@ -751,6 +753,7 @@ export interface AgentSiteConfig {
   default_template_id: number
   register_welcome_quota: number
   enforce_api_host_isolation: number
+  agent_oauth_enabled?: boolean
   portal_config?: AgentPortalConfig
 }
 
@@ -893,7 +896,6 @@ export interface AdminApproveAgentApplicationResponse {
   fund_ledger?: AgentLedger | null
 }
 
-export interface AdminAgentApplicationsPageResponse
-  extends AgentPageResponse<AgentApplicationRow> {
+export interface AdminAgentApplicationsPageResponse extends AgentPageResponse<AgentApplicationRow> {
   pending_count: number
 }

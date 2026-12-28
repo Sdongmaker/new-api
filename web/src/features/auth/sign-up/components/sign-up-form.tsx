@@ -119,9 +119,12 @@ export function SignUpForm({
   const hasUserAgreement = Boolean(status?.user_agreement_enabled)
   const hasPrivacyPolicy = Boolean(status?.privacy_policy_enabled)
   const requiresLegalConsent = hasUserAgreement || hasPrivacyPolicy
-  const oauthRegisterEnabled =
-    !agentSite &&
-    (status?.oauth_register_enabled ??
+  // FORK-MOUNT: agent — allow brokered custom OAuth registration on agent subdomains when enabled
+  const hasCustomOAuthProviders =
+    (status?.custom_oauth_providers?.length ?? 0) > 0
+  const oauthRegisterEnabled = agentSite
+    ? hasCustomOAuthProviders
+    : (status?.oauth_register_enabled ??
       status?.data?.oauth_register_enabled ??
       true)
   const hasWeChatLogin = !agentSite && Boolean(status?.wechat_login)

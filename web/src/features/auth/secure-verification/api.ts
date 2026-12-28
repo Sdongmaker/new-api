@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { verifyAgentOAuth } from '@/features/agent/lib/agent-oauth' // FORK-MOUNT: agent
 import { api, isAuthBundle } from '@/lib/api'
 import { buildOAuthAuthorizationUrl } from '@/lib/oauth'
 import { isPasskeySupported } from '@/lib/passkey'
@@ -25,6 +26,7 @@ import {
   authResult,
 } from '@/lib/secure-verification'
 import type { AuthBundle } from '@/stores/auth-store'
+import { useSystemConfigStore } from '@/stores/system-config-store' // FORK-MOUNT: agent
 
 import { createOAuthAuthorization } from '../api'
 import { openOAuthPopup } from '../lib/oauth-popup'
@@ -307,6 +309,10 @@ async function verifyOAuth(
   operation: VerificationOperation,
   signal: AbortSignal
 ): Promise<SecurityProof> {
+  // FORK-MOUNT: agent — route step-up OAuth verification through broker on agent subdomains
+  if (useSystemConfigStore.getState().agentSite) {
+    return verifyAgentOAuth(provider, operation, signal)
+  }
   const exchange = await openOAuthPopup({
     provider,
     intent: 'verify',

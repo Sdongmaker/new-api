@@ -1049,4 +1049,18 @@ export const STATIC_I18N_KEYS = [
   'Brand name is already taken by a pending application',
   'Brand name is invalid',
   'Max sub-agents must be between 1 and 100',
+  // FORK-MOUNT: agent subdomain brokered OAuth backend error keys
+  'Third-party login is disabled on this site',
+  'Agent subdomain OAuth is only available on agent sites',
+  'Your OAuth account email is not verified',
+  'This provider is already bound to your account',
+  'This third-party account is linked to another site and cannot sign in here',
+  'Invalid OAuth binding',
+  'Sign in to continue',
+  'Access denied on this agent site',
+  'Third-party authorization was cancelled or denied',
+  'OAuth authorization failed',
+  'Invalid or expired authorization ticket',
+  'Authorization ticket does not match this site',
+  'Agent sub-user limit reached',
 ] as const

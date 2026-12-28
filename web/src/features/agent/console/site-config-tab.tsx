@@ -641,6 +641,37 @@ export function AgentSiteConfigTab(props: AgentSiteConfigTabProps) {
                   />
                 </div>
 
+                <div className='flex items-start justify-between gap-4 rounded-lg border px-3 py-2.5 sm:col-span-2'>
+                  <div className='space-y-1'>
+                    <Label htmlFor='site-allow-oauth-login'>
+                      {t('Allow Third-Party Login (e.g. Google)')}
+                    </Label>
+                    <p className='text-muted-foreground text-xs leading-relaxed'>
+                      {t(
+                        'Allow customers on your subdomain to sign in, register, and link accounts with configured OAuth providers such as Google. Note: the provider consent screen displays the unified platform OAuth app name, while accounts, pricing, and branding remain isolated to your subdomain.'
+                      )}
+                    </p>
+                    {cfg.agent_oauth_enabled === false && (
+                      <p className='text-xs text-amber-600 dark:text-amber-400'>
+                        {t(
+                          'Third-party login on agent subdomains is currently disabled by the platform administrator.'
+                        )}
+                      </p>
+                    )}
+                  </div>
+                  <Switch
+                    id='site-allow-oauth-login'
+                    disabled={props.readOnly}
+                    checked={portalConfig.allow_oauth_login !== false}
+                    onCheckedChange={(checked) =>
+                      updatePortal((prev) => ({
+                        ...prev,
+                        allow_oauth_login: checked,
+                      }))
+                    }
+                  />
+                </div>
+
                 <div className='space-y-1.5'>
                   <Label>{t('Default Registration Template')}</Label>
                   <Select

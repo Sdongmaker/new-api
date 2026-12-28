@@ -138,6 +138,7 @@ export interface SystemStatus {
     custom_oauth_providers?: CustomOAuthProviderInfo[]
     // FORK-MOUNT: agent
     agent_site?: AgentSiteInfo
+    agent_oauth_enabled?: boolean
     [key: string]: unknown
   }
   // Allow direct access to common properties
@@ -192,6 +193,7 @@ export interface SystemStatus {
   quota_remind_threshold?: number
   // FORK-MOUNT: agent
   agent_site?: AgentSiteInfo
+  agent_oauth_enabled?: boolean
   [key: string]: unknown
 }
 
